@@ -1,6 +1,12 @@
 import type { CorrectionDictionaryEntry, CorrectionContext } from "./correction";
 import type { InvokeFn } from "./ollama-provider";
 
+export interface CorrectionContextPaths {
+  dir: string;
+  dictionary_path: string;
+  background_path: string;
+}
+
 export interface CorrectionContextFilesResponse {
   dictionary_content: string | null;
   background_content: string | null;
@@ -368,4 +374,25 @@ export async function openCorrectionFile(
   invokeFn: InvokeFn = defaultInvokeTauri,
 ): Promise<void> {
   await invokeFn("open_correction_file", { fileType });
+}
+
+export async function getCorrectionContextPaths(
+  invokeFn: InvokeFn = defaultInvokeTauri,
+): Promise<CorrectionContextPaths | null> {
+  try {
+    const res = await invokeFn<CorrectionContextPaths | null | undefined>("get_correction_context_paths");
+    if (!res || typeof res !== "object") return null;
+    return res;
+  } catch (e) {
+    console.warn("get_correction_context_paths failed:", e);
+    return null;
+  }
+}
+
+export async function setCorrectionContextPath(
+  fileType: "dictionary" | "background",
+  path: string,
+  invokeFn: InvokeFn = defaultInvokeTauri,
+): Promise<CorrectionContextPaths> {
+  return invokeFn<CorrectionContextPaths>("set_correction_context_path", { fileType, path });
 }

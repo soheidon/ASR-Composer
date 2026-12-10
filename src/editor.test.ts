@@ -2460,6 +2460,49 @@ describe("Phase 1 LLM Correction UI Integration", () => {
         expect(getActiveProposals().get(doc.segments[0].id)![0].id).toBe("prop-run-b");
       });
     });
+
+    it("非 ollama（api / cli / api:deepseek / cli:codex）が選択されている場合はリクエスト送信・正本変更を行わず案内ダイアログを出して停止する", async () => {
+      for (const providerId of ["api", "cli", "api:deepseek", "cli:codex"]) {
+        const doc = createSampleDocument(1);
+        const originalText = doc.segments[0].text;
+        setEditorDocument(doc, "C:\\test.asrc.json");
+        setActiveProposalsForTest(new Map());
+        setCorrectionProviderForTest(null);
+
+        const dialogSpy = vi.spyOn(statusModule, "showAppDialog").mockResolvedValue();
+        const mockInvoke = vi.fn(async (cmd: string) => {
+          if (cmd === "load_api_settings") {
+            return {
+              providers: { ollama: { base_url: "http://localhost:11434", default_model: "gemma3:4b" } },
+              correction_provider: providerId,
+              correction_model: providerId.includes(":") ? "custom-model" : "",
+            };
+          }
+          throw new Error(`Unexpected command call: ${cmd}`);
+        });
+        setEditorInvoke(mockInvoke as any);
+
+        document.body.innerHTML = renderEditorPage();
+        bindEditorEvents();
+
+        try {
+          await runLlmCorrection();
+
+          expect(mockInvoke).toHaveBeenCalledTimes(1);
+          expect(mockInvoke).toHaveBeenCalledWith("load_api_settings");
+          expect(dialogSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              title: "未対応の補正Provider",
+              type: "info",
+            }),
+          );
+          expect(doc.segments[0].text).toBe(originalText);
+          expect(getActiveProposals().size).toBe(0);
+        } finally {
+          setEditorInvoke(null);
+        }
+      }
+    });
   });
 });
 

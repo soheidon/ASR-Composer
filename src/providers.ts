@@ -28,6 +28,16 @@ export const asrProviders: ProviderDefinition[] = [
   { id: "assemblyai", company: "AssemblyAI", name: "Speech API", icon: "graphic_eq", env: "ASSEMBLYAI_API_KEY", defaultBaseUrl: "https://api.assemblyai.com/v2", defaultModel: "universal-streaming", modelSource: "manual", allowManualModel: true, modelFilter: "asr" },
 ];
 
+export const TIMESTAMP_SUPPORTED_ASR_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  "google_stt",
+  "xiaomi_mimo_asr",
+]);
+
+/** 設定画面「ASR用API連携」に表示するタイムスタンプ対応済みプロバイダー */
+export const visibleAsrProviders: ProviderDefinition[] = asrProviders.filter((p) =>
+  TIMESTAMP_SUPPORTED_ASR_PROVIDER_IDS.has(p.id),
+);
+
 export const llmProviders: ProviderDefinition[] = [
   { id: "openai", company: "OpenAI", name: "GPT", icon: "auto_awesome", env: "OPENAI_API_KEY", defaultBaseUrl: "https://api.openai.com/v1", modelSource: "api", allowManualModel: true, modelFilter: "llm", preferredModels: ["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4.1-mini"] },
   { id: "anthropic", company: "Anthropic", name: "Claude", icon: "auto_awesome", env: "ANTHROPIC_API_KEY", defaultBaseUrl: "https://api.anthropic.com", modelSource: "api", allowManualModel: true, modelFilter: "llm", preferredModels: ["claude-sonnet-4-20250514", "claude-haiku-4-5-20251001", "claude-opus-4-8"] },

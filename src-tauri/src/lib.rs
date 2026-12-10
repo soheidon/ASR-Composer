@@ -1,7 +1,9 @@
+pub mod cli_tools;
 pub mod google_cloud;
 pub mod google_oauth;
 #[cfg(test)]
 mod google_oauth_tests;
+pub mod process_runner;
 pub mod transcript;
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +117,10 @@ pub struct AppSettings {
     pub multi_asr_source_mode: String, // legacy source mode; "mixed" means per-engine source selection
     #[serde(default = "default_multi_asr_anchor_index")]
     pub multi_asr_anchor_index: u8, // 1 or 2 (default 1)
+    #[serde(default)]
+    pub correction_dictionary_path: String,
+    #[serde(default)]
+    pub correction_background_path: String,
 }
 
 impl Default for AppSettings {
@@ -138,6 +144,8 @@ impl Default for AppSettings {
             multi_asr_engines: default_multi_asr_engines(),
             multi_asr_source_mode: default_multi_asr_source_mode(),
             multi_asr_anchor_index: default_multi_asr_anchor_index(),
+            correction_dictionary_path: String::new(),
+            correction_background_path: String::new(),
         }
     }
 }
@@ -309,6 +317,7 @@ fn save_provider_secret(
 ) -> Result<SaveProviderSecretResult, String> {
     // 1. 現在のTauriプロセスで直ちに参照可能にする
     std::env::set_var(&input.env_name, &input.api_key);
+    cli_tools::invalidate_auth_caches();
 
     // 2. 永続環境変数へ保存（Windows: setx）
     //    失敗してもErrを返さず、persisted: false + warningを返す
@@ -402,7 +411,10 @@ fn save_correction_settings(
     settings.correction_provider = provider;
     settings.correction_model = model;
     if let Some(m) = mode {
-        if m == "minimal" || m == "standard" || m == "aggressive" {
+        if matches!(
+            m.as_str(),
+            "minimal" | "conservative" | "standard" | "moderate" | "aggressive"
+        ) {
             settings.correction_mode = m;
         } else {
             settings.correction_mode = "standard".to_string();
@@ -549,13 +561,66 @@ fn get_correction_context_dir(app: &tauri::AppHandle) -> Result<PathBuf, String>
     Ok(dir)
 }
 
+fn resolve_effective_context_paths_from_settings(
+    dir: &std::path::Path,
+    settings: &AppSettings,
+) -> (PathBuf, bool, PathBuf, bool) {
+    let dict_custom = settings.correction_dictionary_path.trim();
+    let (dict_path, dict_is_custom) = if dict_custom.is_empty() {
+        (dir.join("dictionary.csv"), false)
+    } else {
+        (PathBuf::from(dict_custom), true)
+    };
+    let bg_custom = settings.correction_background_path.trim();
+    let (bg_path, bg_is_custom) = if bg_custom.is_empty() {
+        (dir.join("background.txt"), false)
+    } else {
+        (PathBuf::from(bg_custom), true)
+    };
+    (dict_path, dict_is_custom, bg_path, bg_is_custom)
+}
+
 #[tauri::command]
 fn get_correction_context_paths(app: tauri::AppHandle) -> Result<CorrectionContextPaths, String> {
     let dir = get_correction_context_dir(&app)?;
+    let settings = load_settings(&app);
+    let (dict_path, _, bg_path, _) = resolve_effective_context_paths_from_settings(&dir, &settings);
     Ok(CorrectionContextPaths {
         dir: dir.to_string_lossy().to_string(),
-        dictionary_path: dir.join("dictionary.csv").to_string_lossy().to_string(),
-        background_path: dir.join("background.txt").to_string_lossy().to_string(),
+        dictionary_path: dict_path.to_string_lossy().to_string(),
+        background_path: bg_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn set_correction_context_path(
+    app: tauri::AppHandle,
+    file_type: String,
+    path: String,
+) -> Result<CorrectionContextPaths, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("ファイルパスが空です".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.exists() || target.is_dir() {
+        return Err(format!("指定されたファイルが見つかりません: {trimmed}"));
+    }
+    let mut settings = load_settings(&app);
+    match file_type.as_str() {
+        "dictionary" => settings.correction_dictionary_path = trimmed.to_string(),
+        "background" => settings.correction_background_path = trimmed.to_string(),
+        other => return Err(format!("不正なファイル種別です: {other}")),
+    }
+    let cfg_path = settings_path(&app);
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(&cfg_path, json).map_err(|e| e.to_string())?;
+    let dir = get_correction_context_dir(&app)?;
+    let (dict_path, _, bg_path, _) = resolve_effective_context_paths_from_settings(&dir, &settings);
+    Ok(CorrectionContextPaths {
+        dir: dir.to_string_lossy().to_string(),
+        dictionary_path: dict_path.to_string_lossy().to_string(),
+        background_path: bg_path.to_string_lossy().to_string(),
     })
 }
 
@@ -589,18 +654,23 @@ fn open_correction_folder(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn open_correction_file(app: tauri::AppHandle, file_type: String) -> Result<(), String> {
     let dir = get_correction_context_dir(&app)?;
+    let settings = load_settings(&app);
+    let (dict_path, dict_is_custom, bg_path, bg_is_custom) =
+        resolve_effective_context_paths_from_settings(&dir, &settings);
     let target_path = match file_type.as_str() {
         "dictionary" => {
-            let p = dir.join("dictionary.csv");
-            ensure_initial_context_file(&p, "canonical,variants,category,note\n")
-                .map_err(|e| format!("dictionary.csv 初期ファイル作成に失敗: {e}"))?;
-            p
+            if !dict_is_custom {
+                ensure_initial_context_file(&dict_path, "canonical,variants,category,note\n")
+                    .map_err(|e| format!("dictionary.csv 初期ファイル作成に失敗: {e}"))?;
+            }
+            dict_path
         }
         "background" => {
-            let p = dir.join("background.txt");
-            ensure_initial_context_file(&p, "")
-                .map_err(|e| format!("background.txt 初期ファイル作成に失敗: {e}"))?;
-            p
+            if !bg_is_custom {
+                ensure_initial_context_file(&bg_path, "")
+                    .map_err(|e| format!("background.txt 初期ファイル作成に失敗: {e}"))?;
+            }
+            bg_path
         }
         other => return Err(format!("不正なファイル種別です: {other}")),
     };
@@ -611,16 +681,24 @@ fn open_correction_file(app: tauri::AppHandle, file_type: String) -> Result<(), 
     Ok(())
 }
 
-fn read_context_files_from_dir(
-    dir: &std::path::Path,
+fn read_context_files_from_paths(
+    dict_p: &std::path::Path,
+    dict_is_custom: bool,
+    bg_p: &std::path::Path,
+    bg_is_custom: bool,
     use_dict: bool,
     use_bg: bool,
 ) -> Result<CorrectionContextFiles, String> {
     let dictionary_content = if use_dict {
-        let dict_p = dir.join("dictionary.csv");
-        match fs::read_to_string(&dict_p) {
+        match fs::read_to_string(dict_p) {
             Ok(s) => Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dict_is_custom => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "選択された辞書ファイルが見つかりません: {}",
+                    dict_p.display()
+                ))
+            }
             Err(e) => return Err(format!("dictionary.csv の読み込みに失敗しました: {e}")),
         }
     } else {
@@ -628,10 +706,15 @@ fn read_context_files_from_dir(
     };
 
     let background_content = if use_bg {
-        let bg_p = dir.join("background.txt");
-        match fs::read_to_string(&bg_p) {
+        match fs::read_to_string(bg_p) {
             Ok(s) => Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !bg_is_custom => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "選択された背景情報ファイルが見つかりません: {}",
+                    bg_p.display()
+                ))
+            }
             Err(e) => return Err(format!("background.txt の読み込みに失敗しました: {e}")),
         }
     } else {
@@ -642,6 +725,21 @@ fn read_context_files_from_dir(
         dictionary_content,
         background_content,
     })
+}
+
+fn read_context_files_from_dir(
+    dir: &std::path::Path,
+    use_dict: bool,
+    use_bg: bool,
+) -> Result<CorrectionContextFiles, String> {
+    read_context_files_from_paths(
+        &dir.join("dictionary.csv"),
+        false,
+        &dir.join("background.txt"),
+        false,
+        use_dict,
+        use_bg,
+    )
 }
 
 #[tauri::command]
@@ -661,7 +759,10 @@ fn read_correction_context_files(
     }
 
     let dir = get_correction_context_dir(&app)?;
-    read_context_files_from_dir(&dir, use_dict, use_bg)
+    let settings = load_settings(&app);
+    let (dict_p, dict_is_custom, bg_p, bg_is_custom) =
+        resolve_effective_context_paths_from_settings(&dir, &settings);
+    read_context_files_from_paths(&dict_p, dict_is_custom, &bg_p, bg_is_custom, use_dict, use_bg)
 }
 
 // ---- Local ASR Transcription ----
@@ -6058,9 +6159,29 @@ pub fn run() {
             save_transcript_document,
             load_transcript_document,
             get_correction_context_paths,
+            set_correction_context_path,
             open_correction_folder,
             open_correction_file,
-            read_correction_context_files
+            read_correction_context_files,
+            get_node_prerequisites_status,
+            open_node_download_page,
+            check_node_winget_status,
+            run_node_winget_action,
+            check_npm_latest_status,
+            run_npm_latest_upgrade,
+            get_cli_tools_status,
+            get_codex_account_info,
+            install_cli_tool,
+            update_cli_tool,
+            recover_cli_tool_state,
+            check_cli_tools_latest_version,
+            get_cli_auth_status,
+            launch_cli_auth,
+            open_dsh_web_ui,
+            test_dsh_api_connection,
+            get_antigravity_cli_status,
+            check_antigravity_cli_latest_version,
+            update_antigravity_cli
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -6075,6 +6196,114 @@ pub fn run() {
             }
         }
     });
+}
+
+#[tauri::command]
+async fn get_node_prerequisites_status(
+    refresh: Option<bool>,
+) -> Result<cli_tools::NodePrerequisiteStatus, String> {
+    Ok(cli_tools::get_prerequisites_status_cached(refresh.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+fn open_node_download_page() -> Result<(), String> {
+    cli_tools::open_node_download_page()
+}
+
+#[tauri::command]
+async fn check_node_winget_status() -> Result<cli_tools::NodeWingetUpdateInfo, String> {
+    Ok(cli_tools::check_node_winget_status().await)
+}
+
+#[tauri::command]
+async fn run_node_winget_action(
+    action: cli_tools::NodeWingetAction,
+    package_id: String,
+) -> Result<cli_tools::NodeWingetActionResult, String> {
+    cli_tools::run_node_winget_action(action, package_id).await
+}
+
+#[tauri::command]
+async fn check_npm_latest_status() -> Result<cli_tools::NpmUpdateInfo, String> {
+    Ok(cli_tools::check_npm_latest_status().await)
+}
+
+#[tauri::command]
+async fn run_npm_latest_upgrade() -> Result<cli_tools::NpmUpgradeResult, String> {
+    Ok(cli_tools::run_npm_latest_upgrade().await)
+}
+
+#[tauri::command]
+async fn get_cli_tools_status(
+    refresh: Option<bool>,
+) -> Result<Vec<cli_tools::CliToolInfo>, String> {
+    cli_tools::get_cli_tools_status_cached(refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn get_codex_account_info(
+    refresh: Option<bool>,
+) -> Result<cli_tools::CodexAccountInfo, String> {
+    cli_tools::get_codex_account_info_cached(refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn install_cli_tool(name: String) -> Result<cli_tools::CliToolInfo, String> {
+    cli_tools::run_cli_install(&name).await
+}
+
+#[tauri::command]
+async fn update_cli_tool(name: String, check_id: String) -> Result<cli_tools::CliToolInfo, String> {
+    cli_tools::run_cli_update(&name, &check_id).await
+}
+
+#[tauri::command]
+async fn recover_cli_tool_state(name: String) -> Result<cli_tools::CliToolInfo, String> {
+    cli_tools::recover_cli_tool_state(&name).await
+}
+
+#[tauri::command]
+async fn check_cli_tools_latest_version() -> Result<Vec<cli_tools::CliToolInfo>, String> {
+    cli_tools::check_cli_tools_latest_version().await
+}
+
+#[tauri::command]
+async fn get_cli_auth_status(refresh: Option<bool>) -> Result<Vec<cli_tools::CliAuthInfo>, String> {
+    cli_tools::get_cli_auth_status_cached(refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+fn launch_cli_auth(app: tauri::AppHandle, tool_name: String) -> Result<(), String> {
+    let resource_dir = app.path().resource_dir().ok();
+    cli_tools::launch_cli_auth_with_resource_dir(&tool_name, resource_dir.as_deref())
+}
+
+#[tauri::command]
+fn open_dsh_web_ui() -> Result<cli_tools::DshOpenWebResponse, String> {
+    cli_tools::open_dsh_web_ui()
+}
+
+#[tauri::command]
+async fn test_dsh_api_connection() -> Result<cli_tools::DshApiConnectionTestResult, String> {
+    Ok(cli_tools::test_dsh_api_connection().await)
+}
+
+#[tauri::command]
+async fn get_antigravity_cli_status(
+    refresh: Option<bool>,
+) -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
+    Ok(cli_tools::get_antigravity_cli_status(refresh).await)
+}
+
+#[tauri::command]
+async fn check_antigravity_cli_latest_version(
+) -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
+    Ok(cli_tools::check_antigravity_cli_latest_version().await)
+}
+
+#[tauri::command]
+async fn update_antigravity_cli() -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
+    cli_tools::update_antigravity_cli().await
 }
 
 #[cfg(test)]
@@ -9944,6 +10173,51 @@ mod tests {
         assert_eq!(settings.correction_enabled, false);
         assert_eq!(settings.correction_provider, "ollama");
         assert_eq!(settings.correction_model, "");
+        assert_eq!(settings.correction_mode, "standard");
+        assert_eq!(settings.correction_dictionary_path, "");
+        assert_eq!(settings.correction_background_path, "");
+    }
+
+    #[test]
+    fn test_resolve_and_read_custom_context_paths() {
+        let dir = std::env::temp_dir().join(format!("asr_test_custom_ctx_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let custom_dict = dir.join("custom_dict.csv");
+        let custom_bg = dir.join("custom_bg.txt");
+        fs::write(&custom_dict, "canonical,variants\nAI,人工知能\n").expect("write dict");
+        fs::write(&custom_bg, "カスタム背景").expect("write bg");
+
+        let mut settings = AppSettings::default();
+        // Default fallback when custom paths are empty
+        let (d0, d0_custom, b0, b0_custom) =
+            resolve_effective_context_paths_from_settings(&dir, &settings);
+        assert_eq!(d0, dir.join("dictionary.csv"));
+        assert!(!d0_custom);
+        assert_eq!(b0, dir.join("background.txt"));
+        assert!(!b0_custom);
+        let missing_default = read_context_files_from_paths(&d0, d0_custom, &b0, b0_custom, true, true)
+            .expect("missing default should return None");
+        assert_eq!(missing_default.dictionary_content, None);
+        assert_eq!(missing_default.background_content, None);
+
+        // Custom paths override default
+        settings.correction_dictionary_path = custom_dict.to_string_lossy().to_string();
+        settings.correction_background_path = custom_bg.to_string_lossy().to_string();
+        let (d1, d1_custom, b1, b1_custom) =
+            resolve_effective_context_paths_from_settings(&dir, &settings);
+        assert!(d1_custom);
+        assert!(b1_custom);
+        let res = read_context_files_from_paths(&d1, d1_custom, &b1, b1_custom, true, true)
+            .expect("custom files should load");
+        assert_eq!(res.dictionary_content.as_deref(), Some("canonical,variants\nAI,人工知能\n"));
+        assert_eq!(res.background_content.as_deref(), Some("カスタム背景"));
+
+        // Missing custom file returns Err
+        let missing_custom = dir.join("nonexistent.csv");
+        let err = read_context_files_from_paths(&missing_custom, true, &b1, true, true, false);
+        assert!(err.is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

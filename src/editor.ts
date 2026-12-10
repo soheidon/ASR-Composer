@@ -22,7 +22,7 @@ import {
   type CorrectionMode,
 } from "./correction";
 import { OllamaCorrectionProvider } from "./ollama-provider";
-import { resolveCorrectionProvider } from "./correction-settings";
+import { resolveCorrectionProviderDetailed } from "./correction-settings";
 import { loadCorrectionContext } from "./correction-context";
 
 // Tauri invokeラッパー型
@@ -513,13 +513,22 @@ export async function runLlmCorrection(): Promise<void> {
     if (customCorrectionProvider) {
       provider = customCorrectionProvider;
     } else {
-      const resolved = await resolveCorrectionProvider(invokeFn || invokeTauri);
+      const resolution = await resolveCorrectionProviderDetailed(invokeFn || invokeTauri);
 
       if (isCancelled()) {
         return;
       }
 
-      if (!resolved || !resolved.model) {
+      if (resolution.status === "unsupported_provider") {
+        await showAppDialog({
+          title: "未対応の補正Provider",
+          message: `選択中の補正Provider（${resolution.providerId}）は実行アダプター未対応のため補正を実行できません。Ollamaを選択してください。`,
+          type: "info",
+        });
+        return;
+      }
+
+      if (resolution.status !== "ready" || !resolution.provider.model) {
         await showAppDialog({
           title: "Ollamaモデル未設定",
           message: "Ollamaのモデルが選択されていません。設定画面でモデルを選択してください。",
@@ -528,6 +537,7 @@ export async function runLlmCorrection(): Promise<void> {
         return;
       }
 
+      const resolved = resolution.provider;
       mode = resolved.mode;
 
       provider = new OllamaCorrectionProvider({

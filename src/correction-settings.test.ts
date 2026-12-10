@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   resolveCorrectionProvider,
+  resolveCorrectionProviderDetailed,
   saveCorrectionSettings,
   type SavedAppSettings,
 } from "./correction-settings";
@@ -80,8 +81,8 @@ describe("correction-settings.ts", () => {
       });
     });
 
-    it("Correction Mode: minimal / standard / aggressive を正しく解決する", async () => {
-      for (const mode of ["minimal", "standard", "aggressive"] as const) {
+    it("Correction Mode: 5段階 (minimal / conservative / standard / moderate / aggressive) を正しく解決する", async () => {
+      for (const mode of ["minimal", "conservative", "standard", "moderate", "aggressive"] as const) {
         const mockSettings: SavedAppSettings = {
           providers: { ollama: { base_url: "http://localhost:11434", default_model: "test-model" } },
           asr_mode: "local",
@@ -188,6 +189,27 @@ describe("correction-settings.ts", () => {
         useDictionary: true,
         useBackground: false,
       });
+    });
+
+    it("api / cli / api:* / cli:* 指定時は ollama へフォールバックせず unsupported_provider を返す", async () => {
+      for (const [providerId, modelId] of [
+        ["api", ""],
+        ["cli", ""],
+        ["api:deepseek", ""],
+        ["cli:codex", ""],
+        ["cli:antigravity", "neon"],
+      ]) {
+        const mockInvoke = vi.fn().mockResolvedValue({
+          providers: { ollama: { base_url: "http://localhost:11434", default_model: "gemma3:4b" } },
+          correction_provider: providerId,
+          correction_model: modelId,
+        });
+        expect(await resolveCorrectionProvider(mockInvoke as any)).toBeNull();
+        expect(await resolveCorrectionProviderDetailed(mockInvoke as any)).toEqual({
+          status: "unsupported_provider",
+          providerId,
+        });
+      }
     });
   });
 });

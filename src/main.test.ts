@@ -6,6 +6,7 @@ import {
   setGoogleSttAdvancedOpen,
 } from "./provider-config-save";
 import { asrProviders } from "./providers";
+import { LLM_API_KEY_PROVIDERS } from "./features/gateway-api-settings";
 import {
   setupWindowCloseGuard,
   requestAppClose,
@@ -20,7 +21,17 @@ import {
   setSelectedAudioFileForTest,
   resetDockerStatusRevisionForTest,
   loadAndRenderDockerStatus,
+  encodeCorrectionCompositeValue,
+  parseCompositeCorrectionSelection,
+  toCorrectionUiSelection,
+  restoreCorrectionSelection,
+  computeCenteredDropdownPosition,
+  closeCorrectionModelMenu,
+  getCorrectionThinkingAndEffortConfig,
+  loadAndRenderCorrectionContextPaths,
+  setFileOpenDialogForTest,
 } from "./main";
+import { getCodexReviewerModels, MODEL_CAPABILITIES, MODEL_CATALOG } from "./modelCapabilities";
 import {
   setEditorDocument,
   isEditorDirty,
@@ -4431,6 +4442,1073 @@ describe("Persistent Workspace DOM Retention", () => {
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(item2.dataset.googleProjectId).toBe("manual-proj-999");
+  });
+
+  it("splits ASR API settings (#subpage-settings) and correction LLM API settings (#subpage-settings-llm-api) into independent pages", async () => {
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          providers: {
+            deepseek: {
+              env_name: "DEEPSEEK_API_KEY",
+              base_url: "https://api.deepseek.com",
+              default_model: "deepseek-reasoner",
+            },
+          },
+        };
+      }
+      if (cmd === "get_env_var") {
+        return "sk-ds-test";
+      }
+      if (cmd === "google_auth_get_status") {
+        return { state: "disconnected", accountEmail: null, projectId: null, projectVerified: false };
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings");
+    const asrSubpage = document.getElementById("subpage-settings");
+    const llmSubpage = document.getElementById("subpage-settings-llm-api");
+    expect(asrSubpage).toBeTruthy();
+    expect(llmSubpage).toBeTruthy();
+    expect(asrSubpage!.classList.contains("hidden")).toBe(false);
+    expect(llmSubpage!.classList.contains("hidden")).toBe(true);
+
+    // #subpage-settings contains only timestamp-supported ASR providers (google_stt, xiaomi_mimo_asr)
+    const asrCardIds = Array.from(
+      asrSubpage!.querySelectorAll<HTMLElement>(".accordion-item[data-provider-id]"),
+    ).map((el) => el.dataset.providerId);
+    expect(asrCardIds).toEqual(["google_stt", "xiaomi_mimo_asr"]);
+    expect(asrCardIds).not.toContain("openai_audio");
+    expect(asrCardIds).not.toContain("deepseek");
+    expect(asrCardIds).not.toContain("openai");
+
+    // Navigate to settings-llm-api (mounts React ApiKeyPanel without dashboard visibility checkboxes)
+    await navigateTo("settings-llm-api");
+    expect(asrSubpage!.classList.contains("hidden")).toBe(true);
+    expect(llmSubpage!.classList.contains("hidden")).toBe(false);
+
+    await vi.waitFor(() => {
+      expect(llmSubpage!.querySelector('[data-testid="gateway-api-key-panel"]')).toBeTruthy();
+    });
+    expect(llmSubpage!.querySelector('[data-testid="gateway-api-provider-row-deepseek"]')).toBeTruthy();
+    expect(llmSubpage!.querySelector('[data-testid="gateway-api-provider-row-kimi-code"]')).toBeTruthy();
+    expect(llmSubpage!.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("extends dashboard correction Provider selector with 3-way (Ollama / API / CLI) and grouped model selection", async () => {
+    const fetchModelsCalls: string[] = [];
+    const savedConfigs: any[] = [];
+    const savedCorrectionPayloads: any[] = [];
+    setTauriInvokeForTest((async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "load_api_settings") {
+        return {
+          providers: {
+            ollama: { base_url: "http://localhost:11434", default_model: "gemma3:4b" },
+            deepseek: { env_name: "DEEPSEEK_API_KEY", base_url: "https://api.deepseek.com", default_model: "deepseek-reasoner" },
+          },
+          correction_enabled: true,
+          correction_provider: "ollama",
+          correction_model: "",
+          correction_mode: "standard",
+        };
+      }
+      if (cmd === "fetch_models") {
+        const pid = String(args?.providerId ?? "");
+        fetchModelsCalls.push(pid);
+        return pid === "ollama" ? ["gemma3:4b"] : [];
+      }
+      if (cmd === "save_correction_settings") {
+        savedCorrectionPayloads.push(args?.settings ?? args?.input ?? args);
+        return undefined;
+      }
+      if (cmd === "save_provider_config") {
+        savedConfigs.push(args?.input);
+        return undefined;
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const correctionRow = document.getElementById("correctionRow")!;
+    const controlsRow = document.getElementById("correctionControlsRow")!;
+    const modeReasoningRow = document.getElementById("correctionModeReasoningRow")!;
+    const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement;
+    const modelWrap = document.getElementById("correctionModelWrap") as HTMLElement;
+    const modelTrigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement;
+    const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    const modeSelect = document.getElementById("correctionModeSelect") as HTMLSelectElement;
+    const reasoningWrap = document.getElementById("correctionReasoningWrap") as HTMLElement;
+    const thinkingSubWrap = document.getElementById("correctionThinkingSubWrap") as HTMLElement;
+    const effortSubWrap = document.getElementById("correctionEffortSubWrap") as HTMLElement;
+    const reasoningSelect = document.getElementById("correctionReasoningSelect") as HTMLSelectElement;
+    const effortSelect = document.getElementById("correctionEffortSelect") as HTMLSelectElement;
+
+    // Refresh & settings icon buttons are removed (§24); 思考モード/エフォート live right after モデル in row 1, 修正幅 lives in row 2 (§28)
+    expect(document.getElementById("btnRefreshCorrectionModels")).toBeNull();
+    expect(document.getElementById("btnCorrectionSettings")).toBeNull();
+    expect(correctionRow.querySelector("#correctionModeSelect")).toBeNull();
+    expect(controlsRow.querySelector("#correctionReasoningWrap")).toBe(reasoningWrap);
+    expect(modeReasoningRow.querySelector("#correctionReasoningWrap")).toBeNull();
+    expect(modeReasoningRow.querySelector("#correctionModeSelect")).toBe(modeSelect);
+    expect(Boolean(modelTrigger.compareDocumentPosition(reasoningWrap) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(modelWrap.style.maxWidth).toBe("260px");
+    expect(thinkingSubWrap.querySelector("label")?.textContent).toBe("思考モード");
+    expect(document.getElementById("correctionModeSubWrap")?.querySelector("label")?.textContent).toBe("修正幅");
+
+    // Provider select has strictly 3 choices: Ollama, API, CLI
+    expect(Array.from(providerSelect.options).map((o) => o.value)).toEqual(["ollama", "api", "cli"]);
+
+    // Switch to API -> auto-selects first real model without "プロバイダー未選択" or "既定モデルを使用"
+    providerSelect.value = "api";
+    providerSelect.dispatchEvent(new Event("change"));
+    const firstDeepSeekModel = LLM_API_KEY_PROVIDERS[0].preferredModels[0];
+    const deepseekFirstVal = encodeCorrectionCompositeValue("api:deepseek", firstDeepSeekModel);
+    const deepseekReasonerVal = encodeCorrectionCompositeValue("api:deepseek", "deepseek-reasoner");
+    await vi.waitFor(() => {
+      expect(Array.from(modelSelect.options).map((o) => o.value)).toContain(deepseekFirstVal);
+      expect(Array.from(modelSelect.options).map((o) => o.value)).toContain(deepseekReasonerVal);
+      expect(savedCorrectionPayloads.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(Array.from(modelSelect.options).map((o) => o.textContent)).not.toContain("API（プロバイダー未選択）");
+    expect(Array.from(modelSelect.options).some((o) => (o.textContent || "").includes("既定モデルを使用"))).toBe(false);
+    expect(Array.from(modelSelect.querySelectorAll("optgroup")).map((g) => g.label)).toEqual(
+      expect.arrayContaining(["DeepSeek", "Kimi Code", "OpenRouter"]),
+    );
+    expect(modelSelect.value).toBe(deepseekFirstVal);
+    expect(savedCorrectionPayloads[savedCorrectionPayloads.length - 1]).toEqual(
+      expect.objectContaining({
+        provider: "api:deepseek",
+        model: firstDeepSeekModel,
+      }),
+    );
+
+    // toggleable API model: 思考モード ("normal" / "thinking") + エフォート (separate select, shown only when thinking)
+    await vi.waitFor(() => {
+      expect(reasoningWrap.style.display).toBe("flex");
+      expect(thinkingSubWrap.style.display).toBe("flex");
+      expect(Array.from(reasoningSelect.options).map((o) => ({ value: o.value, label: o.textContent }))).toEqual([
+        { value: "normal", label: "通常 (OFF)" },
+        { value: "thinking", label: "思考 (ON)" },
+      ]);
+    });
+
+    reasoningSelect.value = "thinking";
+    reasoningSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(effortSubWrap.style.display).toBe("flex");
+      expect(effortSelect.options.length).toBeGreaterThan(0);
+    });
+    const chosenEffort = effortSelect.options[effortSelect.options.length - 1].value;
+    effortSelect.value = chosenEffort;
+    effortSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.length).toBeGreaterThan(0);
+    });
+    expect(savedConfigs[savedConfigs.length - 1]).toEqual(
+      expect.objectContaining({
+        providerId: "deepseek",
+        defaultModel: firstDeepSeekModel,
+        options: expect.objectContaining({
+          thinking_mode: "thinking",
+          reasoning_effort: chosenEffort,
+        }),
+      }),
+    );
+
+    // Switching 推論 -> "normal" hides effort subgroup and clears stale reasoning_effort
+    const beforeNormalCount = savedConfigs.length;
+    reasoningSelect.value = "normal";
+    reasoningSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.length).toBeGreaterThan(beforeNormalCount);
+    });
+    expect(effortSubWrap.style.display).toBe("none");
+    expect(savedConfigs[savedConfigs.length - 1].options.thinking_mode).toBe("normal");
+    expect(savedConfigs[savedConfigs.length - 1].options.reasoning_effort).toBeUndefined();
+
+    // forcedThinkingOptions model transition: poolside/laguna-s-2.1 (OpenRouter)
+    const forcedVal = encodeCorrectionCompositeValue("api:openrouter", "poolside/laguna-s-2.1");
+    if (Array.from(modelSelect.options).some((o) => o.value === forcedVal)) {
+      modelSelect.value = forcedVal;
+      modelSelect.dispatchEvent(new Event("change"));
+      await vi.waitFor(() => {
+        expect(thinkingSubWrap.style.display).toBe("flex");
+        expect(effortSubWrap.style.display).toBe("none");
+        expect(Array.from(reasoningSelect.options).map((o) => o.value)).toEqual(
+          expect.arrayContaining(["thinking:max", "normal:"]),
+        );
+      });
+      const beforeForcedMax = savedConfigs.length;
+      reasoningSelect.value = "thinking:max";
+      reasoningSelect.dispatchEvent(new Event("change"));
+      await vi.waitFor(() => {
+        expect(savedConfigs.length).toBeGreaterThan(beforeForcedMax);
+      });
+      expect(savedConfigs[savedConfigs.length - 1]).toEqual(
+        expect.objectContaining({
+          providerId: "openrouter",
+          defaultModel: "poolside/laguna-s-2.1",
+          options: expect.objectContaining({ thinking_mode: "thinking", reasoning_effort: "max" }),
+        }),
+      );
+      const beforeForcedOff = savedConfigs.length;
+      reasoningSelect.value = "normal:";
+      reasoningSelect.dispatchEvent(new Event("change"));
+      await vi.waitFor(() => {
+        expect(savedConfigs.length).toBeGreaterThan(beforeForcedOff);
+      });
+      expect(savedConfigs[savedConfigs.length - 1].options.thinking_mode).toBe("normal");
+      expect(savedConfigs[savedConfigs.length - 1].options.reasoning_effort).toBeUndefined();
+    }
+
+    // forcedThinkingOptions with low / high / off (tencent/hy3) preserves every level without collapsing
+    const hy3Val = encodeCorrectionCompositeValue("api:openrouter", "tencent/hy3");
+    expect(Array.from(modelSelect.options).some((o) => o.value === hy3Val)).toBe(true);
+    modelSelect.value = hy3Val;
+    modelSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(thinkingSubWrap.style.display).toBe("flex");
+      expect(effortSubWrap.style.display).toBe("none");
+      expect(Array.from(reasoningSelect.options).map((o) => o.value)).toEqual([
+        "normal:",
+        "thinking:low",
+        "thinking:high",
+      ]);
+    });
+    const beforeHy3Low = savedConfigs.length;
+    reasoningSelect.value = "thinking:low";
+    reasoningSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.length).toBeGreaterThan(beforeHy3Low);
+    });
+    expect(savedConfigs[savedConfigs.length - 1]).toEqual(
+      expect.objectContaining({
+        providerId: "openrouter",
+        defaultModel: "tencent/hy3",
+        options: expect.objectContaining({ thinking_mode: "thinking", reasoning_effort: "low" }),
+      }),
+    );
+
+    // forcedThinkingOptions with off / on (inclusionai/ling-3.0-flash:free) maps to 通常 (OFF) / 思考 (ON)
+    const lingCfg = getCorrectionThinkingAndEffortConfig("api:openrouter", "inclusionai/ling-3.0-flash:free");
+    expect(lingCfg.mode).toBe("forced");
+    expect(lingCfg.thinkingOptions).toEqual([
+      { value: "normal:", label: "通常 (OFF)" },
+      { value: "thinking:", label: "思考 (ON)" },
+    ]);
+
+    // Switch to CLI -> populates CLI optgroups without "プロバイダー未選択" or "既定モデルを使用", auto-selects first Codex model
+    const beforeCliFetchCount = fetchModelsCalls.length;
+    const beforeCliSwitchCount = savedCorrectionPayloads.length;
+    const firstCodexModel = getCodexReviewerModels()[0].id;
+    const codexFirstVal = encodeCorrectionCompositeValue("cli:codex", firstCodexModel);
+    providerSelect.value = "cli";
+    providerSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(Array.from(modelSelect.options).map((o) => o.value)).toContain(codexFirstVal);
+      expect(savedCorrectionPayloads.length).toBe(beforeCliSwitchCount + 1);
+    });
+    expect(fetchModelsCalls.length).toBe(beforeCliFetchCount);
+    expect(Array.from(modelSelect.options).map((o) => o.textContent)).not.toContain("CLI（プロバイダー未選択）");
+    expect(Array.from(modelSelect.options).some((o) => (o.textContent || "").includes("既定モデルを使用"))).toBe(false);
+    expect(Array.from(modelSelect.querySelectorAll("optgroup")).map((g) => g.label)).toEqual([
+      "Codex CLI",
+      "DeepSeek Harness CLI",
+      "Antigravity CLI",
+    ]);
+    expect(modelSelect.value).toBe(codexFirstVal);
+    expect(savedCorrectionPayloads[savedCorrectionPayloads.length - 1]).toEqual(
+      expect.objectContaining({
+        provider: "cli:codex",
+        model: firstCodexModel,
+      }),
+    );
+    expect(reasoningWrap.style.display).toBe("flex");
+    expect(thinkingSubWrap.style.display).toBe("none");
+    expect(effortSubWrap.style.display).toBe("flex");
+    expect(document.getElementById("correctionEffortWrap")?.style.flex).toContain("124px");
+    const codexEfforts = Array.from(effortSelect.options).map((o) => o.value);
+    expect(codexEfforts).not.toContain("");
+    expect(codexEfforts).toEqual(expect.arrayContaining(["medium", "high"]));
+    expect(effortSelect.value).toBe(getCodexReviewerModels()[0].defaultEffort || codexEfforts[0]);
+    const beforeCliEffortSave = savedConfigs.length;
+    effortSelect.value = "high";
+    effortSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.length).toBeGreaterThan(beforeCliEffortSave);
+    });
+    expect(savedConfigs[savedConfigs.length - 1]).toEqual(
+      expect.objectContaining({
+        providerId: "cli:codex",
+        defaultModel: firstCodexModel,
+        options: expect.objectContaining({ reasoning_effort: "high" }),
+      }),
+    );
+
+    // Disable & re-enable LLM補正 checkbox -> syncs disabled & opacity on row 1/2 without losing subgroup visibility
+    const enabledCheckbox = document.getElementById("correctionEnabledCheckbox") as HTMLInputElement;
+    enabledCheckbox.checked = false;
+    enabledCheckbox.dispatchEvent(new Event("change"));
+    expect(modelTrigger.disabled).toBe(true);
+    expect(modeSelect.disabled).toBe(true);
+    expect(reasoningSelect.disabled).toBe(true);
+    expect(effortSelect.disabled).toBe(true);
+    expect(controlsRow.style.opacity).toBe("0.5");
+    expect(modeReasoningRow.style.opacity).toBe("0.5");
+
+    enabledCheckbox.checked = true;
+    enabledCheckbox.dispatchEvent(new Event("change"));
+    expect(modelTrigger.disabled).toBe(false);
+    expect(modeSelect.disabled).toBe(false);
+    expect(reasoningSelect.disabled).toBe(false);
+    expect(effortSelect.disabled).toBe(false);
+    expect(controlsRow.style.opacity).toBe("");
+    expect(modeReasoningRow.style.opacity).toBe("");
+    expect(effortSubWrap.style.display).toBe("flex");
+
+    // Antigravity CLI exposes Gemini 4 Neon / Carbon / Hydrogen with effort selector (low, medium, high — no CLI既定) (§31/§34)
+    const agyGroup = Array.from(modelSelect.querySelectorAll("optgroup")).find((g) => g.label === "Antigravity CLI")!;
+    expect(agyGroup).toBeTruthy();
+    const agyOptions = Array.from(agyGroup.querySelectorAll("option"));
+    expect(agyOptions.map((o) => ({ value: o.value, label: o.textContent }))).toEqual([
+      { value: encodeCorrectionCompositeValue("cli:antigravity", "neon"), label: "Gemini 4 Neon" },
+      { value: encodeCorrectionCompositeValue("cli:antigravity", "carbon"), label: "Gemini 4 Carbon" },
+      { value: encodeCorrectionCompositeValue("cli:antigravity", "hydrogen"), label: "Gemini 4 Hydrogen" },
+    ]);
+
+    for (const agyModelId of ["neon", "carbon", "hydrogen"] as const) {
+      const beforeCount = savedCorrectionPayloads.length;
+      modelSelect.value = encodeCorrectionCompositeValue("cli:antigravity", agyModelId);
+      modelSelect.dispatchEvent(new Event("change"));
+      await vi.waitFor(() => {
+        expect(savedCorrectionPayloads.length).toBeGreaterThan(beforeCount);
+      });
+      expect(savedCorrectionPayloads[savedCorrectionPayloads.length - 1]).toEqual(
+        expect.objectContaining({
+          provider: "cli:antigravity",
+          model: agyModelId,
+        }),
+      );
+      expect(reasoningWrap.style.display).toBe("flex");
+      expect(thinkingSubWrap.style.display).toBe("none");
+      expect(effortSubWrap.style.display).toBe("flex");
+      expect(reasoningSelect.options.length).toBe(0);
+      expect(Array.from(effortSelect.options).map((o) => o.value)).toEqual(["low", "medium", "high"]);
+      expect(effortSelect.value).toBe("medium");
+
+      const uiSel = toCorrectionUiSelection("cli:antigravity", agyModelId);
+      expect(uiSel.providerCategory).toBe("cli");
+      expect(parseCompositeCorrectionSelection(uiSel.providerCategory, uiSel.modelValue)).toEqual({
+        provider: "cli:antigravity",
+        model: agyModelId,
+      });
+    }
+
+    const beforeAgyEffort = savedConfigs.length;
+    effortSelect.value = "high";
+    effortSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.length).toBeGreaterThan(beforeAgyEffort);
+    });
+    expect(savedConfigs[savedConfigs.length - 1]).toEqual(
+      expect.objectContaining({
+        providerId: "cli:antigravity",
+        defaultModel: "hydrogen",
+        options: expect.objectContaining({ reasoning_effort: "high" }),
+      }),
+    );
+
+    // Transition back to Ollama -> hides reasoning wrap completely
+    providerSelect.value = "ollama";
+    providerSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(reasoningWrap.style.display).toBe("none");
+    });
+  });
+
+  it("centers custom model dropdown on trigger with safe clamping, syncs selection/disabled state, and dismisses cleanly", async () => {
+    // Pure positioning helper checks: centered around triggerCenterY
+    const centered = computeCenteredDropdownPosition(
+      { left: 200, top: 380, width: 180, height: 32 },
+      260,
+      300,
+      1024,
+      768,
+    );
+    expect(centered.top).toBe(246); // (380 + 16) - 150 = 246
+    expect(centered.left).toBe(200);
+
+    // Tall menu (> viewportHeight - 16) clamps non-inverted to top=8 and maxHeight=viewportHeight-16
+    const tall = computeCenteredDropdownPosition(
+      { left: 900, top: 350, width: 180, height: 32 },
+      300,
+      900,
+      1024,
+      400,
+    );
+    expect(tall.top).toBe(8);
+    expect(tall.maxHeight).toBe(384);
+    expect(tall.left).toBeLessThanOrEqual(1024 - 300 - 8);
+
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          providers: { ollama: { base_url: "http://localhost:11434", default_model: "gemma3:4b" } },
+          correction_enabled: true,
+          correction_provider: "cli:codex",
+          correction_model: getCodexReviewerModels()[0].id,
+          correction_mode: "standard",
+        };
+      }
+      if (cmd === "fetch_models") return [];
+      if (cmd === "save_correction_settings") return undefined;
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const trigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement;
+    const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    const enabledCheckbox = document.getElementById("correctionEnabledCheckbox") as HTMLInputElement;
+    expect(trigger).toBeTruthy();
+    expect(trigger.disabled).toBe(false);
+
+    // Open custom dropdown -> menu becomes visible and selects Neon via click
+    trigger.click();
+    const menu = document.getElementById("correctionModelMenu") as HTMLElement;
+    expect(menu).toBeTruthy();
+    expect(menu.style.display).toBe("block");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+    const neonVal = encodeCorrectionCompositeValue("cli:antigravity", "neon");
+    const neonBtn = menu.querySelector<HTMLButtonElement>(`button[data-value='${neonVal}']`)!;
+    expect(neonBtn).toBeTruthy();
+    neonBtn.click();
+    expect(modelSelect.value).toBe(neonVal);
+    expect(trigger.textContent).toBe("Gemini 4 Neon");
+    expect(menu.style.display).toBe("none");
+
+    // Reopen and close via Escape
+    trigger.click();
+    expect(menu.style.display).toBe("block");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(menu.style.display).toBe("none");
+
+    // Reopen and close via outside click
+    trigger.click();
+    expect(menu.style.display).toBe("block");
+    document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(menu.style.display).toBe("none");
+
+    // Reopen and close via navigateTo
+    trigger.click();
+    expect(menu.style.display).toBe("block");
+    closeCorrectionModelMenu();
+    expect(menu.style.display).toBe("none");
+
+    // Disabled checkbox syncs to trigger
+    enabledCheckbox.checked = false;
+    enabledCheckbox.dispatchEvent(new Event("change"));
+    expect(trigger.disabled).toBe(true);
+  });
+
+  it("renders transcribe page in 2-column layout (left: inputFileSection, right: settings/actions/results) without affecting other pages", async () => {
+    await navigateTo("transcribe");
+    const workspace = document.getElementById("page-transcribe")!;
+    const layout = workspace.querySelector(".content-wrapper.transcribe-layout");
+    expect(layout).toBeTruthy();
+
+    const leftCol = layout!.querySelector(".transcribe-left-col")!;
+    const rightCol = layout!.querySelector(".transcribe-right-col")!;
+    expect(leftCol).toBeTruthy();
+    expect(rightCol).toBeTruthy();
+
+    // Left column holds brand, input file section, dropzone, and action row (#startBtn / #cancelBtn / #cancelMultiAsrBtn)
+    const brandEl = leftCol.querySelector(".transcribe-brand")!;
+    expect(brandEl).toBeTruthy();
+    expect(brandEl.querySelector(".transcribe-brand-icon")).toBeTruthy();
+    expect(brandEl.querySelector(".transcribe-brand-name")?.textContent).toBe("ASR Composer");
+    const inputFileSection = leftCol.querySelector("#inputFileSection")!;
+    expect(inputFileSection).toBeTruthy();
+    const actionRow = leftCol.querySelector(".action-row")!;
+    expect(actionRow).toBeTruthy();
+    expect(Boolean(brandEl.compareDocumentPosition(inputFileSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(inputFileSection.compareDocumentPosition(actionRow) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(leftCol.querySelector("#dropZone")).toBeTruthy();
+    expect(leftCol.querySelector("#selectFileBtn")).toBeTruthy();
+    const startBtn = leftCol.querySelector<HTMLButtonElement>("#startBtn")!;
+    expect(startBtn).toBeTruthy();
+    expect(leftCol.querySelector("#cancelBtn")).toBeTruthy();
+    expect(leftCol.querySelector("#cancelMultiAsrBtn")).toBeTruthy();
+    const dropZoneTextEl = leftCol.querySelector<HTMLElement>("#dropZone .drop-zone-text")!;
+    expect(dropZoneTextEl.innerHTML).toContain("<br");
+    expect(dropZoneTextEl.innerHTML.replace(/\s+/g, "")).toBe("音声ファイルをドロップするか<br>クリックして選択");
+    expect(leftCol.querySelector("#correctionSection")).toBeNull();
+
+    // Right column holds ASR settings, correction, output settings, progress, and results (not brand or .action-row / #startBtn)
+    expect(rightCol.querySelector(".transcribe-brand")).toBeNull();
+    expect(rightCol.querySelector(".action-row")).toBeNull();
+    expect(rightCol.querySelector("#startBtn")).toBeNull();
+    expect(rightCol.querySelector("#cancelBtn")).toBeNull();
+    expect(rightCol.querySelector("#cancelMultiAsrBtn")).toBeNull();
+    for (const selector of [
+      "#asrExecutionModeRow",
+      "#singleAsrEngineRow",
+      "#correctionSection",
+      "#outputPathInput",
+      "#multiAsrProgressSection",
+      "#multiAsrResultSection",
+      "#transcribeProgressSection",
+      "#resultSection",
+    ]) {
+      expect(rightCol.querySelector(selector)).toBeTruthy();
+    }
+
+    // Moved #startBtn retains click handler wiring
+    const dialogSpy = vi.spyOn(statusModule, "showAppDialog").mockResolvedValue();
+    setSelectedAudioFileForTest(null);
+    startBtn.click();
+    await vi.waitFor(() => {
+      expect(dialogSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // All IDs within page-transcribe remain unique
+    const allIds = Array.from(workspace.querySelectorAll<HTMLElement>("[id]")).map((el) => el.id);
+    expect(allIds.length).toBe(new Set(allIds).size);
+
+    // Other pages' .content-wrapper remain unaffected (no .transcribe-layout or .transcribe-brand)
+    await navigateTo("merge");
+    const mergeWrapper = document.querySelector("#page-merge .content-wrapper");
+    expect(mergeWrapper).toBeTruthy();
+    expect(mergeWrapper!.classList.contains("transcribe-layout")).toBe(false);
+    expect(document.querySelector("#page-merge .transcribe-brand")).toBeNull();
+
+    // Verify 1024px responsive fallback & sticky reset in styles.css
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+    expect(cssText).toMatch(/\.content-wrapper\.transcribe-layout\s*\{[^}]*grid-template-columns:/s);
+    expect(cssText).toMatch(/@media\s*\(max-width:\s*1024px\)\s*\{[\s\S]*?\.content-wrapper\.transcribe-layout\s*\{[^}]*grid-template-columns:\s*1fr/);
+    expect(cssText).toMatch(/@media\s*\(max-width:\s*1024px\)\s*\{[\s\S]*?\.transcribe-left-col\s*\{[^}]*position:\s*static/);
+  });
+
+  it("renders centered tab navigation in .app-header without brand and preserves nav, window button, and drag-area wiring", async () => {
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+
+    expect(cssText).toMatch(/\.app-header\s*\{[^}]*grid-template-columns:\s*minmax\(16px,\s*1fr\)\s+auto\s+minmax\(max-content,\s*1fr\)/s);
+    expect(cssText).toMatch(/\.header-left\s*\{[^}]*grid-column:\s*2;[^}]*justify-self:\s*center;[^}]*z-index:\s*1;/s);
+    expect(cssText).toMatch(/\.header-nav\s*\{[^}]*border-radius:\s*10px;[^}]*background:\s*var\(--surface-container\);[^}]*border:\s*1px solid var\(--outline-variant\);/s);
+    expect(cssText).toMatch(/\.nav-link\.active\s*\{[^}]*background:\s*var\(--primary\);[^}]*color:\s*var\(--on-primary\);/s);
+    expect(cssText).toMatch(/\.header-drag-area\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*z-index:\s*0;/s);
+    expect(cssText).toMatch(/\.header-right\s*\{[^}]*grid-column:\s*3;[^}]*z-index:\s*1;/s);
+    expect(cssText).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.app-header\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto[\s\S]*?\.header-left\s*\{[^}]*grid-column:\s*1;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[\s\S]*?\.header-nav\s*\{[^}]*max-width:\s*100%;[^}]*overflow-x:\s*auto;[\s\S]*?\.nav-link\s*\{[^}]*padding:\s*0 12px;[\s\S]*?\.header-right\s*\{[^}]*grid-column:\s*2;/s);
+
+    const mockWindow = {
+      minimize: vi.fn().mockResolvedValue(undefined),
+      toggleMaximize: vi.fn().mockResolvedValue(undefined),
+      startDragging: vi.fn().mockResolvedValue(undefined),
+      isMaximized: vi.fn().mockResolvedValue(false),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    setTauriWindowForTest(mockWindow as any);
+
+    await navigateTo("transcribe");
+    const header = document.querySelector(".app-header")!;
+    expect(header.querySelector(".header-left")).toBeTruthy();
+    expect(header.querySelector(".brand-icon")).toBeNull();
+    expect(header.querySelector(".brand-name")).toBeNull();
+    expect(header.querySelector(".header-divider")).toBeNull();
+    expect(header.querySelector("#headerDragArea")).toBeTruthy();
+    expect(header.querySelector(".header-right")).toBeTruthy();
+
+    const transcribeNav = header.querySelector<HTMLElement>('.nav-link[data-page="transcribe"]')!;
+    expect(transcribeNav.classList.contains("active")).toBe(true);
+    expect(transcribeNav.getAttribute("aria-current")).toBe("page");
+
+    // Window minimize button & drag area wiring
+    const minBtn = document.getElementById("minimizeBtn") as HTMLButtonElement;
+    minBtn.click();
+    await vi.waitFor(() => {
+      expect(mockWindow.minimize).toHaveBeenCalledTimes(1);
+    });
+
+    const dragArea = document.getElementById("headerDragArea") as HTMLElement;
+    dragArea.dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 1, bubbles: true }));
+    await vi.waitFor(() => {
+      expect(mockWindow.startDragging).toHaveBeenCalledTimes(1);
+    });
+
+    // Nav link click prevents default anchor navigation, switches page, and updates active + aria-current
+    const editorNav = header.querySelector<HTMLElement>('.nav-link[data-page="editor"]')!;
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
+    editorNav.dispatchEvent(clickEvent);
+    expect(clickEvent.defaultPrevented).toBe(true);
+    await vi.waitFor(() => {
+      expect(document.getElementById("page-editor")!.classList.contains("hidden")).toBe(false);
+    });
+    expect(editorNav.classList.contains("active")).toBe(true);
+    expect(editorNav.getAttribute("aria-current")).toBe("page");
+    expect(transcribeNav.classList.contains("active")).toBe(false);
+    expect(transcribeNav.hasAttribute("aria-current")).toBe(false);
+  });
+
+  it("preserves empty-model legacy settings and delimiter-containing model IDs losslessly across UI mapping", async () => {
+    // Empty-model legacy settings round-trip
+    const apiEmptyUi = toCorrectionUiSelection("api:deepseek", "");
+    expect(apiEmptyUi.providerCategory).toBe("api");
+    expect(parseCompositeCorrectionSelection(apiEmptyUi.providerCategory, apiEmptyUi.modelValue)).toEqual({
+      provider: "api:deepseek",
+      model: "",
+    });
+
+    const cliEmptyUi = toCorrectionUiSelection("cli:codex", "");
+    expect(cliEmptyUi.providerCategory).toBe("cli");
+    expect(parseCompositeCorrectionSelection(cliEmptyUi.providerCategory, cliEmptyUi.modelValue)).toEqual({
+      provider: "cli:codex",
+      model: "",
+    });
+
+    // Delimiter-containing model IDs (::, :, /) round-trip cleanly without collision
+    const complexModel = "openai/gpt-4o::beta:free";
+    const complexUi = toCorrectionUiSelection("api:openrouter", complexModel);
+    expect(complexUi.providerCategory).toBe("api");
+    expect(parseCompositeCorrectionSelection(complexUi.providerCategory, complexUi.modelValue)).toEqual({
+      provider: "api:openrouter",
+      model: complexModel,
+    });
+
+    // Prefix mismatch or malformed JSON fails closed to category-only
+    expect(
+      parseCompositeCorrectionSelection("api", encodeCorrectionCompositeValue("cli:codex", "gpt-6-luna")),
+    ).toEqual({ provider: "api", model: "" });
+    expect(parseCompositeCorrectionSelection("cli", "not-json")).toEqual({ provider: "cli", model: "" });
+
+    // restoreCorrectionSelection restores api:deepseek + "" without losing deepseek
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          providers: {},
+          correction_enabled: true,
+          correction_provider: "api:deepseek",
+          correction_model: "",
+          correction_mode: "standard",
+        };
+      }
+      if (cmd === "fetch_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    await restoreCorrectionSelection();
+    const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement;
+    const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    expect(providerSelect.value).toBe("api");
+    expect(modelSelect.value).toBe(encodeCorrectionCompositeValue("api:deepseek", ""));
+  });
+
+  it("maps all forcedThinkingOptions uniquely without duplicates and saves/restores every level (off, on, minimal..max)", async () => {
+    // 1. Every catalog model with forcedThinkingOptions produces unique option values (zero duplicates)
+    const forcedCatalogEntries = Object.entries(MODEL_CATALOG.models).filter(
+      ([, m]) =>
+        (m.capabilities.forcedThinkingOptions?.length ?? 0) > 0 &&
+        m.capabilities.thinkingPolicy !== "toggleable" &&
+        !(m.capabilities.reasoning?.supportedEfforts?.length ?? m.capabilities.reasoningEffortOptions?.length),
+    );
+    expect(forcedCatalogEntries.length).toBeGreaterThan(0);
+    for (const [modelId, modelMeta] of forcedCatalogEntries) {
+      const cfg = getCorrectionThinkingAndEffortConfig(`api:${modelMeta.providerId}`, modelId);
+      expect(cfg.mode).toBe("forced");
+      const values = cfg.thinkingOptions.map((o) => o.value);
+      expect(values.length).toBe(modelMeta.capabilities.forcedThinkingOptions!.length);
+      expect(new Set(values).size).toBe(values.length);
+    }
+
+    // 2. Verify all 8 ThinkingOption values (off, on, minimal, low, medium, high, xhigh, max) map losslessly
+    MODEL_CAPABILITIES["test-forced-all-levels"] = {
+      supports_vision: false,
+      supports_video: false,
+      supports_image_url: false,
+      supports_image_base64: false,
+      supports_video_url: false,
+      supports_video_base64: false,
+      force_thinking: true,
+      thinking: "default",
+      thinkingModePolicy: "forced",
+      supportsReasoningEffort: false,
+      forcedThinkingOptions: ["off", "on", "minimal", "low", "medium", "high", "xhigh", "max"],
+    };
+    try {
+      const allCfg = getCorrectionThinkingAndEffortConfig("api:openrouter", "test-forced-all-levels");
+      expect(allCfg.thinkingOptions).toEqual([
+        { value: "normal:", label: "通常 (OFF)" },
+        { value: "thinking:", label: "思考 (ON)" },
+        { value: "thinking:minimal", label: "思考 (minimal)" },
+        { value: "thinking:low", label: "思考 (low)" },
+        { value: "thinking:medium", label: "思考 (medium)" },
+        { value: "thinking:high", label: "思考 (high)" },
+        { value: "thinking:xhigh", label: "思考 (xhigh)" },
+        { value: "thinking:max", label: "思考 (max)" },
+      ]);
+      expect(new Set(allCfg.thinkingOptions.map((o) => o.value)).size).toBe(8);
+    } finally {
+      delete MODEL_CAPABILITIES["test-forced-all-levels"];
+    }
+
+    // 3. Unconditional DOM save & restore verification for kimi-k3 (low/high/max), gemini-3.7-flash (low/medium/high), and ring-2.6-1t (high/xhigh)
+    const savedOptionsByProvider: Record<string, Record<string, string>> = {
+      moonshot: { thinking_mode: "thinking", reasoning_effort: "high" },
+      openrouter: { thinking_mode: "thinking", reasoning_effort: "medium" },
+    };
+    const savedConfigs: any[] = [];
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_enabled: true,
+          correction_provider: "api:moonshot",
+          correction_model: "kimi-k3",
+          correction_mode: "standard",
+          correction_use_dictionary: true,
+          correction_use_background: true,
+          providers: {
+            moonshot: { env_name: "MOONSHOT_API_KEY", base_url: "https://api.moonshot.ai/v1", default_model: "kimi-k3", options: savedOptionsByProvider.moonshot },
+            openrouter: { env_name: "OPENROUTER_API_KEY", base_url: "https://openrouter.ai/api/v1", default_model: "google/gemini-3.7-flash", options: savedOptionsByProvider.openrouter },
+          },
+        };
+      }
+      if (cmd === "save_provider_config") {
+        savedConfigs.push(args?.input);
+        savedOptionsByProvider[args.input.providerId] = { ...(args.input.options ?? {}) };
+        return undefined;
+      }
+      if (cmd === "list_ollama_models") return [];
+      if (cmd === "save_correction_settings") return undefined;
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    await restoreCorrectionSelection();
+    const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    const reasoningSelect = document.getElementById("correctionReasoningSelect") as HTMLSelectElement;
+
+    // kimi-k3: restores thinking:high, saves thinking:max
+    await vi.waitFor(() => {
+      expect(Array.from(reasoningSelect.options).map((o) => o.value)).toEqual([
+        "thinking:low",
+        "thinking:high",
+        "thinking:max",
+      ]);
+      expect(reasoningSelect.value).toBe("thinking:high");
+    });
+    reasoningSelect.value = "thinking:max";
+    reasoningSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.some((c) => c.providerId === "moonshot" && c.options?.reasoning_effort === "max")).toBe(true);
+    });
+
+    // google/gemini-3.7-flash: restores thinking:medium, saves thinking:low
+    const geminiVal = encodeCorrectionCompositeValue("api:openrouter", "google/gemini-3.7-flash");
+    expect(Array.from(modelSelect.options).some((o) => o.value === geminiVal)).toBe(true);
+    modelSelect.value = geminiVal;
+    modelSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(Array.from(reasoningSelect.options).map((o) => o.value)).toEqual([
+        "thinking:low",
+        "thinking:medium",
+        "thinking:high",
+      ]);
+      expect(reasoningSelect.value).toBe("thinking:medium");
+    });
+
+    // inclusionai/ring-2.6-1t: exposes high and xhigh and saves xhigh
+    const ringVal = encodeCorrectionCompositeValue("api:openrouter", "inclusionai/ring-2.6-1t");
+    expect(Array.from(modelSelect.options).some((o) => o.value === ringVal)).toBe(true);
+    modelSelect.value = ringVal;
+    modelSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(Array.from(reasoningSelect.options).map((o) => o.value)).toEqual([
+        "thinking:high",
+        "thinking:xhigh",
+      ]);
+    });
+    const beforeRingXhigh = savedConfigs.length;
+    reasoningSelect.value = "thinking:xhigh";
+    reasoningSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedConfigs.length).toBeGreaterThan(beforeRingXhigh);
+    });
+    expect(savedConfigs[savedConfigs.length - 1]).toEqual(
+      expect.objectContaining({
+        providerId: "openrouter",
+        defaultModel: "inclusionai/ring-2.6-1t",
+        options: expect.objectContaining({ thinking_mode: "thinking", reasoning_effort: "xhigh" }),
+      }),
+    );
+  });
+
+  it("displays Windows full paths for dictionary and background in 1-row-per-item vertical layout and falls back safely on error/undefined", async () => {
+    const expectedDictPath = "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction\\dictionary.csv";
+    const expectedBgPath = "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction\\background.txt";
+
+    resetMountedPagesForTest();
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction",
+          dictionary_path: expectedDictPath,
+          background_path: expectedBgPath,
+        };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const contextSection = document.getElementById("correctionContextSection") as HTMLElement;
+    const dictRow = document.getElementById("correctionDictRow") as HTMLElement;
+    const bgRow = document.getElementById("correctionBgRow") as HTMLElement;
+    const dictInput = document.getElementById("correctionDictFileInput") as HTMLInputElement;
+    const bgInput = document.getElementById("correctionBgFileInput") as HTMLInputElement;
+
+    // 1-row-per-item vertical layout and comfortable spacing around 修正幅 row (§29/§36)
+    const modeReasoningRow = document.getElementById("correctionModeReasoningRow") as HTMLElement;
+    expect(modeReasoningRow.style.marginTop).toBe("16px");
+    expect(contextSection.style.marginTop).toBe("16px");
+    expect(contextSection.style.flexDirection).toBe("column");
+    expect(dictRow.style.width).toBe("100%");
+    expect(bgRow.style.width).toBe("100%");
+    expect(Boolean(dictRow.compareDocumentPosition(bgRow) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Full Windows paths populated in both value and title
+    expect(dictInput.value).toBe(expectedDictPath);
+    expect(dictInput.title).toBe(expectedDictPath);
+    expect(bgInput.value).toBe(expectedBgPath);
+    expect(bgInput.title).toBe(expectedBgPath);
+
+    // Preserves existing values when get_correction_context_paths returns undefined or rejects
+    resetMountedPagesForTest();
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        throw new Error("IPC unavailable");
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const fallbackDictInput = document.getElementById("correctionDictFileInput") as HTMLInputElement;
+    const fallbackBgInput = document.getElementById("correctionBgFileInput") as HTMLInputElement;
+    expect(fallbackDictInput.value).toBe("dictionary.csv");
+    expect(fallbackBgInput.value).toBe("background.txt");
+
+    // Empty strings from get_correction_context_paths do not overwrite fallback values
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        return { dir: "", dictionary_path: "  ", background_path: "" };
+      }
+      return undefined;
+    }) as any);
+    await loadAndRenderCorrectionContextPaths();
+    expect(fallbackDictInput.value).toBe("dictionary.csv");
+    expect(fallbackBgInput.value).toBe("background.txt");
+  });
+
+  it("renders 5-step horizontal toggle switch for 修正幅 with 小/大 labels, enlarged label, state display right after 修正幅, keyboard/click sync, restore, fallback, and disabled state", async () => {
+    const savedPayloads: any[] = [];
+    resetMountedPagesForTest();
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_enabled: true,
+          correction_provider: "ollama",
+          correction_model: "",
+          correction_mode: "aggressive",
+          correction_use_dictionary: true,
+          correction_use_background: true,
+          providers: {},
+        };
+      }
+      if (cmd === "save_correction_settings") {
+        savedPayloads.push(args);
+        return undefined;
+      }
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const subWrap = document.getElementById("correctionModeSubWrap")!;
+    const modeSelect = document.getElementById("correctionModeSelect") as HTMLSelectElement;
+    const toggle = document.getElementById("correctionModeToggle")!;
+    const stateLabel = document.getElementById("correctionModeStateLabel")!;
+    const endLabels = Array.from(subWrap.querySelectorAll(".correction-mode-end-label")).map((el) => el.textContent);
+
+    const modeLabel = document.getElementById("correctionModeLabel")!;
+    expect(modeLabel.textContent).toBe("修正幅");
+    expect(endLabels).toEqual(["小", "大"]);
+    expect(Boolean(modeLabel.compareDocumentPosition(stateLabel) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(stateLabel.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(modeSelect.style.display).toBe("none");
+    expect(Array.from(modeSelect.options).map((o) => o.value)).toEqual([
+      "minimal",
+      "conservative",
+      "standard",
+      "moderate",
+      "aggressive",
+    ]);
+
+    // Restored from load_api_settings ("aggressive" -> "積極修正")
+    expect(modeSelect.value).toBe("aggressive");
+    expect(toggle.dataset.mode).toBe("aggressive");
+    expect(stateLabel.textContent).toBe("積極修正");
+    const stepMinimal = toggle.querySelector<HTMLButtonElement>('.correction-mode-step[data-mode="minimal"]')!;
+    const stepConservative = toggle.querySelector<HTMLButtonElement>('.correction-mode-step[data-mode="conservative"]')!;
+    const stepStandard = toggle.querySelector<HTMLButtonElement>('.correction-mode-step[data-mode="standard"]')!;
+    const stepModerate = toggle.querySelector<HTMLButtonElement>('.correction-mode-step[data-mode="moderate"]')!;
+    const stepAggressive = toggle.querySelector<HTMLButtonElement>('.correction-mode-step[data-mode="aggressive"]')!;
+    expect(stepAggressive.getAttribute("aria-checked")).toBe("true");
+
+    // Click conservative & moderate steps -> updates select, toggle, stateLabel, aria-checked, and saves
+    stepConservative.click();
+    await vi.waitFor(() => {
+      expect(savedPayloads.some((p) => p?.mode === "conservative")).toBe(true);
+    });
+    expect(modeSelect.value).toBe("conservative");
+    expect(toggle.dataset.mode).toBe("conservative");
+    expect(stateLabel.textContent).toBe("控えめ");
+    expect(stepConservative.getAttribute("aria-checked")).toBe("true");
+
+    // Keyboard ArrowRight x2 -> standard -> moderate
+    toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await vi.waitFor(() => {
+      expect(savedPayloads.some((p) => p?.mode === "standard")).toBe(true);
+    });
+    expect(stateLabel.textContent).toBe("標準");
+    toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await vi.waitFor(() => {
+      expect(savedPayloads.some((p) => p?.mode === "moderate")).toBe(true);
+    });
+    expect(modeSelect.value).toBe("moderate");
+    expect(toggle.dataset.mode).toBe("moderate");
+    expect(stateLabel.textContent).toBe("やや積極");
+    expect(stepModerate.getAttribute("aria-checked")).toBe("true");
+
+    // Verify CSS 5-step grid and translateX rules
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+    expect(cssText).toMatch(/\.correction-mode-label\s*\{[^}]*font-size:\s*14px;/s);
+    expect(cssText).toMatch(/\.correction-mode-switch\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*1fr\);/s);
+    expect(cssText).toMatch(/data-mode="moderate"[\s\S]*?translateX\(300%\)/);
+    expect(cssText).toMatch(/data-mode="aggressive"[\s\S]*?translateX\(400%\)/);
+
+    // Invalid/unset correction_mode falls back to standard
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") return { correction_enabled: true, correction_mode: "unknown-mode", providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+    await restoreCorrectionSelection();
+    expect(modeSelect.value).toBe("standard");
+    expect(toggle.dataset.mode).toBe("standard");
+    expect(stateLabel.textContent).toBe("標準");
+
+    // Disabled when LLM補正 is unchecked
+    const enabledCheckbox = document.getElementById("correctionEnabledCheckbox") as HTMLInputElement;
+    enabledCheckbox.checked = false;
+    enabledCheckbox.dispatchEvent(new Event("change"));
+    expect(modeSelect.disabled).toBe(true);
+    expect(toggle.classList.contains("is-disabled")).toBe(true);
+    expect(stepMinimal.disabled).toBe(true);
+    expect(stepStandard.disabled).toBe(true);
+    expect(stepModerate.disabled).toBe(true);
+    expect(stepAggressive.disabled).toBe(true);
+
+    // Clicking a disabled step does not change value
+    stepAggressive.click();
+    expect(modeSelect.value).toBe("standard");
+    expect(stateLabel.textContent).toBe("標準");
+  });
+
+  it("opens file selection dialog for dictionary/background browse buttons, persists selected paths, and preserves state on cancel (§32)", async () => {
+    const invokedCommands: string[] = [];
+    const setPathCalls: any[] = [];
+    resetMountedPagesForTest();
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      invokedCommands.push(cmd);
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction",
+          dictionary_path: "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction\\dictionary.csv",
+          background_path: "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction\\background.txt",
+        };
+      }
+      if (cmd === "set_correction_context_path") {
+        setPathCalls.push(args);
+        return {
+          dir: "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction",
+          dictionary_path: args.fileType === "dictionary" ? args.path : "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction\\dictionary.csv",
+          background_path: args.fileType === "background" ? args.path : "C:\\Users\\Sohei\\AppData\\Roaming\\asr-composer\\correction\\background.txt",
+        };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const dictBtn = document.getElementById("btnOpenDictionaryFolder") as HTMLButtonElement;
+    const bgBtn = document.getElementById("btnOpenBackgroundFolder") as HTMLButtonElement;
+    const dictInput = document.getElementById("correctionDictFileInput") as HTMLInputElement;
+    const bgInput = document.getElementById("correctionBgFileInput") as HTMLInputElement;
+
+    const customDict = "D:\\Corpus\\custom_dict.csv";
+    const customBg = "D:\\Corpus\\custom_bg.txt";
+    const openSpy = vi.fn()
+      .mockResolvedValueOnce(customDict)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(customBg);
+    setFileOpenDialogForTest(openSpy);
+
+    try {
+      // 1. Dictionary file selected
+      dictBtn.click();
+      await vi.waitFor(() => {
+        expect(setPathCalls.length).toBe(1);
+      });
+      expect(openSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({ multiple: false, directory: false }));
+      expect(setPathCalls[0]).toEqual({ fileType: "dictionary", path: customDict });
+      expect(dictInput.value).toBe(customDict);
+      expect(dictInput.title).toBe(customDict);
+      expect(invokedCommands).not.toContain("open_correction_folder");
+
+      // 2. Background dialog cancelled -> no change
+      const prevBg = bgInput.value;
+      bgBtn.click();
+      await vi.waitFor(() => {
+        expect(openSpy).toHaveBeenCalledTimes(2);
+      });
+      expect(setPathCalls.length).toBe(1);
+      expect(bgInput.value).toBe(prevBg);
+
+      // 3. Background file selected
+      bgBtn.click();
+      await vi.waitFor(() => {
+        expect(setPathCalls.length).toBe(2);
+      });
+      expect(setPathCalls[1]).toEqual({ fileType: "background", path: customBg });
+      expect(bgInput.value).toBe(customBg);
+      expect(bgInput.title).toBe(customBg);
+      expect(invokedCommands).not.toContain("open_correction_folder");
+    } finally {
+      setFileOpenDialogForTest(null);
+    }
   });
 });
 

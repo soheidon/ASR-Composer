@@ -5,6 +5,7 @@ import {
   loadCorrectionContext,
   openCorrectionFolder,
   openCorrectionFile,
+  setCorrectionContextPath,
 } from "./correction-context";
 
 describe("Correction Context - CSV Parser & Loader", () => {
@@ -402,6 +403,20 @@ ADHD,注意欠如多動症,medical,`;
 
       await openCorrectionFile("background", mockInvoke as any);
       expect(mockInvoke).toHaveBeenCalledWith("open_correction_file", { fileType: "background" });
+    });
+
+    it("setCorrectionContextPath が set_correction_context_path コマンドを呼び出す", async () => {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        dir: "C:\\corr",
+        dictionary_path: "D:\\custom\\dict.csv",
+        background_path: "C:\\corr\\background.txt",
+      });
+      const res = await setCorrectionContextPath("dictionary", "D:\\custom\\dict.csv", mockInvoke as any);
+      expect(mockInvoke).toHaveBeenCalledWith("set_correction_context_path", {
+        fileType: "dictionary",
+        path: "D:\\custom\\dict.csv",
+      });
+      expect(res.dictionary_path).toBe("D:\\custom\\dict.csv");
     });
   });
 });

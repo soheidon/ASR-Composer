@@ -13,14 +13,22 @@ describe("Synthesis Provider & Prompt Contracts (Phase 3B)", () => {
     setSynthesisTauriInvokeForTest(null);
   });
 
-  it("Test O: minimal / standard / aggressive 各モードのシステムプロンプト構築", () => {
+  it("Test O: minimal / conservative / standard / moderate / aggressive 各モードのシステムプロンプト構築", () => {
     const minimalPrompt = buildSynthesisSystemPrompt("minimal");
     expect(minimalPrompt).toContain("【補正モード: 最小修正 (minimal)】");
     expect(minimalPrompt).toContain("文体改善");
 
+    const conservativePrompt = buildSynthesisSystemPrompt("conservative");
+    expect(conservativePrompt).toContain("【補正モード: 控えめ (conservative)】");
+    expect(conservativePrompt).toContain("同音異義語");
+
     const standardPrompt = buildSynthesisSystemPrompt("standard");
     expect(standardPrompt).toContain("【補正モード: 標準 (standard)】");
     expect(standardPrompt).toContain("前後文脈から確実性の高い誤認識");
+
+    const moderatePrompt = buildSynthesisSystemPrompt("moderate");
+    expect(moderatePrompt).toContain("【補正モード: やや積極 (moderate)】");
+    expect(moderatePrompt).toContain("助詞脱落");
 
     const aggressivePrompt = buildSynthesisSystemPrompt("aggressive");
     expect(aggressivePrompt).toContain("【補正モード: 積極修正 (aggressive)】");

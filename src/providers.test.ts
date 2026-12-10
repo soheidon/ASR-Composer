@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { asrProviders, llmProviders, cloudLlmProviders } from "./providers";
+import { asrProviders, visibleAsrProviders, llmProviders, cloudLlmProviders } from "./providers";
 
 describe("asrProviders", () => {
   it("has the expected id, company, name in order", () => {
@@ -12,6 +12,10 @@ describe("asrProviders", () => {
       { id: "deepgram", company: "Deepgram", name: "Speech API" },
       { id: "assemblyai", company: "AssemblyAI", name: "Speech API" },
     ]);
+  });
+
+  it("visibleAsrProviders exposes only timestamp-supported GCP and Xiaomi MiMo providers", () => {
+    expect(visibleAsrProviders.map((p) => p.id)).toEqual(["google_stt", "xiaomi_mimo_asr"]);
   });
 });
 

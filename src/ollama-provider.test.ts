@@ -63,8 +63,18 @@ describe("OllamaCorrectionProvider", () => {
       expect(prompt).not.toContain("【補正モード: 最小修正 (minimal)】");
     });
 
+    it("conservative / moderate を含む5段階すべての補正モードで固有ディレクティブが構築される", () => {
+      const conservativePrompt = buildSystemPrompt("conservative");
+      expect(conservativePrompt).toContain("【補正モード: 控えめ (conservative)】");
+      expect(conservativePrompt).not.toContain("【補正モード: 最小修正 (minimal)】");
+
+      const moderatePrompt = buildSystemPrompt("moderate");
+      expect(moderatePrompt).toContain("【補正モード: やや積極 (moderate)】");
+      expect(moderatePrompt).not.toContain("【補正モード: 積極修正 (aggressive)】");
+    });
+
     it("Global Safety Rules & Authority Hierarchy: 全てのモードで厳格に維持される", () => {
-      for (const mode of ["minimal", "standard", "aggressive"] as const) {
+      for (const mode of ["minimal", "conservative", "standard", "moderate", "aggressive"] as const) {
         const prompt = buildSystemPrompt(mode);
         expect(prompt).toContain("【Global Safety Rules（全モード共通・厳格遵守）】");
         expect(prompt).toContain("発話に存在しない新事実・情報・推測を追加しないでください");

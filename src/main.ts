@@ -1,17 +1,34 @@
 import "./styles.css";
 import { setStatusBadge, classifyFetchError, populateModelSelect, showAppDialog, showAppConfirm } from "./status";
-import { asrProviders, llmProviders, cloudLlmProviders } from "./providers";
-import type { ProviderDefinition } from "./providers";
+import { asrProviders, llmProviders, type ProviderDefinition } from "./providers";
+import {
+  buildAsrApiSettingsPage,
+  bindResetUrlButtons,
+  bindModelSelects,
+  mountProviderApiSettingsSubpage,
+  type ApiSettingsHost,
+} from "./features/api-settings";
+import {
+  ApiKeyPanel,
+  LLM_API_KEY_PROVIDERS,
+  createAsrGatewayApiKeysClient,
+  findCorrectionApiProviderByAsrId,
+  loadGatewayApiProviderItems,
+  type ApiKeyPanelProps,
+} from "./features/gateway-api-settings";
+import { getModelDisplayName } from "./config/modelDisplayNames";
+import {
+  MODEL_CAPABILITIES,
+  getCodexReviewerModels,
+  getDeepSeekReviewerModels,
+  getAntigravityCliModels,
+} from "./modelCapabilities";
 import {
   createProviderConfigState,
-  saveDirtyProviderConfig,
-  prepareProviderForModelFetch,
   getGoogleSttProjectId,
   buildGoogleSttProjectOptions,
   setGoogleSttAdvancedOpen,
-  ensureSelectValue,
   setGoogleSttStatus,
-  invalidateGoogleSttVerification,
   getGoogleSttConfiguredState,
   setButtonLoading,
   restoreButtonLoading,
@@ -63,7 +80,7 @@ import type { TranscriptDocument } from "./transcript";
 import {
   type SavedAppSettings,
   type SavedProviderSettings,
-  resolveCorrectionProvider,
+  resolveCorrectionProviderDetailed,
   saveCorrectionSettings,
 } from "./correction-settings";
 import {
@@ -75,9 +92,13 @@ import {
 import { OllamaCorrectionProvider } from "./ollama-provider";
 import {
   loadCorrectionContext,
-  openCorrectionFolder,
   openCorrectionFile,
+  getCorrectionContextPaths,
+  setCorrectionContextPath,
 } from "./correction-context";
+import { createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { CliToolsSettingsPanel, type CliToolsSettingsPanelProps } from "./features/cli-tools";
 import {
   acquireExecutionLock,
   releaseExecutionLock,
@@ -128,380 +149,127 @@ export function setTauriInvokeForTest(fn: InvokeFn | null): void {
 
 // ---- Template Builders ----
 
-function providerAccordionItem(p: ProviderDefinition, index: number): string {
-  let detailBody: string;
-  if (p.id === "google_stt") {
-    detailBody = buildGoogleSttDetail(p);
-  } else if (p.id === "xiaomi_mimo_asr") {
-    detailBody = buildXiaomiMimoAsrDetail(p);
-  } else {
-    detailBody = buildStandardDetail(p);
+export interface ParsedCorrectionSelection {
+  provider: string;
+  model: string;
+}
+
+export interface CorrectionUiSelection {
+  providerCategory: "ollama" | "api" | "cli";
+  modelValue: string;
+}
+
+export function encodeCorrectionCompositeValue(subProvider: string, modelId: string): string {
+  return JSON.stringify([subProvider, modelId]);
+}
+
+export function parseCompositeCorrectionSelection(
+  providerCategory: string,
+  modelValue: string,
+): ParsedCorrectionSelection {
+  const category = providerCategory === "api" || providerCategory === "cli" ? providerCategory : "ollama";
+  const raw = (modelValue || "").trim();
+  if (category === "ollama") {
+    return { provider: "ollama", model: raw };
   }
-
-  return `
-    <div class="accordion-item" data-index="${index}" data-provider-id="${p.id}">
-      <button class="accordion-header accordion-header-collapsed" type="button" aria-expanded="false">
-        <div class="accordion-header-left">
-          <span class="material-symbols-outlined accordion-chevron">chevron_right</span>
-          <div class="accordion-icon-circle">
-            <span class="material-symbols-outlined">${p.icon}</span>
-          </div>
-          <span class="accordion-title">${p.company}</span>
-          <span class="accordion-title-sub">${p.name}</span>
-        </div>
-        <div class="accordion-header-right">
-          <span class="auto-save-status"></span>
-          <span class="status-badge status-unconfigured" data-status-badge>
-            <span class="status-dot status-dot-unconfigured"></span>未設定
-          </span>
-        </div>
-      </button>
-      <div class="accordion-detail" style="display:none">
-        <div class="accordion-detail-inner">
-          ${detailBody}
-        </div>
-      </div>
-    </div>`;
-}
-
-function buildStandardDetail(p: ProviderDefinition): string {
-  const modelSection = buildModelSection(p);
-  return `
-          <div class="api-field-group">
-            <label class="api-field-label">環境変数 / APIキー</label>
-            <div class="api-key-row">
-              <input type="text" class="api-env-input" value="${p.env}" data-default-env="${p.env}" />
-              <div class="api-key-input-wrap">
-                <input type="password" class="api-key-input" placeholder="APIキーを入力" data-field="api-key" />
-                <button class="api-visibility-btn" type="button" title="表示切替">
-                  <span class="material-symbols-outlined">visibility</span>
-                </button>
-              </div>
-              <button class="btn-api-save" type="button" data-provider-id="${p.id}">環境変数に保存</button>
-            </div>
-          </div>
-          <div class="api-field-group">
-            <label class="api-field-label">Base URL</label>
-            <div class="api-baseurl-row">
-              <input type="text" class="api-baseurl-input" value="${p.defaultBaseUrl}" data-default-url="${p.defaultBaseUrl}" data-field="base-url" />
-              <button class="btn-reset-url" type="button">既定値に戻す</button>
-            </div>
-          </div>
-          ${modelSection}
-          <div class="api-actions">
-            <button class="btn-test-send" type="button">
-              <span class="material-symbols-outlined">cable</span>
-              テスト送信
-            </button>
-          </div>`;
-}
-
-function buildGoogleSttDetail(_p: ProviderDefinition): string {
-  return `
-          <div class="google-stt-oauth-section">
-            <div class="google-stt-adc-status-row">
-              <span class="google-stt-adc-status" data-field="auth-state">Googleに未接続</span>
-              <span class="google-stt-adc-quota" data-field="auth-account" hidden></span>
-            </div>
-            <p class="google-stt-project-error" data-field="auth-error" style="display:none;"></p>
-            <div class="google-stt-oauth-actions">
-              <button class="btn-google-auth-login" type="button">
-                <span class="material-symbols-outlined">login</span>
-                Googleにログイン
-              </button>
-              <button class="btn-google-auth-retry-consent" type="button" hidden>
-                <span class="material-symbols-outlined">refresh</span>
-                同意を再取得してログイン
-              </button>
-              <button class="btn-google-auth-switch" type="button" hidden>
-                <span class="material-symbols-outlined">switch_account</span>
-                アカウントを切り替える
-              </button>
-              <button class="btn-google-auth-logout" type="button" hidden>
-                <span class="material-symbols-outlined">logout</span>
-                ログアウト
-              </button>
-              <button class="btn-google-auth-revoke" type="button" hidden>
-                <span class="material-symbols-outlined">link_off</span>
-                Google側のアクセス権も取り消す
-              </button>
-            </div>
-            <p class="google-stt-login-notice" data-field="login-notice">※ ログイン後、短い同梱音声（ja-JP）で接続確認を自動で行います（追加クリック不要）。</p>
-            <p class="google-stt-revoke-note">※ アクセス権の取り消しは同じGoogle Cloud OAuthプロジェクトの他クライアントやトークンにも影響する可能性があります。</p>
-            <div class="google-stt-onboarding-status" data-field="onboarding-status-panel" hidden>
-              <span class="material-symbols-outlined spin">sync</span>
-              <span data-field="onboarding-status-text">Google Cloudを準備しています…</span>
-            </div>
-            <div class="google-stt-api-panel" data-field="onboarding-action-panel" hidden>
-              <p class="google-stt-api-panel-title" data-field="onboarding-action-title"></p>
-              <p class="google-stt-api-panel-body" data-field="onboarding-action-reason"></p>
-              <p class="google-stt-api-panel-meta" data-field="onboarding-action-meta" hidden></p>
-              <div class="google-stt-api-panel-actions">
-                <button class="btn-google-onboarding-retry" type="button" hidden>再試行</button>
-                <button class="btn-google-onboarding-switch" type="button" hidden>アカウントを切り替える</button>
-              </div>
-            </div>
-            <div class="google-stt-diagnostics">
-              <span data-field="diag-project-list">Project一覧: 未取得</span>
-              <span data-field="diag-project-state">選択Project ID: 未接続</span>
-            </div>
-            <p class="google-stt-setup-guidance" data-field="setup-guidance"></p>
-            <div class="google-stt-legacy-banner" data-field="legacy-project-banner" hidden>
-              <span>以前の設定値（<code data-field="legacy-project-value"></code>）があります。現在のGoogleアカウントでは未確認です。</span>
-              <button class="btn-google-stt-confirm-legacy-project" type="button">このProject IDを確定</button>
-            </div>
-          </div>
-
-          <div class="api-field-group">
-            <label class="api-field-label">リージョン <span class="api-field-required">*</span></label>
-            <select class="google-stt-location" data-field="location">
-              <option value="us-central1">us-central1</option>
-              <option value="asia-southeast1">asia-southeast1</option>
-              <option value="europe-west4">europe-west4</option>
-            </select>
-          </div>
-
-          <div class="api-field-group">
-            <label class="api-field-label">認識言語</label>
-            <select class="google-stt-language-code" data-field="language-code">
-              <option value="ja-JP" selected>日本語（ja-JP）</option>
-              <option value="en-US">英語（en-US）</option>
-            </select>
-          </div>
-
-          <div class="api-field-group">
-            <label class="api-field-label">認識モデル</label>
-            <select class="model-select" data-field="model" disabled>
-              <option value="chirp_2" selected>chirp_2</option>
-            </select>
-          </div>
-
-          <div class="google-stt-advanced-toggle">
-            <button type="button" class="btn-google-stt-advanced" data-field="advanced-toggle" aria-expanded="false">
-              <span class="material-symbols-outlined accordion-chevron">chevron_right</span>
-              別のProjectを使う・詳細設定
-            </button>
-          </div>
-          <div class="google-stt-advanced-content" data-field="advanced-content" hidden>
-            <div class="api-field-group">
-              <label class="api-field-label">Google Cloud プロジェクト <span class="api-field-required">*</span></label>
-              <div class="google-stt-project-row">
-                <select class="google-stt-project-select" data-field="project-id-select" disabled>
-                  <option value="">詳細設定を開くと取得します</option>
-                </select>
-                <input type="text" class="google-stt-project-input" data-field="project-id-input"
-                       placeholder="Project IDを入力" hidden disabled />
-                <button class="btn-google-stt-confirm-project" type="button" hidden disabled>
-                  このProjectを使う
-                </button>
-                <button class="btn-google-stt-refresh-projects" type="button" disabled>
-                  <span class="material-symbols-outlined">refresh</span>
-                  再取得
-                </button>
-              </div>
-              <p class="google-stt-project-error" data-field="project-error" style="display:none;"></p>
-            </div>
-            <div class="api-field-group">
-              <label class="api-field-label">Recognizer ID</label>
-              <input type="text" class="google-stt-recognizer-id" data-field="recognizer-id"
-                     value="_" />
-            </div>
-            <div class="api-field-group">
-              <label class="api-field-label">詳細な確認</label>
-              <p class="google-stt-test-description">同梱された短い日本語音声（ja-JP）で手動接続テストを行います</p>
-              <button class="btn-google-stt-builtin-test" type="button">
-                <span class="material-symbols-outlined">mic</span>
-                準備して接続テスト
-              </button>
-              <button class="btn-google-stt-select-file" type="button">
-                <span class="material-symbols-outlined">folder_open</span>
-                別の音声ファイルで試す
-              </button>
-              <span class="google-stt-selected-file" data-field="selected-file" style="display:none;"></span>
-            </div>
-          </div>
-
-          <div class="google-stt-recognize-section">
-            <div class="google-stt-api-panel" data-field="api-enable-confirm-panel" hidden>
-              <p class="google-stt-api-panel-title">Speech-to-Text API がまだ有効化されていません</p>
-              <p class="google-stt-api-panel-body">
-                対象Project（<code data-field="enable-target-project"></code>）で
-                <code data-field="enable-target-service">speech.googleapis.com</code> を有効化してから接続テストを再実行しますか？
-              </p>
-              <div class="google-stt-api-panel-actions">
-                <button class="btn-google-stt-confirm-enable-api" type="button">有効化してテストを続行</button>
-                <button class="btn-google-stt-cancel-enable-api" type="button">キャンセル</button>
-              </div>
-            </div>
-            <div class="google-stt-api-panel google-stt-api-fallback" data-field="api-fallback-panel" hidden>
-              <p class="google-stt-api-panel-title" data-field="fallback-title">API準備を続行できませんでした</p>
-              <p class="google-stt-api-panel-body" data-field="fallback-reason"></p>
-              <p class="google-stt-api-panel-meta">
-                対象Project: <code data-field="fallback-project"></code>
-                <span data-field="fallback-permission-wrap" hidden> / 必要な権限: <code data-field="fallback-permission"></code></span>
-              </p>
-              <div class="google-stt-api-panel-actions">
-                <button class="btn-google-stt-open-console" type="button">Google Cloud Console で開く</button>
-                <button class="btn-google-stt-recheck-api" type="button">状態を再確認</button>
-              </div>
-            </div>
-            <div class="google-stt-result" data-field="recognize-result" style="display:none;"></div>
-          </div>`;
-}
-
-function buildXiaomiMimoAsrDetail(p: ProviderDefinition): string {
-  return `
-          <div class="api-field-group">
-            <label class="api-field-label">環境変数 / APIキー</label>
-            <div class="api-key-row">
-              <input type="text" class="api-env-input" value="${p.env}" data-default-env="${p.env}" />
-              <div class="api-key-input-wrap">
-                <input type="password" class="api-key-input" placeholder="APIキーを入力" data-field="api-key" />
-                <button class="api-visibility-btn" type="button" title="表示切替">
-                  <span class="material-symbols-outlined">visibility</span>
-                </button>
-              </div>
-              <button class="btn-api-save" type="button" data-provider-id="${p.id}">環境変数に保存</button>
-            </div>
-          </div>
-          <div class="api-field-group">
-            <label class="api-field-label">Base URL</label>
-            <div class="api-baseurl-row">
-              <input type="text" class="api-baseurl-input" value="${p.defaultBaseUrl}" data-default-url="${p.defaultBaseUrl}" data-field="base-url" />
-              <button class="btn-reset-url" type="button">既定値に戻す</button>
-            </div>
-          </div>
-          <div class="api-field-group">
-            <label class="api-field-label">認識言語</label>
-            <select class="google-stt-language-code" data-field="language-code">
-              <option value="auto" selected>自動検出（auto）</option>
-              <option value="en">English（en）</option>
-              <option value="zh">Chinese（zh）</option>
-            </select>
-          </div>
-          <div class="api-field-group">
-            <label class="api-field-label">認識モデル</label>
-            <select class="model-select" data-field="model" disabled>
-              <option value="mimo-v2.5-asr" selected>mimo-v2.5-asr</option>
-            </select>
-          </div>
-          <div class="google-stt-advanced-toggle">
-            <button type="button" class="btn-google-stt-advanced" data-field="advanced-toggle" aria-expanded="false">
-              <span class="material-symbols-outlined accordion-chevron">chevron_right</span>
-              詳細設定
-            </button>
-          </div>
-          <div class="google-stt-advanced-content" data-field="advanced-content" hidden>
-            <div class="api-field-group">
-              <label class="api-field-label">詳細な確認</label>
-              <button class="btn-google-stt-select-file btn-mimo-asr-select-file" type="button">
-                <span class="material-symbols-outlined">folder_open</span>
-                別の音声ファイルで試す
-              </button>
-            </div>
-          </div>
-          <div class="google-stt-recognize-section">
-            <p class="google-stt-test-description">同梱された短い英語音声（en）で確認します</p>
-            <button class="btn-google-stt-builtin-test btn-mimo-asr-builtin-test" type="button">
-              <span class="material-symbols-outlined">mic</span>
-              接続・認識テスト
-            </button>
-            <div class="google-stt-result" data-field="recognize-result" hidden></div>
-          </div>`;
-}
-
-function buildModelSection(p: ProviderDefinition): string {
-  if (p.modelSource === "manual" && !p.staticModels?.length) {
-    // 手動入力のみ
-    return `
-    <div class="api-field-group">
-      <label class="api-field-label">既定モデル</label>
-      <div class="model-manual-row">
-        <input type="text" class="model-manual-input" placeholder="モデルIDを入力" value="${p.defaultModel || ""}" data-field="model" />
-      </div>
-      <p class="model-hint">このプロバイダーはモデル一覧の自動取得に対応していません。モデルIDを直接入力してください。</p>
-    </div>`;
+  if (!raw) {
+    return { provider: category, model: "" };
   }
-
-  if (p.modelSource === "static" && p.staticModels?.length) {
-    // 固定リスト
-    const options = p.staticModels.map(m =>
-      `<option value="${m}" ${m === p.defaultModel ? "selected" : ""}>${m}</option>`
-    ).join("");
-    return `
-    <div class="api-field-group">
-      <label class="api-field-label">既定モデル</label>
-      <div class="model-select-row">
-        <select class="model-select" data-field="model">
-          <option value="">モデルを選択...</option>
-          ${options}
-          ${p.allowManualModel ? '<option value="__manual__">モデルIDを直接入力...</option>' : ""}
-        </select>
-      </div>
-      ${p.allowManualModel ? '<input type="text" class="model-manual-input" placeholder="モデルIDを入力" style="display:none;" data-field="model-manual" />' : ""}
-    </div>`;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      const subProvider = parsed[0].trim();
+      const modelId = parsed[1].trim();
+      const expectedPrefix = category === "api" ? "api:" : "cli:";
+      if (subProvider.startsWith(expectedPrefix) && subProvider.length > expectedPrefix.length) {
+        return { provider: subProvider, model: modelId };
+      }
+    }
+  } catch {
+    // Fall through to fail-closed category-only selection
   }
-
-  // modelSource === "api"
-  const preferredOpts = (p.preferredModels || []).map(m =>
-    `<option value="${m}" ${m === p.defaultModel ? "selected" : ""}>${m}</option>`
-  ).join("");
-
-  const fetchBtnLabel = "モデル一覧を取得";
-
-  return `
-    <div class="api-field-group">
-      <label class="api-field-label">既定モデル</label>
-      <div class="model-select-row">
-        <select class="model-select" data-field="model">
-          <option value="">モデルを選択...</option>
-          ${preferredOpts ? `<optgroup label="推奨モデル">${preferredOpts}</optgroup>` : ""}
-          ${p.allowManualModel ? '<option value="__manual__">モデルIDを直接入力...</option>' : ""}
-        </select>
-        <button class="btn-fetch-models" type="button" data-provider-id="${p.id}">
-          <span class="material-symbols-outlined">refresh</span>
-          ${fetchBtnLabel}
-        </button>
-      </div>
-      ${p.allowManualModel ? '<input type="text" class="model-manual-input" placeholder="モデルIDを入力" style="display:none;" data-field="model-manual" />' : ""}
-    </div>`;
+  return { provider: category, model: "" };
 }
 
-function buildProviderSection(title: string, description: string, providers: ProviderDefinition[]): string {
-  const cards = providers.map((p, i) => providerAccordionItem(p, i)).join("");
-  return `
-    <div class="api-section">
-      <div class="api-section-header">
-        <h4 class="api-section-title">${title}</h4>
-        <p class="api-section-desc">${description}</p>
-      </div>
-      <div class="accordion-container">
-        ${cards}
-      </div>
-    </div>`;
+export function toCorrectionUiSelection(
+  savedProvider: string | undefined,
+  savedModel: string | undefined,
+): CorrectionUiSelection {
+  const provider = (savedProvider || "").trim();
+  const model = (savedModel || "").trim();
+  if (provider === "api") {
+    return { providerCategory: "api", modelValue: "" };
+  }
+  if (provider.startsWith("api:") && provider.length > 4) {
+    return {
+      providerCategory: "api",
+      modelValue: encodeCorrectionCompositeValue(provider, model),
+    };
+  }
+  if (provider === "cli") {
+    return { providerCategory: "cli", modelValue: "" };
+  }
+  if (provider.startsWith("cli:") && provider.length > 4) {
+    return {
+      providerCategory: "cli",
+      modelValue: encodeCorrectionCompositeValue(provider, model),
+    };
+  }
+  return { providerCategory: "ollama", modelValue: model };
 }
 
-// ---- Page Templates ----
+function buildCorrectionProviderSelectOptionsHtml(): string {
+  return `
+                <option value="ollama">Ollama</option>
+                <option value="api">API</option>
+                <option value="cli">CLI</option>`;
+}
 
 const transcribePage = `
   <main class="main-content">
-    <div class="content-wrapper">
-
-      <section class="section-card">
-        <h3 class="section-header"><span class="section-title">入力ファイル</span></h3>
-        <div class="drop-zone" id="dropZone">
-          <div class="drop-zone-icon">
-            <span class="material-symbols-outlined">upload_file</span>
-          </div>
-          <div class="drop-zone-content">
-            <p class="drop-zone-text">音声ファイルをドロップするか、クリックして選択</p>
-            <p class="drop-zone-hint">対応フォーマット: MP3, WAV, MP4, M4A, FLAC</p>
-          </div>
-          <button class="btn-ghost" id="selectFileBtn">ファイルを選択</button>
+    <div class="content-wrapper transcribe-layout">
+      <div class="transcribe-left-col">
+        <div class="transcribe-brand">
+          <img class="transcribe-brand-icon" src="/icon.png" alt="" width="44" height="44" />
+          <span class="transcribe-brand-name">ASR Composer</span>
         </div>
-      </section>
+        <section class="section-card" id="inputFileSection">
+          <h3 class="section-header"><span class="section-title">入力ファイル</span></h3>
+          <div class="drop-zone" id="dropZone">
+            <div class="drop-zone-icon">
+              <span class="material-symbols-outlined">upload_file</span>
+            </div>
+            <div class="drop-zone-content">
+              <p class="drop-zone-text">音声ファイルをドロップするか<br />クリックして選択</p>
+              <p class="drop-zone-hint">対応フォーマット: MP3, WAV, MP4, M4A, FLAC</p>
+            </div>
+            <button class="btn-ghost" id="selectFileBtn">ファイルを選択</button>
+          </div>
+        </section>
 
-      <section class="section-card">
+        <div class="action-row">
+          <button class="btn-primary" id="startBtn">
+            <span class="material-symbols-outlined">play_circle</span>
+            <span class="btn-primary-text">文字起こしを開始</span>
+          </button>
+          <button class="btn-danger" id="cancelBtn" style="display:none">
+            <span class="material-symbols-outlined">cancel</span>
+            <span>中止</span>
+          </button>
+          <button class="btn-danger" id="cancelMultiAsrBtn" style="display:none">
+            <span class="material-symbols-outlined">cancel</span>
+            <span>中止</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="transcribe-right-col">
+        <section class="section-card">
         <h3 class="section-header"><span class="section-title">音声認識設定</span></h3>
         <div class="engine-row" id="asrExecutionModeRow">
           <label class="field-label" for="asrExecutionModeSelect">実行方式</label>
@@ -619,59 +387,98 @@ const transcribePage = `
             <input type="checkbox" id="correctionEnabledCheckbox" />
             <span>LLM補正</span>
           </label>
-          <div id="correctionControlsRow" style="display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px;">
+          <div id="correctionControlsRow" style="display: flex; align-items: center; flex-wrap: wrap; flex: 1; min-width: 0; gap: 8px;">
             <label class="field-label-inline" style="margin-left: 0; white-space: nowrap;">Provider</label>
             <div class="engine-select-wrap engine-select-wrap-mode" style="flex: 0 0 110px;">
               <select class="engine-select" id="correctionProviderSelect">
-                <option value="ollama">Ollama</option>
+                ${buildCorrectionProviderSelectOptionsHtml()}
               </select>
               <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
             </div>
             <label class="field-label-inline" style="margin-left: 8px; white-space: nowrap;">モデル</label>
-            <div class="engine-select-wrap" style="flex: 1; min-width: 140px;">
-              <select class="engine-select" id="correctionModelSelect">
+            <div class="engine-select-wrap" id="correctionModelWrap" style="flex: 0 1 250px; min-width: 180px; max-width: 260px;">
+              <button
+                type="button"
+                class="engine-select model-dropdown-trigger"
+                id="correctionModelTrigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+              >（モデル一覧を取得中...）</button>
+              <select class="engine-select" id="correctionModelSelect" style="display: none;">
                 <option value="">（モデル一覧を取得中...）</option>
               </select>
               <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
             </div>
-            <label class="field-label-inline" style="margin-left: 8px; white-space: nowrap;">モード</label>
-            <div class="engine-select-wrap engine-select-wrap-mode" style="flex: 0 0 110px;">
-              <select class="engine-select" id="correctionModeSelect" title="補正モードを選択">
-                <option value="minimal">最小修正</option>
-                <option value="standard" selected>標準</option>
-                <option value="aggressive">積極修正</option>
-              </select>
-              <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
+            <div id="correctionReasoningWrap" style="display: none; align-items: center; flex-wrap: wrap; gap: 12px;">
+              <div id="correctionThinkingSubWrap" style="display: none; align-items: center; gap: 6px;">
+                <label class="field-label-inline" style="margin-left: 0; white-space: nowrap;">思考モード</label>
+                <div class="engine-select-wrap engine-select-wrap-mode" style="flex: 0 0 120px;">
+                  <select class="engine-select" id="correctionReasoningSelect" title="思考モードを選択"></select>
+                  <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
+                </div>
+              </div>
+              <div id="correctionEffortSubWrap" style="display: none; align-items: center; gap: 6px;">
+                <label class="field-label-inline" style="margin-left: 0; white-space: nowrap;">エフォート</label>
+                <div class="engine-select-wrap engine-select-wrap-mode" id="correctionEffortWrap" style="flex: 0 0 124px;">
+                  <select class="engine-select" id="correctionEffortSelect" title="推論強度（エフォート）を選択"></select>
+                  <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
+                </div>
+              </div>
             </div>
-            <button class="btn-icon" id="btnRefreshCorrectionModels" title="モデル一覧を再取得" type="button">
-              <span class="material-symbols-outlined">refresh</span>
-            </button>
-            <button class="btn-icon" id="btnCorrectionSettings" title="Ollama設定を開く" type="button">
-              <span class="material-symbols-outlined">tune</span>
-            </button>
           </div>
         </div>
-        <div class="correction-context-section" id="correctionContextSection" style="margin-top: 10px; display: flex; align-items: center; flex-wrap: wrap; gap: 16px;">
-          <div class="field-row context-row" id="correctionDictRow" style="display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px;">
-            <label class="checkbox-label" style="white-space: nowrap;">
+        <div class="engine-row" id="correctionModeReasoningRow" style="margin-top: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div id="correctionModeSubWrap" style="display: flex; align-items: center; gap: 10px;">
+            <label id="correctionModeLabel" class="field-label-inline correction-mode-label" style="margin-left: 0; white-space: nowrap;">修正幅</label>
+            <span class="correction-mode-state-label" id="correctionModeStateLabel">標準</span>
+            <div class="correction-mode-switch-group">
+              <span class="correction-mode-end-label">小</span>
+              <div
+                class="correction-mode-switch"
+                id="correctionModeToggle"
+                role="radiogroup"
+                aria-label="修正幅"
+                data-mode="standard"
+              >
+                <span class="correction-mode-switch-thumb" aria-hidden="true"></span>
+                <button type="button" class="correction-mode-step" data-mode="minimal" role="radio" aria-checked="false" aria-label="最小修正" title="最小修正" tabindex="-1"></button>
+                <button type="button" class="correction-mode-step" data-mode="conservative" role="radio" aria-checked="false" aria-label="控えめ" title="控えめ" tabindex="-1"></button>
+                <button type="button" class="correction-mode-step" data-mode="standard" role="radio" aria-checked="true" aria-label="標準" title="標準" tabindex="0"></button>
+                <button type="button" class="correction-mode-step" data-mode="moderate" role="radio" aria-checked="false" aria-label="やや積極" title="やや積極" tabindex="-1"></button>
+                <button type="button" class="correction-mode-step" data-mode="aggressive" role="radio" aria-checked="false" aria-label="積極修正" title="積極修正" tabindex="-1"></button>
+              </div>
+              <span class="correction-mode-end-label">大</span>
+            </div>
+            <select class="engine-select" id="correctionModeSelect" title="LLM補正の修正幅を選択" style="display: none;">
+              <option value="minimal">最小修正</option>
+              <option value="conservative">控えめ</option>
+              <option value="standard" selected>標準</option>
+              <option value="moderate">やや積極</option>
+              <option value="aggressive">積極修正</option>
+            </select>
+          </div>
+        </div>
+        <div class="correction-context-section" id="correctionContextSection" style="margin-top: 16px; display: flex; flex-direction: column; align-items: stretch; gap: 8px;">
+          <div class="field-row context-row" id="correctionDictRow" style="display: flex; align-items: center; width: 100%; min-width: 0; gap: 8px;">
+            <label class="checkbox-label" style="min-width: 82px; white-space: nowrap;">
               <input type="checkbox" id="correctionDictCheckbox" checked />
               <span>辞書</span>
             </label>
             <input type="text" class="path-input" id="correctionDictFileInput" value="dictionary.csv" readonly style="flex: 1; min-width: 80px;" />
-            <button class="btn-icon" id="btnOpenDictionaryFolder" type="button" title="フォルダを開く: 辞書ファイル（dictionary.csv）の保存先フォルダを開きます">
+            <button class="btn-icon" id="btnOpenDictionaryFolder" type="button" title="ファイルを選択: 辞書ファイル（CSV）を選択します">
               <span class="material-symbols-outlined">folder_open</span>
             </button>
             <button class="btn-icon" id="btnOpenDictionaryFile" type="button" title="ファイルを開く: 辞書ファイル（dictionary.csv）をOS既定のアプリで開きます">
               <span class="material-symbols-outlined">description</span>
             </button>
           </div>
-          <div class="field-row context-row" id="correctionBgRow" style="display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px;">
-            <label class="checkbox-label" style="white-space: nowrap;">
+          <div class="field-row context-row" id="correctionBgRow" style="display: flex; align-items: center; width: 100%; min-width: 0; gap: 8px;">
+            <label class="checkbox-label" style="min-width: 82px; white-space: nowrap;">
               <input type="checkbox" id="correctionBgCheckbox" checked />
               <span>背景情報</span>
             </label>
             <input type="text" class="path-input" id="correctionBgFileInput" value="background.txt" readonly style="flex: 1; min-width: 80px;" />
-            <button class="btn-icon" id="btnOpenBackgroundFolder" type="button" title="フォルダを開く: 背景情報ファイル（background.txt）の保存先フォルダを開きます">
+            <button class="btn-icon" id="btnOpenBackgroundFolder" type="button" title="ファイルを選択: 背景情報ファイルを選択します">
               <span class="material-symbols-outlined">folder_open</span>
             </button>
             <button class="btn-icon" id="btnOpenBackgroundFile" type="button" title="ファイルを開く: 背景情報ファイル（background.txt）をOS既定のテキストエディタで開きます">
@@ -710,21 +517,6 @@ const transcribePage = `
         </div>
       </section>
 
-      <div class="action-row">
-        <button class="btn-primary" id="startBtn">
-          <span class="material-symbols-outlined">play_circle</span>
-          <span class="btn-primary-text">文字起こしを開始</span>
-        </button>
-        <button class="btn-danger" id="cancelBtn" style="display:none">
-          <span class="material-symbols-outlined">cancel</span>
-          <span>中止</span>
-        </button>
-        <button class="btn-danger" id="cancelMultiAsrBtn" style="display:none">
-          <span class="material-symbols-outlined">cancel</span>
-          <span>中止</span>
-        </button>
-      </div>
-
       <section class="section-card" id="multiAsrProgressSection" style="display:none">
         <h3 class="section-header"><span class="section-title">Multi-ASR 処理中</span></h3>
         <div class="multi-asr-progress-container">
@@ -762,12 +554,13 @@ const transcribePage = `
           </button>
         </div>
       </section>
+      </div>
 
     </div>
   </main>
 `;
 
-type SettingsPageId = "general" | "dictionary" | "background" | "api" | "ollama" | "docker";
+type SettingsPageId = "general" | "dictionary" | "background" | "api" | "llm-api" | "ollama" | "docker" | "cli";
 
 function settingsPageToRoute(page: SettingsPageId): PageName {
   switch (page) {
@@ -775,8 +568,10 @@ function settingsPageToRoute(page: SettingsPageId): PageName {
     case "dictionary": return "settings-dictionary";
     case "background": return "settings-background";
     case "api": return "settings";
+    case "llm-api": return "settings-llm-api";
     case "ollama": return "settings-ollama";
     case "docker": return "settings-docker";
+    case "cli": return "settings-cli";
   }
 }
 
@@ -785,8 +580,10 @@ function buildSettingsSidebar(activePage: SettingsPageId): string {
   const dictionaryActive = activePage === "dictionary" ? " settings-nav-active" : "";
   const backgroundActive = activePage === "background" ? " settings-nav-active" : "";
   const apiActive = activePage === "api" ? " settings-nav-active" : "";
+  const llmApiActive = activePage === "llm-api" ? " settings-nav-active" : "";
   const ollamaActive = activePage === "ollama" ? " settings-nav-active" : "";
   const dockerActive = activePage === "docker" ? " settings-nav-active" : "";
+  const cliActive = activePage === "cli" ? " settings-nav-active" : "";
   return `
     <aside class="settings-sidebar">
       <h2 class="settings-sidebar-title">設定</h2>
@@ -807,6 +604,10 @@ function buildSettingsSidebar(activePage: SettingsPageId): string {
           <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "api" ? "1" : "0"};">key</span>
           <span>API設定</span>
         </button>
+        <button class="settings-nav-item${llmApiActive}" type="button" data-settings-page="llm-api">
+          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "llm-api" ? "1" : "0"};">auto_awesome</span>
+          <span>補正LLM用API連携</span>
+        </button>
         <button class="settings-nav-item${ollamaActive}" type="button" data-settings-page="ollama">
           <span class="material-symbols-outlined">smart_toy</span>
           <span>Ollama設定</span>
@@ -815,22 +616,24 @@ function buildSettingsSidebar(activePage: SettingsPageId): string {
           <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "docker" ? "1" : "0"};">terminal</span>
           <span>ローカルASR環境</span>
         </button>
+        <button class="settings-nav-item${cliActive}" type="button" data-settings-page="cli">
+          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "cli" ? "1" : "0"};">manufacturing</span>
+          <span>CLI設定</span>
+        </button>
       </nav>
     </aside>`;
 }
 
-const settingsApiPage = `
+const settingsApiPage = buildAsrApiSettingsPage(buildSettingsSidebar("api"));
+const settingsLlmApiPage = `
   <div class="settings-layout">
-    ${buildSettingsSidebar("api")}
+    ${buildSettingsSidebar("llm-api")}
     <div class="settings-content">
       <div class="settings-content-header">
-        <h2 class="settings-content-title">API設定</h2>
+        <h2 class="settings-content-title">補正LLM用API連携</h2>
       </div>
       <div class="settings-content-body">
-        <div class="settings-content-inner">
-          ${buildProviderSection("ASR用API連携", "文字起こしエンジン（ASR）の認証情報を管理します。", asrProviders)}
-          ${buildProviderSection("補正LLM用API連携", "文字起こしの補正、翻訳、要約、統合処理に使用する言語モデル（LLM）の認証情報を管理します。", cloudLlmProviders)}
-        </div>
+        <div class="settings-content-inner" id="llmApiSettingsMount"></div>
       </div>
     </div>
   </div>
@@ -998,14 +801,30 @@ const settingsBackgroundPage = `
   </div>
 `;
 
+const settingsCliPage = `
+  <div class="settings-layout">
+    ${buildSettingsSidebar("cli")}
+    <div class="settings-content">
+      <div class="settings-content-header">
+        <h2 class="settings-content-title">CLI設定</h2>
+      </div>
+      <div class="settings-content-body">
+        <div class="settings-content-inner" id="cliToolsSettingsMount"></div>
+      </div>
+    </div>
+  </div>
+`;
+
 export type WorkspacePage = "transcribe" | "editor" | "merge" | "settings";
 export type PageName =
   | "transcribe"
   | "editor"
   | "merge"
   | "settings"
+  | "settings-llm-api"
   | "settings-ollama"
   | "settings-docker"
+  | "settings-cli"
   | "settings-dictionary"
   | "settings-background"
   | "settings-general";
@@ -1039,14 +858,11 @@ function renderHeader(activePage: PageName): string {
   return `
   <header class="app-header">
     <div class="header-left">
-      <img class="brand-icon" src="/icon.png" alt="" width="24" height="24" />
-      <span class="brand-name">ASR Composer</span>
-      <div class="header-divider"></div>
       <nav class="header-nav">
-        <a class="nav-link ${transcribeActive}" href="#" data-page="transcribe">文字起こし</a>
-        <a class="nav-link ${editorActive}" href="#" data-page="editor">正本編集</a>
-        <a class="nav-link ${mergeActive}" href="#" data-page="merge">統合</a>
-        <a class="nav-link ${settingsActive}" href="#" data-page="settings-general">設定</a>
+        <a class="nav-link ${transcribeActive}" href="#" data-page="transcribe"${transcribeActive ? ' aria-current="page"' : ""}>文字起こし</a>
+        <a class="nav-link ${editorActive}" href="#" data-page="editor"${editorActive ? ' aria-current="page"' : ""}>正本編集</a>
+        <a class="nav-link ${mergeActive}" href="#" data-page="merge"${mergeActive ? ' aria-current="page"' : ""}>統合</a>
+        <a class="nav-link ${settingsActive}" href="#" data-page="settings-general"${settingsActive ? ' aria-current="page"' : ""}>設定</a>
       </nav>
     </div>
     <div class="header-drag-area" id="headerDragArea" aria-hidden="true"></div>
@@ -1567,9 +1383,12 @@ export function updateCorrectionUiState(): void {
 
   const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
   const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
-  const refreshBtn = document.getElementById("btnRefreshCorrectionModels") as HTMLButtonElement | null;
-  const settingsBtn = document.getElementById("btnCorrectionSettings") as HTMLButtonElement | null;
+  const modelTrigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement | null;
+  const modeSelect = document.getElementById("correctionModeSelect") as HTMLSelectElement | null;
+  const reasoningSelect = document.getElementById("correctionReasoningSelect") as HTMLSelectElement | null;
+  const effortSelect = document.getElementById("correctionEffortSelect") as HTMLSelectElement | null;
   const controlsRow = document.getElementById("correctionControlsRow") as HTMLElement | null;
+  const modeReasoningRow = document.getElementById("correctionModeReasoningRow") as HTMLElement | null;
 
   const dictCheckbox = document.getElementById("correctionDictCheckbox") as HTMLInputElement | null;
   const bgCheckbox = document.getElementById("correctionBgCheckbox") as HTMLInputElement | null;
@@ -1578,9 +1397,23 @@ export function updateCorrectionUiState(): void {
 
   if (providerSelect) providerSelect.disabled = !isEnabled;
   if (modelSelect) modelSelect.disabled = !isEnabled;
-  if (refreshBtn) refreshBtn.disabled = !isEnabled;
-  if (settingsBtn) settingsBtn.disabled = !isEnabled;
+  if (modelTrigger) {
+    modelTrigger.disabled = !isEnabled;
+    if (!isEnabled) closeCorrectionModelMenu();
+  }
+  if (modeSelect) modeSelect.disabled = !isEnabled;
+  const modeToggle = document.getElementById("correctionModeToggle") as HTMLElement | null;
+  if (modeToggle) {
+    modeToggle.classList.toggle("is-disabled", !isEnabled);
+    modeToggle.setAttribute("aria-disabled", !isEnabled ? "true" : "false");
+    modeToggle.querySelectorAll<HTMLButtonElement>(".correction-mode-step").forEach((btn) => {
+      btn.disabled = !isEnabled;
+    });
+  }
+  if (reasoningSelect) reasoningSelect.disabled = !isEnabled;
+  if (effortSelect) effortSelect.disabled = !isEnabled;
   if (controlsRow) controlsRow.style.opacity = isEnabled ? "" : "0.5";
+  if (modeReasoningRow) modeReasoningRow.style.opacity = isEnabled ? "" : "0.5";
 
   if (dictCheckbox) dictCheckbox.disabled = !isEnabled;
   if (bgCheckbox) bgCheckbox.disabled = !isEnabled;
@@ -1604,6 +1437,56 @@ export function setSavedCorrectionModelForTest(model: string, explicitlySelected
   correctionModelExplicitlySelected = explicitlySelected;
 }
 
+const CORRECTION_MODE_ORDER: readonly CorrectionMode[] = [
+  "minimal",
+  "conservative",
+  "standard",
+  "moderate",
+  "aggressive",
+];
+
+const CORRECTION_MODE_LABELS: Record<CorrectionMode, string> = {
+  minimal: "最小修正",
+  conservative: "控えめ",
+  standard: "標準",
+  moderate: "やや積極",
+  aggressive: "積極修正",
+};
+
+function normalizeCorrectionModeValue(raw: string | null | undefined): CorrectionMode {
+  if (
+    raw === "minimal" ||
+    raw === "conservative" ||
+    raw === "standard" ||
+    raw === "moderate" ||
+    raw === "aggressive"
+  ) {
+    return raw;
+  }
+  return "standard";
+}
+
+export function syncCorrectionModeToggleUi(): void {
+  const modeSelect = document.getElementById("correctionModeSelect") as HTMLSelectElement | null;
+  const toggle = document.getElementById("correctionModeToggle") as HTMLElement | null;
+  const stateLabel = document.getElementById("correctionModeStateLabel") as HTMLElement | null;
+  const mode = normalizeCorrectionModeValue(modeSelect?.value);
+  if (modeSelect && modeSelect.value !== mode) {
+    modeSelect.value = mode;
+  }
+  if (toggle) {
+    toggle.dataset.mode = mode;
+    toggle.querySelectorAll<HTMLButtonElement>(".correction-mode-step").forEach((btn) => {
+      const isSelected = btn.dataset.mode === mode;
+      btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+      btn.tabIndex = isSelected ? 0 : -1;
+    });
+  }
+  if (stateLabel) {
+    stateLabel.textContent = CORRECTION_MODE_LABELS[mode];
+  }
+}
+
 export async function saveCorrectionSelection(): Promise<void> {
   const enabledCheckbox = document.getElementById("correctionEnabledCheckbox") as HTMLInputElement | null;
   const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
@@ -1612,8 +1495,11 @@ export async function saveCorrectionSelection(): Promise<void> {
   const bgCheckbox = document.getElementById("correctionBgCheckbox") as HTMLInputElement | null;
 
   const enabled = enabledCheckbox?.checked ?? false;
-  const provider = providerSelect?.value || "ollama";
-  const model = correctionModelExplicitlySelected ? savedCorrectionModel : "";
+  const providerCategory = providerSelect?.value || "ollama";
+  const rawModel = correctionModelExplicitlySelected ? savedCorrectionModel : "";
+  const parsed = parseCompositeCorrectionSelection(providerCategory, rawModel);
+  const provider = parsed.provider;
+  const model = parsed.model;
   const mode = (modeSelect?.value as CorrectionMode) || "standard";
   const useDictionary = dictCheckbox?.checked ?? true;
   const useBackground = bgCheckbox?.checked ?? true;
@@ -1636,6 +1522,8 @@ export function populateCorrectionModelSelect(
   select: HTMLSelectElement,
   models: string[] | null | undefined,
   currentModel?: string,
+  defaultLabel = "Ollamaの既定モデルを使用",
+  labelFormatter?: (modelId: string) => string,
 ): void {
   select.innerHTML = "";
   const modelList = Array.isArray(models) ? models : [];
@@ -1643,10 +1531,10 @@ export function populateCorrectionModelSelect(
     ? currentModel.trim()
     : (savedCorrectionModel ? savedCorrectionModel.trim() : "");
 
-  // 常に先頭に「Ollamaの既定モデルを使用」を配置
+  // 先頭に既定モデル選択オプションを配置
   const defaultOpt = document.createElement("option");
   defaultOpt.value = "";
-  defaultOpt.textContent = "Ollamaの既定モデルを使用";
+  defaultOpt.textContent = defaultLabel;
   if (!targetModel) {
     defaultOpt.selected = true;
   }
@@ -1656,7 +1544,7 @@ export function populateCorrectionModelSelect(
     if (targetModel) {
       const opt = document.createElement("option");
       opt.value = targetModel;
-      opt.textContent = `${targetModel} (一覧取得失敗・未確認)`;
+      opt.textContent = defaultLabel.includes("CLI") ? targetModel : `${targetModel} (一覧取得失敗・未確認)`;
       opt.selected = true;
       select.appendChild(opt);
     }
@@ -1667,7 +1555,7 @@ export function populateCorrectionModelSelect(
   for (const m of modelList) {
     const opt = document.createElement("option");
     opt.value = m;
-    opt.textContent = m;
+    opt.textContent = labelFormatter ? labelFormatter(m) : m;
     if (targetModel && m === targetModel) {
       opt.selected = true;
       matched = true;
@@ -1684,18 +1572,561 @@ export function populateCorrectionModelSelect(
   }
 }
 
-export async function fetchCorrectionModelsForSelect(selectedModel?: string): Promise<void> {
+function getEffectiveModelForReasoning(provider: string, selectedModel: string): string {
+  if (selectedModel.trim()) return selectedModel.trim();
+  if (provider.startsWith("api:")) {
+    const cat = findCorrectionApiProviderByAsrId(provider.slice(4));
+    return cat?.preferredModels[0] || "";
+  }
+  if (provider === "cli:codex") return getCodexReviewerModels()[0]?.id || "";
+  if (provider === "cli:dsh") return getDeepSeekReviewerModels()[0]?.id || "";
+  if (provider === "cli:antigravity") return getAntigravityCliModels()[0]?.id || "";
+  return "";
+}
+
+interface CorrectionThinkingEffortConfig {
+  mode: "none" | "toggleable" | "effort_only" | "forced" | "cli";
+  implicitThinkingMode: string;
+  thinkingOptions: { value: string; label: string }[];
+  effortOptions: { value: string; label: string }[];
+  defaultEffort?: string;
+}
+
+export function getCorrectionThinkingAndEffortConfig(
+  provider: string,
+  modelId: string,
+): CorrectionThinkingEffortConfig {
+  if (provider === "cli:codex" || provider === "cli:dsh" || provider === "cli:antigravity") {
+    const models = provider === "cli:codex"
+      ? getCodexReviewerModels()
+      : provider === "cli:dsh"
+        ? getDeepSeekReviewerModels()
+        : getAntigravityCliModels();
+    const m = models.find((x) => x.id === modelId) ?? models[0];
+    const fallbackEfforts = provider === "cli:codex" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
+    const efforts = m?.supportedEfforts?.length ? m.supportedEfforts : fallbackEfforts;
+    return {
+      mode: "cli",
+      implicitThinkingMode: "",
+      thinkingOptions: [],
+      effortOptions: efforts.map((e) => ({ value: e, label: e })),
+      defaultEffort: m?.defaultEffort || "",
+    };
+  }
+  if (provider.startsWith("api:") && modelId) {
+    const caps = MODEL_CAPABILITIES[modelId];
+    if (!caps) {
+      return { mode: "none", implicitThinkingMode: "", thinkingOptions: [], effortOptions: [] };
+    }
+    if (caps.thinkingModePolicy === "toggleable") {
+      return {
+        mode: "toggleable",
+        implicitThinkingMode: "",
+        thinkingOptions: [
+          { value: "normal", label: "通常 (OFF)" },
+          { value: "thinking", label: "思考 (ON)" },
+        ],
+        effortOptions: (caps.reasoningEffortOptions ?? []).map((e) => ({ value: e, label: e })),
+      };
+    }
+    if (caps.reasoningEffortOptions?.length) {
+      return {
+        mode: "effort_only",
+        implicitThinkingMode: caps.thinkingModePolicy === "thinking_only" ? "thinking" : "",
+        thinkingOptions: [],
+        effortOptions: caps.reasoningEffortOptions.map((e) => ({ value: e, label: e })),
+      };
+    }
+    if (caps.forcedThinkingOptions?.length) {
+      return {
+        mode: "forced",
+        implicitThinkingMode: "",
+        thinkingOptions: caps.forcedThinkingOptions.map((o) => {
+          if (o === "off") return { value: "normal:", label: "通常 (OFF)" };
+          if (o === "on") return { value: "thinking:", label: "思考 (ON)" };
+          return { value: `thinking:${o}`, label: `思考 (${o})` };
+        }),
+        effortOptions: [],
+      };
+    }
+  }
+  return { mode: "none", implicitThinkingMode: "", thinkingOptions: [], effortOptions: [] };
+}
+
+async function updateCorrectionReasoningSelector(): Promise<void> {
+  const wrap = document.getElementById("correctionReasoningWrap") as HTMLElement | null;
+  const thinkingSubWrap = document.getElementById("correctionThinkingSubWrap") as HTMLElement | null;
+  const effortSubWrap = document.getElementById("correctionEffortSubWrap") as HTMLElement | null;
+  const reasoningSelect = document.getElementById("correctionReasoningSelect") as HTMLSelectElement | null;
+  const effortSelect = document.getElementById("correctionEffortSelect") as HTMLSelectElement | null;
+  const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
+  const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  if (!wrap || !reasoningSelect || !providerSelect) return;
+
+  const parsed = parseCompositeCorrectionSelection(providerSelect.value || "ollama", modelSelect?.value || "");
+  const provider = parsed.provider;
+  if (provider === "ollama" || provider === "api" || provider === "cli") {
+    wrap.style.display = "none";
+    if (thinkingSubWrap) thinkingSubWrap.style.display = "none";
+    if (effortSubWrap) effortSubWrap.style.display = "none";
+    reasoningSelect.innerHTML = "";
+    if (effortSelect) effortSelect.innerHTML = "";
+    return;
+  }
+
+  const effectiveModel = getEffectiveModelForReasoning(provider, parsed.model);
+  const config = getCorrectionThinkingAndEffortConfig(provider, effectiveModel);
+
+  if (config.mode === "none") {
+    wrap.style.display = "none";
+    if (thinkingSubWrap) thinkingSubWrap.style.display = "none";
+    if (effortSubWrap) effortSubWrap.style.display = "none";
+    reasoningSelect.innerHTML = "";
+    if (effortSelect) effortSelect.innerHTML = "";
+    return;
+  }
+
+  reasoningSelect.innerHTML = "";
+  for (const o of config.thinkingOptions) {
+    const optEl = document.createElement("option");
+    optEl.value = o.value;
+    optEl.textContent = o.label;
+    reasoningSelect.appendChild(optEl);
+  }
+  if (thinkingSubWrap) {
+    thinkingSubWrap.style.display = config.thinkingOptions.length > 0 ? "flex" : "none";
+  }
+
+  if (effortSelect) {
+    effortSelect.innerHTML = "";
+    for (const o of config.effortOptions) {
+      const optEl = document.createElement("option");
+      optEl.value = o.value;
+      optEl.textContent = o.label;
+      effortSelect.appendChild(optEl);
+    }
+  }
+  if (effortSubWrap) {
+    effortSubWrap.style.display = config.effortOptions.length > 0 ? "flex" : "none";
+  }
+
+  wrap.style.display = "flex";
+
+  let savedOpts: Record<string, string> | undefined;
+  try {
+    const settings = await invokeTauri<SavedAppSettings>("load_api_settings");
+    const storageKey = provider.startsWith("api:") ? provider.slice(4) : provider;
+    savedOpts = settings?.providers?.[storageKey]?.options;
+  } catch {
+    // ignore load failure
+  }
+
+  if (config.mode === "cli" && effortSelect) {
+    const eff = savedOpts?.reasoning_effort || "";
+    if (eff && config.effortOptions.some((o) => o.value === eff)) {
+      effortSelect.value = eff;
+    } else if (config.defaultEffort && config.effortOptions.some((o) => o.value === config.defaultEffort)) {
+      effortSelect.value = config.defaultEffort;
+    }
+  } else if (savedOpts) {
+    if (config.mode === "toggleable") {
+      const tm = savedOpts.thinking_mode || "";
+      if (config.thinkingOptions.some((o) => o.value === tm)) reasoningSelect.value = tm;
+      const eff = savedOpts.reasoning_effort || "";
+      if (effortSelect && eff && config.effortOptions.some((o) => o.value === eff)) {
+        effortSelect.value = eff;
+      }
+    } else if (config.mode === "forced") {
+      const tm = savedOpts.thinking_mode || "";
+      const eff = savedOpts.reasoning_effort || "";
+      const combined = `${tm}:${eff}`;
+      if (config.thinkingOptions.some((o) => o.value === combined)) {
+        reasoningSelect.value = combined;
+      } else if (config.thinkingOptions.some((o) => o.value === `:${eff}`)) {
+        reasoningSelect.value = `:${eff}`;
+      }
+    } else if (config.mode === "effort_only" && effortSelect) {
+      const eff = savedOpts.reasoning_effort || "";
+      if (eff && config.effortOptions.some((o) => o.value === eff)) effortSelect.value = eff;
+    }
+  }
+
+  if (config.mode === "toggleable" && effortSubWrap) {
+    effortSubWrap.style.display =
+      reasoningSelect.value === "thinking" && config.effortOptions.length > 0 ? "flex" : "none";
+  }
+}
+
+async function saveCorrectionReasoningSelection(): Promise<void> {
+  const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
+  const reasoningSelect = document.getElementById("correctionReasoningSelect") as HTMLSelectElement | null;
+  const effortSelect = document.getElementById("correctionEffortSelect") as HTMLSelectElement | null;
+  const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  if (!providerSelect || !reasoningSelect) return;
+
+  const parsed = parseCompositeCorrectionSelection(providerSelect.value || "ollama", modelSelect?.value || "");
+  const provider = parsed.provider;
+  if (provider === "ollama" || provider === "api" || provider === "cli") return;
+
+  const effectiveModel = getEffectiveModelForReasoning(provider, parsed.model);
+  const config = getCorrectionThinkingAndEffortConfig(provider, effectiveModel);
+  if (config.mode === "none") return;
+
+  const storageKey = provider.startsWith("api:") ? provider.slice(4) : provider;
+  const apiCatalog = provider.startsWith("api:") ? findCorrectionApiProviderByAsrId(storageKey) : undefined;
+
+  try {
+    const settings = await invokeTauri<SavedAppSettings>("load_api_settings");
+    const existing = settings?.providers?.[storageKey];
+    const nextOptions: Record<string, string> = { ...(existing?.options ?? {}) };
+
+    if (config.mode === "cli") {
+      const eff = effortSelect?.value || "";
+      if (eff) nextOptions.reasoning_effort = eff;
+      else delete nextOptions.reasoning_effort;
+    } else if (config.mode === "toggleable") {
+      const tm = reasoningSelect.value;
+      if (tm) nextOptions.thinking_mode = tm;
+      else delete nextOptions.thinking_mode;
+      const eff = tm === "thinking" && config.effortOptions.length > 0 ? (effortSelect?.value || "") : "";
+      if (eff) nextOptions.reasoning_effort = eff;
+      else delete nextOptions.reasoning_effort;
+    } else if (config.mode === "forced") {
+      const [tm, eff] = reasoningSelect.value.split(":");
+      if (tm) nextOptions.thinking_mode = tm;
+      else delete nextOptions.thinking_mode;
+      if (eff) nextOptions.reasoning_effort = eff;
+      else delete nextOptions.reasoning_effort;
+    } else {
+      if (config.implicitThinkingMode) nextOptions.thinking_mode = config.implicitThinkingMode;
+      else delete nextOptions.thinking_mode;
+      const eff = effortSelect?.value || "";
+      if (eff) nextOptions.reasoning_effort = eff;
+      else delete nextOptions.reasoning_effort;
+    }
+
+    await invokeTauri("save_provider_config", {
+      input: {
+        providerId: storageKey,
+        envName: existing?.env_name ?? apiCatalog?.apiKeyEnv ?? null,
+        baseUrl: existing?.base_url ?? apiCatalog?.defaultBaseUrl ?? "",
+        defaultModel: parsed.model || existing?.default_model || null,
+        options: nextOptions,
+      },
+    });
+  } catch (e) {
+    console.warn("saveCorrectionReasoningSelection failed:", e);
+  }
+}
+
+function updateCorrectionProviderControlsState(): void {
+  // Refresh and settings icon buttons were removed from the correction card (§24).
+}
+
+export interface CenteredDropdownPosition {
+  left: number;
+  top: number;
+  maxHeight: number;
+  minWidth: number;
+}
+
+export function computeCenteredDropdownPosition(
+  triggerRect: { left: number; top: number; width: number; height: number },
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): CenteredDropdownPosition {
+  const margin = 8;
+  const maxHeight = Math.max(120, viewportHeight - margin * 2);
+  const effectiveHeight = Math.min(Math.max(0, menuHeight), maxHeight);
+  const maxTop = Math.max(margin, viewportHeight - effectiveHeight - margin);
+  const triggerCenterY = triggerRect.top + triggerRect.height / 2;
+  const top = Math.max(margin, Math.min(maxTop, triggerCenterY - effectiveHeight / 2));
+
+  const maxAllowedWidth = Math.max(120, viewportWidth - margin * 2);
+  const minWidth = Math.min(Math.max(triggerRect.width, 240), maxAllowedWidth);
+  const effectiveWidth = Math.min(Math.max(menuWidth, minWidth), maxAllowedWidth);
+  const maxLeft = Math.max(margin, viewportWidth - effectiveWidth - margin);
+  const left = Math.max(margin, Math.min(maxLeft, triggerRect.left));
+
+  return { left, top, maxHeight, minWidth };
+}
+
+function ensureCorrectionModelMenuEl(): HTMLElement {
+  let menu = document.getElementById("correctionModelMenu") as HTMLElement | null;
+  if (!menu) {
+    menu = document.createElement("div");
+    menu.id = "correctionModelMenu";
+    menu.className = "model-dropdown-menu";
+    menu.setAttribute("role", "listbox");
+    document.body.appendChild(menu);
+  }
+  return menu;
+}
+
+export function closeCorrectionModelMenu(): void {
+  const menu = document.getElementById("correctionModelMenu") as HTMLElement | null;
+  const trigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement | null;
+  if (menu) menu.style.display = "none";
+  if (trigger) trigger.setAttribute("aria-expanded", "false");
+}
+
+function populateMenuFromSelect(menu: HTMLElement, modelSelect: HTMLSelectElement): HTMLElement | null {
+  menu.innerHTML = "";
+  let selectedBtn: HTMLElement | null = null;
+  const currentVal = modelSelect.value;
+
+  const appendOptionButton = (opt: HTMLOptionElement, parent: HTMLElement) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "model-dropdown-option";
+    btn.setAttribute("role", "option");
+    btn.dataset.value = opt.value;
+    btn.textContent = opt.textContent || opt.value;
+    const isSelected = opt.value === currentVal && (opt.selected || opt.value !== "");
+    if (isSelected || (opt.selected && !selectedBtn)) {
+      btn.classList.add("is-selected");
+      btn.setAttribute("aria-selected", "true");
+      selectedBtn = btn;
+    } else {
+      btn.setAttribute("aria-selected", "false");
+    }
+    btn.addEventListener("click", () => {
+      modelSelect.value = opt.value;
+      closeCorrectionModelMenu();
+      syncCorrectionModelDropdownUi();
+      modelSelect.dispatchEvent(new Event("change"));
+    });
+    parent.appendChild(btn);
+  };
+
+  for (const child of Array.from(modelSelect.children)) {
+    if (child.tagName === "OPTGROUP") {
+      const groupEl = child as HTMLOptGroupElement;
+      const labelEl = document.createElement("div");
+      labelEl.className = "model-dropdown-group-label";
+      labelEl.textContent = groupEl.label;
+      menu.appendChild(labelEl);
+      for (const opt of Array.from(groupEl.children)) {
+        if (opt.tagName === "OPTION") {
+          appendOptionButton(opt as HTMLOptionElement, menu);
+        }
+      }
+    } else if (child.tagName === "OPTION") {
+      appendOptionButton(child as HTMLOptionElement, menu);
+    }
+  }
+  return selectedBtn;
+}
+
+export function syncCorrectionModelDropdownUi(): void {
+  const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  const trigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement | null;
+  if (!modelSelect || !trigger) return;
+
+  trigger.disabled = modelSelect.disabled;
+  const selectedOpt = modelSelect.selectedOptions?.[0] ?? modelSelect.options[modelSelect.selectedIndex];
+  trigger.textContent = selectedOpt?.textContent || (modelSelect.options[0]?.textContent ?? "モデルなし");
+
+  const menu = document.getElementById("correctionModelMenu") as HTMLElement | null;
+  if (menu && menu.style.display === "block") {
+    populateMenuFromSelect(menu, modelSelect);
+  }
+}
+
+function openCorrectionModelMenu(): void {
+  const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  const trigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement | null;
+  if (!modelSelect || !trigger || trigger.disabled) return;
+
+  const menu = ensureCorrectionModelMenuEl();
+  const selectedBtn = populateMenuFromSelect(menu, modelSelect);
+  menu.style.visibility = "hidden";
+  menu.style.display = "block";
+  const measuredW = menu.offsetWidth || 280;
+  const measuredH = Math.min(360, menu.scrollHeight || menu.offsetHeight || 300);
+  const pos = computeCenteredDropdownPosition(
+    trigger.getBoundingClientRect(),
+    measuredW,
+    measuredH,
+    window.innerWidth || 1024,
+    window.innerHeight || 768,
+  );
+  menu.style.left = `${pos.left}px`;
+  menu.style.top = `${pos.top}px`;
+  menu.style.maxHeight = `${Math.min(360, pos.maxHeight)}px`;
+  menu.style.minWidth = `${pos.minWidth}px`;
+  menu.style.visibility = "visible";
+  trigger.setAttribute("aria-expanded", "true");
+  selectedBtn?.scrollIntoView?.({ block: "center" });
+}
+
+let correctionModelMenuGlobalBound = false;
+
+export async function fetchCorrectionModelsForSelect(
+  selectedModel?: string,
+  forceRefresh = false,
+): Promise<void> {
   const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
   if (!modelSelect) return;
 
+  const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
+  const providerCategory = providerSelect?.value || "ollama";
   const modelToPreserve = selectedModel !== undefined ? selectedModel : savedCorrectionModel;
 
-  if (cachedOllamaModels && cachedOllamaModels.length > 0) {
+  if (providerCategory === "cli") {
+    modelSelect.innerHTML = "";
+
+    const cliGroups: { id: string; label: string; models: { id: string; displayName: string }[] }[] = [
+      {
+        id: "cli:codex",
+        label: "Codex CLI",
+        models: getCodexReviewerModels(),
+      },
+      {
+        id: "cli:dsh",
+        label: "DeepSeek Harness CLI",
+        models: getDeepSeekReviewerModels(),
+      },
+      {
+        id: "cli:antigravity",
+        label: "Antigravity CLI",
+        models: getAntigravityCliModels(),
+      },
+    ];
+
+    let matched = false;
+    for (const group of cliGroups) {
+      if (group.models.length === 0) continue;
+      const optgroup = document.createElement("optgroup");
+      optgroup.label = group.label;
+
+      for (const m of group.models) {
+        const opt = document.createElement("option");
+        opt.value = encodeCorrectionCompositeValue(group.id, m.id);
+        opt.textContent = m.displayName;
+        if (modelToPreserve && opt.value === modelToPreserve) {
+          opt.selected = true;
+          matched = true;
+        }
+        optgroup.appendChild(opt);
+      }
+      modelSelect.appendChild(optgroup);
+    }
+
+    if (modelToPreserve && !matched) {
+      const parsed = parseCompositeCorrectionSelection("cli", modelToPreserve);
+      if (parsed.provider.startsWith("cli:")) {
+        const opt = document.createElement("option");
+        opt.value = modelToPreserve;
+        opt.textContent = parsed.model
+          ? `${parsed.provider.slice(4)}: ${parsed.model} (未検出)`
+          : `${parsed.provider.slice(4)} (既定)`;
+        opt.selected = true;
+        modelSelect.insertBefore(opt, modelSelect.firstChild);
+      }
+    } else if (!modelToPreserve && modelSelect.options.length > 0) {
+      modelSelect.options[0].selected = true;
+      modelSelect.value = modelSelect.options[0].value;
+    }
+
+    await updateCorrectionReasoningSelector();
+    syncCorrectionModelDropdownUi();
+    return;
+  }
+
+  if (providerCategory === "api") {
+    if (forceRefresh) {
+      modelSelect.innerHTML = '<option value="">（モデル一覧を取得中...）</option>';
+      syncCorrectionModelDropdownUi();
+    }
+
+    let settings: SavedAppSettings | null = null;
+    try {
+      settings = await invokeTauri<SavedAppSettings>("load_api_settings");
+    } catch {
+      // ignore load failure and fall back to catalog
+    }
+
+    const fetchedByProvider = new Map<string, string[]>();
+    if (forceRefresh) {
+      await Promise.allSettled(
+        LLM_API_KEY_PROVIDERS
+          .filter((p) => p.asrProviderId !== "kimi_code")
+          .map(async (p) => {
+            try {
+              const fetched = await invokeTauri<string[]>("fetch_models", { providerId: p.asrProviderId });
+              if (Array.isArray(fetched)) {
+                fetchedByProvider.set(p.asrProviderId, fetched);
+              }
+            } catch (e) {
+              console.warn(`fetch_models (${p.asrProviderId}) failed for correction:`, e);
+            }
+          }),
+      );
+    }
+
+    modelSelect.innerHTML = "";
+
+    let matched = false;
+    for (const p of LLM_API_KEY_PROVIDERS) {
+      const candidates = new Set<string>(p.preferredModels);
+      const savedDefault = settings?.providers?.[p.asrProviderId]?.default_model?.trim();
+      if (savedDefault) candidates.add(savedDefault);
+      const fetched = fetchedByProvider.get(p.asrProviderId);
+      if (fetched) {
+        for (const m of fetched) {
+          if (m && m.trim()) candidates.add(m.trim());
+        }
+      }
+      if (candidates.size === 0) continue;
+
+      const optgroup = document.createElement("optgroup");
+      optgroup.label = p.displayName;
+
+      for (const modelId of candidates) {
+        const opt = document.createElement("option");
+        opt.value = encodeCorrectionCompositeValue(`api:${p.asrProviderId}`, modelId);
+        opt.textContent = getModelDisplayName(modelId, p.id);
+        if (modelToPreserve && opt.value === modelToPreserve) {
+          opt.selected = true;
+          matched = true;
+        }
+        optgroup.appendChild(opt);
+      }
+
+      modelSelect.appendChild(optgroup);
+    }
+
+    if (modelToPreserve && !matched) {
+      const parsed = parseCompositeCorrectionSelection("api", modelToPreserve);
+      if (parsed.provider.startsWith("api:")) {
+        const opt = document.createElement("option");
+        opt.value = modelToPreserve;
+        opt.textContent = parsed.model ? `${parsed.model} (未検出)` : `${parsed.provider.slice(4)} (既定)`;
+        opt.selected = true;
+        modelSelect.insertBefore(opt, modelSelect.firstChild);
+      }
+    } else if (!modelToPreserve && modelSelect.options.length > 0) {
+      modelSelect.options[0].selected = true;
+      modelSelect.value = modelSelect.options[0].value;
+    }
+
+    await updateCorrectionReasoningSelector();
+    syncCorrectionModelDropdownUi();
+    return;
+  }
+
+  if (!forceRefresh && cachedOllamaModels && cachedOllamaModels.length > 0) {
     populateCorrectionModelSelect(modelSelect, cachedOllamaModels, modelToPreserve);
+    await updateCorrectionReasoningSelector();
+    syncCorrectionModelDropdownUi();
     return;
   }
 
   modelSelect.innerHTML = '<option value="">（モデル一覧を取得中...）</option>';
+  syncCorrectionModelDropdownUi();
 
   try {
     const models = await invokeTauri<string[]>("fetch_models", { providerId: "ollama" });
@@ -1723,6 +2154,8 @@ export async function fetchCorrectionModelsForSelect(selectedModel?: string): Pr
       modelSelect.appendChild(defaultOpt);
     }
   }
+  await updateCorrectionReasoningSelector();
+  syncCorrectionModelDropdownUi();
 }
 
 function selectAppendSafe(select: HTMLSelectElement, opt: HTMLOptionElement): void {
@@ -1745,15 +2178,18 @@ export async function restoreCorrectionSelection(): Promise<void> {
   const dictCheckbox = document.getElementById("correctionDictCheckbox") as HTMLInputElement | null;
   const bgCheckbox = document.getElementById("correctionBgCheckbox") as HTMLInputElement | null;
 
+  const uiSelection = toCorrectionUiSelection(settings.correction_provider, settings.correction_model);
+
   if (enabledCheckbox) {
     enabledCheckbox.checked = settings.correction_enabled === true;
   }
   if (providerSelect) {
-    providerSelect.value = settings.correction_provider || "ollama";
+    providerSelect.value = uiSelection.providerCategory;
   }
   if (modeSelect) {
     modeSelect.value = (settings.correction_mode as string) || "standard";
   }
+  syncCorrectionModeToggleUi();
   if (dictCheckbox) {
     dictCheckbox.checked = settings.correction_use_dictionary !== false;
   }
@@ -1762,14 +2198,80 @@ export async function restoreCorrectionSelection(): Promise<void> {
   }
 
   updateCorrectionUiState();
+  updateCorrectionProviderControlsState();
 
-  const explicitModel = settings.correction_model?.trim() || "";
-  savedCorrectionModel = explicitModel;
-  correctionModelExplicitlySelected = explicitModel.length > 0;
+  savedCorrectionModel = uiSelection.modelValue;
+  correctionModelExplicitlySelected = uiSelection.modelValue.length > 0;
 
-  await fetchCorrectionModelsForSelect(explicitModel);
+  await fetchCorrectionModelsForSelect(uiSelection.modelValue);
   if (modelSelect) {
-    modelSelect.value = explicitModel;
+    modelSelect.value = uiSelection.modelValue;
+  }
+  syncCorrectionModelDropdownUi();
+}
+
+type FileOpenDialogFn = (options?: {
+  multiple?: boolean;
+  directory?: boolean;
+  defaultPath?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+}) => Promise<string | string[] | null>;
+
+let fileOpenDialogOverrideForTest: FileOpenDialogFn | null = null;
+
+export function setFileOpenDialogForTest(fn: FileOpenDialogFn | null): void {
+  fileOpenDialogOverrideForTest = fn;
+}
+
+export async function selectCorrectionContextFile(
+  fileType: "dictionary" | "background",
+): Promise<void> {
+  const inputEl = document.getElementById(
+    fileType === "dictionary" ? "correctionDictFileInput" : "correctionBgFileInput",
+  ) as HTMLInputElement | null;
+  const filters = fileType === "dictionary"
+    ? [{ name: "辞書ファイル", extensions: ["csv", "txt"] }]
+    : [{ name: "背景情報ファイル", extensions: ["txt", "md"] }];
+
+  const openFn: FileOpenDialogFn = fileOpenDialogOverrideForTest
+    ?? (await import("@tauri-apps/plugin-dialog")).open;
+  const currentPath = inputEl?.value?.trim();
+  const selected = await openFn({
+    multiple: false,
+    directory: false,
+    defaultPath: currentPath && currentPath !== "dictionary.csv" && currentPath !== "background.txt"
+      ? currentPath
+      : undefined,
+    filters,
+  });
+  if (typeof selected !== "string" || !selected.trim()) return;
+
+  const updated = await setCorrectionContextPath(fileType, selected, invokeTauri);
+  const nextPath = fileType === "dictionary" ? updated.dictionary_path : updated.background_path;
+  const resolvedPath = (nextPath && nextPath.trim()) || selected.trim();
+  if (inputEl) {
+    inputEl.value = resolvedPath;
+    inputEl.title = resolvedPath;
+  }
+}
+
+export async function loadAndRenderCorrectionContextPaths(): Promise<void> {
+  const dictInput = document.getElementById("correctionDictFileInput") as HTMLInputElement | null;
+  const bgInput = document.getElementById("correctionBgFileInput") as HTMLInputElement | null;
+  if (!dictInput && !bgInput) return;
+
+  const paths = await getCorrectionContextPaths(invokeTauri);
+  if (!paths) return;
+
+  const dictPath = typeof paths.dictionary_path === "string" ? paths.dictionary_path.trim() : "";
+  const bgPath = typeof paths.background_path === "string" ? paths.background_path.trim() : "";
+  if (dictInput && dictPath) {
+    dictInput.value = dictPath;
+    dictInput.title = dictPath;
+  }
+  if (bgInput && bgPath) {
+    bgInput.value = bgPath;
+    bgInput.title = bgPath;
   }
 }
 
@@ -1777,9 +2279,8 @@ function bindCorrectionSelection(): void {
   const enabledCheckbox = document.getElementById("correctionEnabledCheckbox") as HTMLInputElement | null;
   const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
   const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  const modelTrigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement | null;
   const modeSelect = document.getElementById("correctionModeSelect") as HTMLSelectElement | null;
-  const refreshBtn = document.getElementById("btnRefreshCorrectionModels") as HTMLButtonElement | null;
-  const settingsBtn = document.getElementById("btnCorrectionSettings") as HTMLButtonElement | null;
   const dictCheckbox = document.getElementById("correctionDictCheckbox") as HTMLInputElement | null;
   const bgCheckbox = document.getElementById("correctionBgCheckbox") as HTMLInputElement | null;
 
@@ -1789,10 +2290,76 @@ function bindCorrectionSelection(): void {
   });
 
   providerSelect?.addEventListener("change", async () => {
+    closeCorrectionModelMenu();
+    savedCorrectionModel = "";
+    correctionModelExplicitlySelected = false;
+    updateCorrectionProviderControlsState();
+    await fetchCorrectionModelsForSelect("");
+    if (modelSelect && modelSelect.value && modelSelect.value.trim() !== "") {
+      savedCorrectionModel = modelSelect.value.trim();
+      correctionModelExplicitlySelected = true;
+    }
+    await saveCorrectionSelection();
+  });
+
+  modelTrigger?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const menu = document.getElementById("correctionModelMenu") as HTMLElement | null;
+    if (menu && menu.style.display === "block") {
+      closeCorrectionModelMenu();
+    } else {
+      openCorrectionModelMenu();
+    }
+  });
+
+  if (!correctionModelMenuGlobalBound) {
+    correctionModelMenuGlobalBound = true;
+    document.addEventListener("click", (e) => {
+      const menu = document.getElementById("correctionModelMenu") as HTMLElement | null;
+      const trigger = document.getElementById("correctionModelTrigger") as HTMLElement | null;
+      if (!menu || menu.style.display !== "block") return;
+      const target = e.target as Node | null;
+      if (target && (menu.contains(target) || trigger?.contains(target))) return;
+      closeCorrectionModelMenu();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeCorrectionModelMenu();
+    });
+  }
+
+  const modeToggle = document.getElementById("correctionModeToggle") as HTMLElement | null;
+  modeToggle?.querySelectorAll<HTMLButtonElement>(".correction-mode-step").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
+      const nextMode = normalizeCorrectionModeValue(btn.dataset.mode);
+      if (modeSelect) modeSelect.value = nextMode;
+      syncCorrectionModeToggleUi();
+      await saveCorrectionSelection();
+    });
+  });
+
+  modeToggle?.addEventListener("keydown", async (e) => {
+    if (modeToggle.classList.contains("is-disabled")) return;
+    const delta = e.key === "ArrowRight" || e.key === "ArrowDown"
+      ? 1
+      : e.key === "ArrowLeft" || e.key === "ArrowUp"
+        ? -1
+        : 0;
+    if (delta === 0) return;
+    e.preventDefault();
+    const curMode = normalizeCorrectionModeValue(modeSelect?.value);
+    const curIdx = CORRECTION_MODE_ORDER.indexOf(curMode);
+    const nextIdx = Math.max(0, Math.min(CORRECTION_MODE_ORDER.length - 1, curIdx + delta));
+    const nextMode = CORRECTION_MODE_ORDER[nextIdx];
+    if (modeSelect) modeSelect.value = nextMode;
+    syncCorrectionModeToggleUi();
+    const nextBtn = modeToggle.querySelector<HTMLButtonElement>(`.correction-mode-step[data-mode="${nextMode}"]`);
+    nextBtn?.focus();
     await saveCorrectionSelection();
   });
 
   modeSelect?.addEventListener("change", async () => {
+    syncCorrectionModeToggleUi();
     await saveCorrectionSelection();
   });
 
@@ -1812,16 +2379,22 @@ function bindCorrectionSelection(): void {
       savedCorrectionModel = "";
       correctionModelExplicitlySelected = false;
     }
+    syncCorrectionModelDropdownUi();
+    await updateCorrectionReasoningSelector();
     await saveCorrectionSelection();
   });
 
-  refreshBtn?.addEventListener("click", async () => {
-    cachedOllamaModels = null;
-    await fetchCorrectionModelsForSelect(savedCorrectionModel);
+  const reasoningSelect = document.getElementById("correctionReasoningSelect") as HTMLSelectElement | null;
+  const effortSelect = document.getElementById("correctionEffortSelect") as HTMLSelectElement | null;
+  reasoningSelect?.addEventListener("change", async () => {
+    const effortSubWrap = document.getElementById("correctionEffortSubWrap") as HTMLElement | null;
+    if (effortSubWrap && effortSelect && effortSelect.options.length > 0) {
+      effortSubWrap.style.display = reasoningSelect.value === "thinking" ? "flex" : "none";
+    }
+    await saveCorrectionReasoningSelection();
   });
-
-  settingsBtn?.addEventListener("click", () => {
-    void navigateTo("settings-ollama");
+  effortSelect?.addEventListener("change", async () => {
+    await saveCorrectionReasoningSelection();
   });
 
   const btnOpenDictFolder = document.getElementById("btnOpenDictionaryFolder");
@@ -1831,11 +2404,11 @@ function bindCorrectionSelection(): void {
 
   btnOpenDictFolder?.addEventListener("click", async () => {
     try {
-      await openCorrectionFolder(invokeTauri);
+      await selectCorrectionContextFile("dictionary");
     } catch (e) {
-      console.error("open_correction_folder error:", e);
+      console.error("selectCorrectionContextFile(dictionary) error:", e);
       const { showAppDialog } = await import("./status");
-      await showAppDialog({ title: "フォルダオープン失敗", message: `フォルダを開けませんでした: ${e}`, type: "error" });
+      await showAppDialog({ title: "ファイル選択失敗", message: `辞書ファイルを選択できませんでした: ${e}`, type: "error" });
     }
   });
 
@@ -1851,11 +2424,11 @@ function bindCorrectionSelection(): void {
 
   btnOpenBgFolder?.addEventListener("click", async () => {
     try {
-      await openCorrectionFolder(invokeTauri);
+      await selectCorrectionContextFile("background");
     } catch (e) {
-      console.error("open_correction_folder error:", e);
+      console.error("selectCorrectionContextFile(background) error:", e);
       const { showAppDialog } = await import("./status");
-      await showAppDialog({ title: "フォルダオープン失敗", message: `フォルダを開けませんでした: ${e}`, type: "error" });
+      await showAppDialog({ title: "ファイル選択失敗", message: `背景情報ファイルを選択できませんでした: ${e}`, type: "error" });
     }
   });
 
@@ -2036,8 +2609,10 @@ function updateHeaderActiveNav(page: PageName): void {
     const linkWorkspace = getWorkspaceForPage(linkPage);
     if (linkWorkspace === activeWorkspace) {
       link.classList.add("active");
+      link.setAttribute("aria-current", "page");
     } else {
       link.classList.remove("active");
+      link.removeAttribute("aria-current");
     }
   });
 }
@@ -2074,6 +2649,11 @@ async function mountTranscribeWorkspace(): Promise<MountResult> {
     await restoreCorrectionSelection();
   } catch (e) {
     console.error("restoreCorrectionSelection failed:", e);
+  }
+  try {
+    await loadAndRenderCorrectionContextPaths();
+  } catch (e) {
+    console.error("loadAndRenderCorrectionContextPaths failed:", e);
   }
   bindAsrModeSelect();
   bindAsrEngineSettingsButton();
@@ -2119,25 +2699,82 @@ function mountSettingsWorkspace(): MountResult {
     <div id="subpage-settings" class="settings-subpage hidden">
       ${settingsApiPage}
     </div>
+    <div id="subpage-settings-llm-api" class="settings-subpage hidden">
+      ${settingsLlmApiPage}
+    </div>
     <div id="subpage-settings-ollama" class="settings-subpage hidden">
       ${settingsOllamaPage}
     </div>
     <div id="subpage-settings-docker" class="settings-subpage hidden">
       ${settingsDockerPage}
     </div>
+    <div id="subpage-settings-cli" class="settings-subpage hidden">
+      ${settingsCliPage}
+    </div>
   `;
   bindAccordions(container);
   return "mounted";
+}
+
+let cliToolsReactRoot: Root | null = null;
+let llmApiReactRoot: Root | null = null;
+const asrGatewayApiKeysClient = createAsrGatewayApiKeysClient(invokeTauri);
+const loadAsrGatewayApiProviders = () => loadGatewayApiProviderItems(invokeTauri);
+
+function mountLlmApiSettings(): void {
+  const mountEl = document.getElementById("llmApiSettingsMount");
+  if (!mountEl) return;
+  if (!llmApiReactRoot) {
+    llmApiReactRoot = createRoot(mountEl);
+  }
+  llmApiReactRoot.render(
+    createElement<ApiKeyPanelProps>(ApiKeyPanel, {
+      client: asrGatewayApiKeysClient,
+      loadProviders: loadAsrGatewayApiProviders,
+    }),
+  );
+}
+
+function unmountLlmApiSettings(): void {
+  if (llmApiReactRoot) {
+    llmApiReactRoot.unmount();
+    llmApiReactRoot = null;
+  }
+}
+
+function mountCliToolsSettings(): void {
+  const mountEl = document.getElementById("cliToolsSettingsMount");
+  if (!mountEl) return;
+  if (!cliToolsReactRoot) {
+    cliToolsReactRoot = createRoot(mountEl);
+  }
+  cliToolsReactRoot.render(
+    createElement<CliToolsSettingsPanelProps>(CliToolsSettingsPanel, {
+      enabledTools: ["codex", "dsh", "antigravity"],
+      showNodePrerequisites: true,
+    }),
+  );
+}
+
+function unmountCliToolsSettings(): void {
+  if (cliToolsReactRoot) {
+    cliToolsReactRoot.unmount();
+    cliToolsReactRoot = null;
+  }
 }
 
 function getSettingsSubpageKey(page: PageName): { key: string; elementId: string } | null {
   switch (page) {
     case "settings":
       return { key: "settings:api", elementId: "subpage-settings" };
+    case "settings-llm-api":
+      return { key: "settings:llm-api", elementId: "subpage-settings-llm-api" };
     case "settings-ollama":
       return { key: "settings:ollama", elementId: "subpage-settings-ollama" };
     case "settings-docker":
       return { key: "settings:docker", elementId: "subpage-settings-docker" };
+    case "settings-cli":
+      return { key: "settings:cli", elementId: "subpage-settings-cli" };
     case "settings-general":
       return { key: "settings:general", elementId: "subpage-settings-general" };
     case "settings-dictionary":
@@ -2158,17 +2795,14 @@ async function mountSettingsSubpage(
   if (!subContainer) throw new Error(`Missing #${subpageElementId} container`);
 
   if (subpageKey === "settings:api") {
-    const loaded = await loadSavedSettings(navGeneration, subContainer);
-    if (!loaded) return "cancelled";
-    bindApiSaveButtons(subContainer);
-    bindVisibilityToggles(subContainer);
-    bindResetUrlButtons(subContainer);
-    bindModelSelects(subContainer);
-    bindProviderConfigAutoSave(subContainer);
-    bindFetchModelsButtons(subContainer);
-    bindTestSendButtons(subContainer);
-    bindGoogleSttHandlers(subContainer);
-    bindXiaomiMimoAsrHandlers(subContainer);
+    return await mountProviderApiSettingsSubpage(subContainer, createApiSettingsHost(), {
+      navGeneration,
+      onAfterBind: (container) => {
+        bindGoogleSttHandlers(container);
+        bindXiaomiMimoAsrHandlers(container);
+      },
+    });
+  } else if (subpageKey === "settings:llm-api") {
     return "mounted";
   } else if (subpageKey === "settings:ollama") {
     const loaded = await loadOllamaSettings(navGeneration, subContainer);
@@ -2192,6 +2826,7 @@ async function mountSettingsSubpage(
 export type NavigationResult = "completed" | "superseded";
 
 export async function navigateTo(page: PageName): Promise<NavigationResult> {
+  closeCorrectionModelMenu();
   const navId = ++navigationGeneration;
   currentPage = page;
 
@@ -2234,6 +2869,18 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
 
   if (navId !== navigationGeneration) return "superseded";
 
+  if (page === "settings-cli") {
+    mountCliToolsSettings();
+  } else {
+    unmountCliToolsSettings();
+  }
+
+  if (page === "settings-llm-api") {
+    mountLlmApiSettings();
+  } else {
+    unmountLlmApiSettings();
+  }
+
   if (page === "settings-docker") {
     invalidateLocalAsrStatusCache();
     void loadDockerPageStatuses();
@@ -2264,8 +2911,10 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
       "subpage-settings-dictionary",
       "subpage-settings-background",
       "subpage-settings",
+      "subpage-settings-llm-api",
       "subpage-settings-ollama",
       "subpage-settings-docker",
+      "subpage-settings-cli",
     ];
     for (const subId of allSubpages) {
       const subEl = document.getElementById(subId);
@@ -3624,12 +4273,25 @@ export async function runAsrAutoCorrection(
   }
 
   try {
-    const resolved = await resolveCorrectionProvider(invokeTauri);
+    const resolution = await resolveCorrectionProviderDetailed(invokeTauri);
     if (!isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
       return;
     }
 
-    if (!resolved || !resolved.model) {
+    if (resolution.status === "unsupported_provider") {
+      console.warn(`自動LLM補正: 未対応の補正Provider (${resolution.providerId}) のためスキップします`);
+      if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+        badgeEl.textContent = "選択中の補正Providerは実行アダプター未対応のため自動補正をスキップしました";
+        badgeEl.style.display = "inline-block";
+        badgeEl.style.color = "var(--color-warning, #b45309)";
+      }
+      if (cancelAutoBtn && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+        cancelAutoBtn.style.display = "none";
+      }
+      return;
+    }
+
+    if (resolution.status !== "ready" || !resolution.provider.model) {
       console.warn("自動LLM補正: プロバイダーまたはモデルが解決できないためスキップします");
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.style.display = "none";
@@ -3639,6 +4301,8 @@ export async function runAsrAutoCorrection(
       }
       return;
     }
+
+    const resolved = resolution.provider;
 
     const provider = new OllamaCorrectionProvider({
       baseUrl: resolved.baseUrl,
@@ -3866,482 +4530,76 @@ function bindResultButtons(): void {
 
 // ---- API Settings: Load ----
 
-interface SaveProviderSecretResult {
-  persisted: boolean;
-  warning?: string;
-}
+// ---- API Settings Host Adapter (delegates to src/features/api-settings) ----
 
-async function loadSavedSettings(navGeneration?: number, container: ParentNode = document): Promise<boolean> {
-  if (navGeneration !== undefined && navGeneration !== navigationGeneration) return false;
-  try {
-    const settings = await invokeTauri<SavedAppSettings>("load_api_settings");
-    if (navGeneration !== undefined && navGeneration !== navigationGeneration) return false;
-
-    const targetContainer = container instanceof HTMLElement && container.id === "subpage-settings"
-      ? container
-      : container.querySelector<HTMLElement>("#subpage-settings") ?? container;
-
-    targetContainer.querySelectorAll<HTMLElement>(".accordion-item[data-provider-id]").forEach((item) => {
-      const providerId = item.dataset.providerId;
-      if (!providerId) return;
-      const saved = settings.providers[providerId];
-
-      const envInput = item.querySelector<HTMLInputElement>(".api-env-input");
-      const baseUrlInput = item.querySelector<HTMLInputElement>('[data-field="base-url"]');
-      const modelSelect = item.querySelector<HTMLSelectElement>('[data-field="model"]');
-      const modelManualInput = item.querySelector<HTMLInputElement>('[data-field="model-manual"]');
-      const statusBadgeEl = item.querySelector<HTMLElement>("[data-status-badge]");
-
-      if (saved?.env_name && envInput) {
-        envInput.value = saved.env_name;
-      }
-
-      if (saved?.base_url && baseUrlInput) {
-        baseUrlInput.value = saved.base_url;
-      }
-
-      if (saved?.default_model) {
-        if (modelSelect) {
-          const options = Array.from(modelSelect.options);
-          const match = options.find(o => o.value === saved.default_model);
-          if (match) {
-            modelSelect.value = saved.default_model;
-          } else if (modelManualInput) {
-            // リストにない場合は手動入力欄にセット
-            modelSelect.value = "__manual__";
-            modelManualInput.style.display = "";
-            modelManualInput.value = saved.default_model;
-          }
-        } else if (modelManualInput) {
-          modelManualInput.value = saved.default_model;
-        }
-      }
-
-      // ステータスバッジの初期設定
-      if (statusBadgeEl) {
-        if (providerId === "google_stt") {
-          // Google STT: options (project_id + location) で判定、verifiedは永続化しない
-          const configuredState = getGoogleSttConfiguredState(item);
-          setGoogleSttStatus(item, configuredState, (el, label) => setStatusBadge(el, label as "未設定" | "設定済み" | "接続確認済み" | "接続エラー"));
-        } else if (saved?.env_name) {
-          setStatusBadge(statusBadgeEl, "設定済み");
-        }
-      }
-
-      // Google STT options の復元（Project IDはOAuth metadataが唯一の正本のため読まない）
-      if (saved?.options) {
-        const locationSelect = item.querySelector<HTMLSelectElement>('[data-field="location"]');
-        const recognizerInput = item.querySelector<HTMLInputElement>('[data-field="recognizer-id"]');
-        const langSelect = item.querySelector<HTMLSelectElement>('[data-field="language-code"]');
-        if (locationSelect && saved.options.location) locationSelect.value = saved.options.location;
-        if (recognizerInput && saved.options.recognizer_id) recognizerInput.value = saved.options.recognizer_id;
-        if (langSelect && saved.options.language_code) ensureSelectValue(langSelect, saved.options.language_code);
-      }
-
-      // Google STT OAuth状態取得＆接続済みならプロジェクト一覧読み込み
-      if (providerId === "google_stt") {
-        refreshGoogleAuthAndProjects(item);
-      }
-    });
-    return true;
-  } catch (e) {
-    console.error("Failed to load API settings:", e);
-    return false;
-  }
-}
-
-// ---- API Settings: Save ----
-
-function bindApiSaveButtons(container: ParentNode = document) {
-  container.querySelectorAll<HTMLElement>(".btn-api-save").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const providerId = btn.dataset.providerId;
-      if (!providerId) return;
-
-      const item = btn.closest(".accordion-item");
-      if (!item) return;
-
-      const envInput = item.querySelector<HTMLInputElement>(".api-env-input");
-      const keyInput = item.querySelector<HTMLInputElement>('[data-field="api-key"]');
-      const baseUrlInput = item.querySelector<HTMLInputElement>('[data-field="base-url"]');
-
-      const envName = envInput?.value.trim() ?? "";
-      const apiKey = keyInput?.value.trim() ?? "";
-      const baseUrl = baseUrlInput?.value.trim() ?? "";
-
-      const isOllama = providerId === "ollama";
-
-      if (!isOllama && !envName) {
-        await showAppDialog({ title: "入力エラー", message: "環境変数名を入力してください。", type: "error" });
+function bindGoogleSttAutoSaveFields(item: HTMLElement, _providerId: string): void {
+  // Google STT options: project_idはOAuth metadataで明示確定、それ以外はprovider settingsへ保存
+  item.querySelectorAll<HTMLSelectElement>('[data-field="project-id-select"]').forEach((optSelect) => {
+    optSelect.addEventListener("change", () => {
+      if (optSelect.value === "__manual__") {
+        switchToManualProjectInput(item, currentGoogleAuthStatus?.projectId ?? "", null);
+        const input = item.querySelector<HTMLInputElement>('[data-field="project-id-input"]');
+        if (input) input.focus();
         return;
       }
+      const selectedPid = optSelect.value.trim();
+      if (selectedPid) {
+        void confirmGoogleSttProject(item, selectedPid);
+      }
+    });
+  });
 
-      try {
-        // 1. APIキーを保存（OllamaはAPIキー不要のためスキップ）
-        let secretWarning: string | undefined;
-        if (!isOllama && apiKey) {
-          const result = await invokeTauri<SaveProviderSecretResult>("save_provider_secret", {
-            input: { envName, apiKey }
-          });
-          secretWarning = result.warning;
+  item.querySelectorAll<HTMLInputElement>('[data-field="project-id-input"]').forEach((optInput) => {
+    optInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const pid = optInput.value.trim();
+        if (pid) void confirmGoogleSttProject(item, pid);
+      }
+    });
+  });
+
+  // 再取得ボタン
+  item.querySelectorAll<HTMLButtonElement>(".btn-google-stt-refresh-projects").forEach((refreshBtn) => {
+    refreshBtn.addEventListener("click", () => {
+      loadGoogleSttProjects(item);
+    });
+  });
+
+  // 詳細設定トグル
+  item.querySelectorAll<HTMLButtonElement>('[data-field="advanced-toggle"]').forEach((toggleBtn) => {
+    toggleBtn.addEventListener("click", () => {
+      const content = item.querySelector<HTMLElement>('[data-field="advanced-content"]');
+      if (!content) return;
+      const open = content.hidden;
+      setGoogleSttAdvancedOpen(toggleBtn, content, open);
+      toggleBtn.classList.toggle("is-open", open);
+      if (open && item.dataset.providerId === "google_stt") {
+        ++activeOnboardingRunSeq;
+        setGoogleOnboardingBusy(item, false);
+        hideGoogleOnboardingPanels(item);
+        if (currentGoogleAuthStatus?.state === "connected") {
+          void loadGoogleSttProjects(item);
         }
-
-        // 2. 設定を保存（OllamaはenvNameをnullで保存）
-        const modelValue = getModelValue(item);
-        await invokeTauri("save_provider_config", {
-          input: {
-            providerId,
-            envName: isOllama ? null : envName,
-            baseUrl,
-            defaultModel: modelValue || null,
-          }
-        });
-
-        // setx失敗時の警告表示
-        if (secretWarning) {
-          await showAppDialog({ title: "警告", message: secretWarning, type: "error" });
-        }
-
-        // ステータスバッジ更新: setx失敗時は「一時設定」、成功時は「設定済み」
-        const statusBadgeEl = item.querySelector<HTMLElement>("[data-status-badge]");
-        setStatusBadge(statusBadgeEl, secretWarning ? "一時設定" : "設定済み");
-
-        // XIAOMI_API_KEYの場合は、xiaomi_mimoとxiaomi_mimo_asr両方の接続確認状態を無効化
-        if (envName === "XIAOMI_API_KEY") {
-          const relatedProviders = ["xiaomi_mimo", "xiaomi_mimo_asr"];
-          for (const relatedId of relatedProviders) {
-            const relatedItem = document.querySelector<HTMLElement>(`.accordion-item[data-provider-id="${relatedId}"]`);
-            if (relatedItem) {
-              const relatedBadge = relatedItem.querySelector<HTMLElement>("[data-status-badge]");
-              const currentState = relatedBadge?.getAttribute("data-connection-state");
-              if (currentState === "verified") {
-                setStatusBadge(relatedBadge, "設定済み");
-                relatedBadge?.setAttribute("data-connection-state", "configured");
-              }
-            }
-          }
-        }
-
-        // APIキー入力欄をクリア（セキュリティ上、画面上に残さない）
-        if (keyInput) keyInput.value = "";
-
-        // ボタンフィードバック
-        const originalText = btn.textContent;
-        btn.textContent = "保存済み";
-        btn.style.background = "var(--tertiary)";
-        setTimeout(() => {
-          btn.textContent = originalText;
-          btn.style.background = "";
-        }, 1500);
-      } catch (e) {
-        console.error("Failed to save:", e);
-        await showAppDialog({ title: "保存エラー", message: "保存に失敗しました: " + String(e), type: "error" });
       }
     });
   });
 }
 
-function getModelValue(item: Element): string {
-  const modelSelect = item.querySelector<HTMLSelectElement>('[data-field="model"]');
-  const modelManualInput = item.querySelector<HTMLInputElement>('[data-field="model-manual"]');
-
-  if (modelSelect) {
-    if (modelSelect.value === "__manual__") {
-      return modelManualInput?.value.trim() ?? "";
-    }
-    return modelSelect.value;
-  }
-  // ドロップダウンがない場合（manual-only）
-  return modelManualInput?.value.trim() ?? "";
-}
-
-// ---- API Settings: Visibility Toggle ----
-
-function bindVisibilityToggles(container: ParentNode = document) {
-  container.querySelectorAll<HTMLElement>(".api-visibility-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const wrap = btn.closest(".api-key-input-wrap");
-      if (!wrap) return;
-      const input = wrap.querySelector<HTMLInputElement>('[data-field="api-key"]');
-      if (!input) return;
-
-      const icon = btn.querySelector<HTMLElement>(".material-symbols-outlined");
-      if (input.type === "password") {
-        input.type = "text";
-        if (icon) icon.textContent = "visibility_off";
-      } else {
-        input.type = "password";
-        if (icon) icon.textContent = "visibility";
-      }
-    });
-  });
-}
-
-// ---- API Settings: Reset URL ----
-
-function bindResetUrlButtons(container: ParentNode = document) {
-  container.querySelectorAll<HTMLElement>(".btn-reset-url").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const row = btn.closest(".api-baseurl-row");
-      if (!row) return;
-      const input = row.querySelector<HTMLInputElement>('[data-field="base-url"]');
-      if (!input) return;
-      const defaultUrl = input.dataset.defaultUrl ?? "";
-      input.value = defaultUrl;
-      if (input.id === "ollamaBaseUrl") {
-        input.dispatchEvent(new Event("change"));
-      }
-    });
-  });
-}
-
-// ---- Model Select: Manual Input Toggle ----
-
-function bindModelSelects(container: ParentNode = document) {
-  container.querySelectorAll<HTMLSelectElement>('[data-field="model"]').forEach((select) => {
-    select.addEventListener("change", () => {
-      const item = select.closest(".accordion-item");
-      if (!item) return;
-      const manualInput = item.querySelector<HTMLInputElement>('[data-field="model-manual"]');
-      if (!manualInput) return;
-
-      if (select.value === "__manual__") {
-        manualInput.style.display = "";
-        manualInput.focus();
-      } else {
-        manualInput.style.display = "none";
-      }
-    });
-  });
-}
-
-// ---- Provider Config: Auto Save on blur/change ----
-
-function bindProviderConfigAutoSave(container: ParentNode = document) {
-  container.querySelectorAll<HTMLElement>(".accordion-item[data-provider-id]").forEach((item) => {
-    const providerId = item.dataset.providerId;
-    if (!providerId || providerId === "ollama") return;
-
-    function scheduleSave() {
-      saveDirtyProviderConfig({
-        providerId: providerId!,
-        section: item,
-        state: providerConfigState,
-        saveConfig: saveProviderConfigFromSection,
-      });
-    }
-
-    // Google STT options: project_idはOAuth metadataで明示確定、それ以外はprovider settingsへ保存
-    item.querySelectorAll<HTMLSelectElement>('[data-field="project-id-select"]').forEach((optSelect) => {
-      optSelect.addEventListener("change", () => {
-        if (optSelect.value === "__manual__") {
-          switchToManualProjectInput(item, currentGoogleAuthStatus?.projectId ?? "", null);
-          const input = item.querySelector<HTMLInputElement>('[data-field="project-id-input"]');
-          if (input) input.focus();
-          return;
-        }
-        const selectedPid = optSelect.value.trim();
-        if (selectedPid) {
-          void confirmGoogleSttProject(item, selectedPid);
-        }
-      });
-    });
-
-    item.querySelectorAll<HTMLInputElement>('[data-field="project-id-input"]').forEach((optInput) => {
-      optInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          const pid = optInput.value.trim();
-          if (pid) void confirmGoogleSttProject(item, pid);
-        }
-      });
-    });
-
-    // recognizer-id: input→dirty, blur→save
-    item.querySelectorAll<HTMLInputElement>('[data-field="recognizer-id"]').forEach((optInput) => {
-      optInput.addEventListener("input", () => providerConfigState.markDirty(providerId));
-      optInput.addEventListener("blur", () => {
-        saveDirtyProviderConfig({
-          providerId: providerId!,
-          section: item,
-          state: providerConfigState,
-          saveConfig: saveProviderConfigFromSection,
-        });
-      });
-    });
-
-    // location: change→dirty+save+invalidate verification
-    item.querySelectorAll<HTMLSelectElement>('[data-field="location"]').forEach((optSelect) => {
-      optSelect.addEventListener("change", () => {
-        invalidateGoogleSttVerification(item, (el, label) => setStatusBadge(el, label as "未設定" | "設定済み" | "接続確認済み" | "接続エラー"));
-        providerConfigState.markDirty(providerId);
-        saveDirtyProviderConfig({
-          providerId: providerId!,
-          section: item,
-          state: providerConfigState,
-          saveConfig: saveProviderConfigFromSection,
-        });
-      });
-    });
-
-    // language-code: change→dirty+save（verified は維持）
-    item.querySelectorAll<HTMLSelectElement>('[data-field="language-code"]').forEach((optSelect) => {
-      optSelect.addEventListener("change", () => {
-        providerConfigState.markDirty(providerId);
-        saveDirtyProviderConfig({
-          providerId: providerId!,
-          section: item,
-          state: providerConfigState,
-          saveConfig: saveProviderConfigFromSection,
-        });
-      });
-    });
-
-    // 再取得ボタン
-    item.querySelectorAll<HTMLButtonElement>('.btn-google-stt-refresh-projects').forEach((refreshBtn) => {
-      refreshBtn.addEventListener("click", () => {
-        loadGoogleSttProjects(item);
-      });
-    });
-
-    // 詳細設定トグル
-    item.querySelectorAll<HTMLButtonElement>('[data-field="advanced-toggle"]').forEach((toggleBtn) => {
-      toggleBtn.addEventListener("click", () => {
-        const content = item.querySelector<HTMLElement>('[data-field="advanced-content"]');
-        if (!content) return;
-        const open = content.hidden;
-        setGoogleSttAdvancedOpen(toggleBtn, content, open);
-        toggleBtn.classList.toggle("is-open", open);
-        if (open && item.dataset.providerId === "google_stt") {
-          ++activeOnboardingRunSeq;
-          setGoogleOnboardingBusy(item, false);
-          hideGoogleOnboardingPanels(item);
-          if (currentGoogleAuthStatus?.state === "connected") {
-            void loadGoogleSttProjects(item);
-          }
-        }
-      });
-    });
-
-    // envName: input→dirty, blur→save
-    const envInput = item.querySelector<HTMLInputElement>(".api-env-input");
-    if (envInput) {
-      envInput.addEventListener("input", () => providerConfigState.markDirty(providerId));
-      envInput.addEventListener("blur", () => {
-        if (!envInput.value.trim()) return;
-        scheduleSave();
-      });
-    }
-
-    // baseUrl: input→dirty, blur→save
-    const baseUrlInput = item.querySelector<HTMLInputElement>('[data-field="base-url"]');
-    if (baseUrlInput) {
-      baseUrlInput.addEventListener("input", () => providerConfigState.markDirty(providerId));
-      baseUrlInput.addEventListener("blur", scheduleSave);
-    }
-
-    // model select: change→dirty+save
-    const modelSelect = item.querySelector<HTMLSelectElement>('[data-field="model"]');
-    if (modelSelect) {
-      modelSelect.addEventListener("change", () => {
-        providerConfigState.markDirty(providerId);
-        scheduleSave();
-      });
-    }
-
-    // model manual input: input→dirty, blur→save
-    const modelManualInput = item.querySelector<HTMLInputElement>('[data-field="model-manual"]');
-    if (modelManualInput) {
-      modelManualInput.addEventListener("input", () => providerConfigState.markDirty(providerId));
-      modelManualInput.addEventListener("blur", scheduleSave);
-    }
-  });
-}
-
-// ---- Model Fetch Button ----
-
-function bindFetchModelsButtons(container: ParentNode = document) {
-  container.querySelectorAll<HTMLElement>(".btn-fetch-models").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const providerId = btn.dataset.providerId;
-      if (!providerId) return;
-
-      const item = btn.closest<HTMLElement>(".accordion-item");
-      if (!item) return;
-
-      // 1. envName検証（最優先）
-      const envInput = item.querySelector<HTMLInputElement>(".api-env-input");
-      if (envInput && !envInput.value.trim()) {
-        await showAppDialog({
-          title: "環境変数名が必要です",
-          message: "APIキーの保存先となる環境変数名を入力してください。",
-          type: "error",
-        });
-        envInput.focus();
-        return;
-      }
-
-      // 2. 進行中の保存を待ち、dirtyなら保存する
-      const prepareResult = await prepareProviderForModelFetch({
-        providerId,
-        section: item,
-        state: providerConfigState,
-        saveConfig: saveProviderConfigFromSection,
-      });
-      if (!prepareResult.ok) {
-        if (prepareResult.reason === "save-failed") {
-          showAutoSaveStatus(item, "保存に失敗しました");
-        }
-        return;
-      }
-
-      // 4. ボタンをローディング状態に
-      const originalHtml = btn.innerHTML;
-      btn.innerHTML = '<span class="material-symbols-outlined spin">refresh</span> 取得中...';
-      (btn as HTMLButtonElement).disabled = true;
-
-      try {
-        const models = await invokeTauri<string[]>("fetch_models", { providerId });
-
-        // 成功: ステータスバッジを「接続確認済み」に更新
-        setStatusBadge(item.querySelector<HTMLElement>("[data-status-badge]"), "接続確認済み");
-
-        // select にオプションを追加
-        const select = item.querySelector<HTMLSelectElement>('[data-field="model"]');
-        if (select) {
-          const provider = [...asrProviders, ...llmProviders].find(p => p.id === providerId);
-          const currentModel = select.value === "__manual__" ? null : select.value || null;
-          populateModelSelect(
-            select,
-            models,
-            provider?.preferredModels || [],
-            currentModel,
-            provider?.allowManualModel ?? true,
-          );
-        }
-
-        // ボタンラベルを「再取得」に変更
-        btn.innerHTML = '<span class="material-symbols-outlined">refresh</span> 一覧を再取得';
-      } catch (e) {
-        console.error("fetch_models error:", e);
-
-        const classified = classifyFetchError(e);
-        setStatusBadge(item.querySelector<HTMLElement>("[data-status-badge]"), classified.status);
-
-        let message = "モデル一覧を取得できませんでした。\n\n推奨モデルまたはモデルIDの直接入力は引き続き利用できます。";
-        if (classified.status === "認証エラー") {
-          const providerName = providerId === "moonshot" ? "Moonshot" : "";
-          if (providerName) {
-            message = `${providerName} APIキーが認証されませんでした。\n\n推奨モデルまたはモデルIDの直接入力は引き続き利用できます。`;
-          }
-        }
-        await showAppDialog({ title: "モデル取得エラー", message, type: "error" });
-        btn.innerHTML = originalHtml;
-      } finally {
-        (btn as HTMLButtonElement).disabled = false;
-      }
-    });
-  });
+function createApiSettingsHost(): ApiSettingsHost {
+  return {
+    invokeTauri,
+    isNavigationCurrent: (navGeneration?: number) =>
+      navGeneration === undefined || navGeneration === navigationGeneration,
+    showAppDialog,
+    setStatusBadge,
+    showAutoSaveStatus,
+    populateModelSelect,
+    providerConfigState,
+    saveProviderConfigFromSection,
+    refreshGoogleAuthAndProjects,
+    bindGoogleSttAutoSaveFields,
+  };
 }
 
 // ---- Google STT: loadGoogleSttProjects ----
@@ -4690,46 +4948,6 @@ async function fetchProviderModels(providerId: string, item: Element, btn: HTMLE
 }
 
 // ---- Google STT ----
-
-// ---- LLM Test Send ----
-
-function bindTestSendButtons(container: ParentNode = document) {
-  container.querySelectorAll<HTMLElement>(".accordion-item[data-provider-id]").forEach((item) => {
-    const providerId = item.dataset.providerId;
-    if (!providerId || providerId === "ollama" || providerId === "google_stt") return;
-
-    const btn = item.querySelector<HTMLButtonElement>(".btn-test-send");
-    if (!btn) return;
-
-    btn.addEventListener("click", async () => {
-      const originalHtml = btn.innerHTML;
-      btn.innerHTML = '<span class="material-symbols-outlined spin">cable</span> テスト中...';
-      btn.disabled = true;
-
-      try {
-        const result = await invokeTauri<{ message: string; model: string; responseText: string }>(
-          "test_llm_connection",
-          { input: { providerId } },
-        );
-        if (!item.isConnected) return;
-        setStatusBadge(item.querySelector<HTMLElement>("[data-status-badge]"), "接続確認済み");
-        const detail = result.responseText ? `\n\n応答: ${result.responseText}` : "";
-        await showAppDialog({ title: "接続テスト", message: `${result.message}${detail}`, type: "success" });
-      } catch (e) {
-        console.error("test_llm_connection error:", e);
-        if (!item.isConnected) return;
-        const classified = classifyFetchError(e);
-        setStatusBadge(item.querySelector<HTMLElement>("[data-status-badge]"), classified.status);
-        await showAppDialog({ title: "接続テストに失敗しました", message: classified.message, type: "error" });
-      } finally {
-        if (item.isConnected) {
-          btn.disabled = false;
-          btn.innerHTML = originalHtml;
-        }
-      }
-    });
-  });
-}
 
 function bindGoogleSttHandlers(container: ParentNode = document) {
   // Googleにログイン

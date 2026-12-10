@@ -57,28 +57,30 @@ async function defaultInvokeTauri<T>(command: string, args?: Record<string, unkn
   return invoke<T>(command, args);
 }
 
+export type CorrectionProviderResolution =
+  | { status: "ready"; provider: ResolvedCorrectionProvider }
+  | { status: "unsupported_provider"; providerId: string }
+  | { status: "unconfigured" };
+
 /**
- * 補完LLMの設定とモデルを解決する共通ヘルパー。
- * 優先順位:
- * 1. correction_model (明示設定)
- * 2. Ollama設定の default_model (フォールバック)
- * 3. どちらも未設定なら null
+ * 補完LLMの設定とモデルを詳細理由付きで解決する共通ヘルパー。
+ * 非 ollama（api:* / cli:*）が選択されている場合は暗黙フォールバックせず unsupported_provider を返す。
  */
-export async function resolveCorrectionProvider(
+export async function resolveCorrectionProviderDetailed(
   invokeFn: InvokeFn = defaultInvokeTauri,
-): Promise<ResolvedCorrectionProvider | null> {
+): Promise<CorrectionProviderResolution> {
   let settings: SavedAppSettings;
   try {
     settings = await invokeFn<SavedAppSettings>("load_api_settings");
   } catch (e) {
     console.warn("load_api_settings failed in resolveCorrectionProvider:", e);
-    return null;
+    return { status: "unconfigured" };
   }
 
   const providerId = settings?.correction_provider?.trim() || "ollama";
   if (providerId !== "ollama") {
     console.warn(`Unsupported correction_provider: "${providerId}". Only "ollama" is currently supported.`);
-    return null;
+    return { status: "unsupported_provider", providerId };
   }
 
   const ollama = settings?.providers?.["ollama"];
@@ -95,27 +97,46 @@ export async function resolveCorrectionProvider(
   }
 
   if (!selectedModel) {
-    return null;
+    return { status: "unconfigured" };
   }
 
   // 3. correction_mode の解決（無効値・旧設定は "standard" にフォールバック）
   let mode: CorrectionMode = DEFAULT_CORRECTION_MODE;
   if (
     settings?.correction_mode === "minimal" ||
+    settings?.correction_mode === "conservative" ||
     settings?.correction_mode === "standard" ||
+    settings?.correction_mode === "moderate" ||
     settings?.correction_mode === "aggressive"
   ) {
     mode = settings.correction_mode;
   }
 
   return {
-    providerId: "ollama",
-    baseUrl,
-    model: selectedModel,
-    mode,
-    useDictionary: settings?.correction_use_dictionary !== false,
-    useBackground: settings?.correction_use_background !== false,
+    status: "ready",
+    provider: {
+      providerId: "ollama",
+      baseUrl,
+      model: selectedModel,
+      mode,
+      useDictionary: settings?.correction_use_dictionary !== false,
+      useBackground: settings?.correction_use_background !== false,
+    },
   };
+}
+
+/**
+ * 補完LLMの設定とモデルを解決する共通ヘルパー。
+ * 優先順位:
+ * 1. correction_model (明示設定)
+ * 2. Ollama設定の default_model (フォールバック)
+ * 3. どちらも未設定なら null
+ */
+export async function resolveCorrectionProvider(
+  invokeFn: InvokeFn = defaultInvokeTauri,
+): Promise<ResolvedCorrectionProvider | null> {
+  const resolution = await resolveCorrectionProviderDetailed(invokeFn);
+  return resolution.status === "ready" ? resolution.provider : null;
 }
 
 export async function saveCorrectionSettings(

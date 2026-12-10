@@ -54,12 +54,14 @@ export interface CorrectionProposal extends ParsedProposalCandidate {
 }
 
 /**
- * 補正モード（Correction Mode）
+ * 補正モード（Correction Mode / 修正幅・5段階）
  * - minimal: 明白なASR誤認識・用語のみを最小限修正（原文構造をほぼ完全に維持）
+ * - conservative: minimal に加え、確実性の高い同音異義語・表記ゆれ・最低限の句読点のみ補正
  * - standard: 文脈を考慮した高確度なASR誤認識補正（推奨デフォルト）
- * - aggressive: 発話内容を維持しながら助詞脱落や言い直しの軽微な整理も行う
+ * - moderate: standard に加え、明白な助詞脱落の補正や軽微な重複・言い直しの整理
+ * - aggressive: 発話内容を維持しながら助詞脱落・言い直し・フィラー・軽微な語順も整理
  */
-export type CorrectionMode = "minimal" | "standard" | "aggressive";
+export type CorrectionMode = "minimal" | "conservative" | "standard" | "moderate" | "aggressive";
 export const DEFAULT_CORRECTION_MODE: CorrectionMode = "standard";
 
 /**
