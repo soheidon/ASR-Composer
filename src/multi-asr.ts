@@ -514,6 +514,47 @@ export function alignMultiEngineSession(session: MultiEngineSession): MultiEngin
   // Anchor セグメントのソートコピー（非破壊）
   const sortedAnchorSegments = [...anchorDoc.segments].sort((a, b) => a.start - b.start);
 
+  // 有効な Anchor セグメント一覧
+  const validAnchorSegments = sortedAnchorSegments.filter((anchorSeg) =>
+    isSegmentTimestampValid(anchorSeg, anchorResult.durationSec)
+  );
+
+  // 各 Secondary セグメントについて、全有効 Anchor セグメントとの最大 IoU を事前計算
+  // （話者重複区間で別セグメントと IoU >= 0.8 で一致する発話が、長い隣接セグメントへ重複混入するのを防ぐ）
+  const bestIouBySecKey = new Map<string, number>();
+  for (const secEngineId of eligibleSecondaryEngines) {
+    const secResult = session.results[secEngineId];
+    for (const secSeg of secResult.document.segments) {
+      let bestIou = 0;
+      for (const anchorSeg of validAnchorSegments) {
+        if (
+          rangesIntersectWithPadding(
+            anchorSeg.start,
+            anchorSeg.end,
+            secSeg.start,
+            secSeg.end,
+            ALIGNMENT_PADDING_SEC
+          )
+        ) {
+          const metrics = computeOverlapMetrics(
+            anchorSeg.start,
+            anchorSeg.end,
+            secSeg.start,
+            secSeg.end
+          );
+          if (
+            metrics.anchorCoverage >= MIN_ANCHOR_COVERAGE &&
+            metrics.candidateCoverage >= MIN_CANDIDATE_COVERAGE &&
+            metrics.iou > bestIou
+          ) {
+            bestIou = metrics.iou;
+          }
+        }
+      }
+      bestIouBySecKey.set(`${secEngineId}::${secSeg.id}`, bestIou);
+    }
+  }
+
   // Anchor の各セグメントについて候補を探索
   for (const anchorSeg of sortedAnchorSegments) {
     // Anchor 自身のタイムスタンプ妥当性検査: 不正なAnchorセグメントは group を作らずスキップ
@@ -549,9 +590,13 @@ export function alignMultiEngineSession(session: MultiEngineSession): MultiEngin
           );
 
           // 採択基準: anchorCoverage >= MIN_ANCHOR_COVERAGE かつ candidateCoverage >= MIN_CANDIDATE_COVERAGE
+          // かつ別の Anchor セグメントと高一致 (bestIou >= 0.8) している重複話者発話の誤混入を除外
+          const bestIou = bestIouBySecKey.get(`${secEngineId}::${secSeg.id}`) ?? 0;
+          const claimedByBetterAnchor = bestIou >= 0.8 && metrics.iou < bestIou * 0.8;
           if (
             metrics.anchorCoverage >= MIN_ANCHOR_COVERAGE &&
-            metrics.candidateCoverage >= MIN_CANDIDATE_COVERAGE
+            metrics.candidateCoverage >= MIN_CANDIDATE_COVERAGE &&
+            !claimedByBetterAnchor
           ) {
             candidates.push({
               engineId: secEngineId,

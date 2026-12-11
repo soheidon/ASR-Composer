@@ -13,7 +13,13 @@ import {
   type MultiAsrExecutionMode,
   runMultiAsrOrchestration,
 } from "./multi-asr-orchestrator";
-import { isEditorDirty, confirmDiscardChanges } from "./editor";
+import {
+  isEditorDirty,
+  confirmDiscardChanges,
+  type EditorCompareContext,
+  type EditorCompareSegmentRow,
+  type EditorCompareUnalignedSegment,
+} from "./editor";
 import { escapeHtml } from "./docker";
 import { resolveCorrectionProvider, type SavedAppSettings } from "./correction-settings";
 import { loadCorrectionContext } from "./correction-context";
@@ -170,8 +176,38 @@ export function setAudioFactoryForTest(factory: (() => any) | null): void {
 export async function resolveMediaDuration(
   filePath: string,
   isCurrentCheck: () => boolean,
-  convertUrlFn?: (path: string) => string
+  convertUrlFn?: (path: string) => string,
+  invokeFn?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
 ): Promise<number> {
+  const isTauriRuntime =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    !customAudioFactory &&
+    !convertUrlFn;
+
+  if (invokeFn || isTauriRuntime) {
+    try {
+      const tauriInvoke =
+        invokeFn ??
+        (async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+          const { invoke } = await import("@tauri-apps/api/core");
+          return invoke<T>(cmd, args);
+        });
+      const dur = await tauriInvoke<number>("get_audio_duration_secs", { filePath });
+      if (!isCurrentCheck()) {
+        throw new Error("Superseded by newer file selection");
+      }
+      if (typeof dur === "number" && Number.isFinite(dur) && dur > 0) {
+        return dur;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === "Superseded by newer file selection") {
+        throw err;
+      }
+      // Rust WAV解析 / ffprobe 失敗時は従来の <audio> + convertFileSrc へフォールバック
+    }
+  }
+
   return new Promise(async (resolve, reject) => {
     try {
       let resolvedUrl: string;
@@ -235,7 +271,8 @@ export async function resolveMediaDuration(
 
 export async function handleAudioFileSelection(
   filePath: string,
-  convertUrlFn?: (path: string) => string
+  convertUrlFn?: (path: string) => string,
+  invokeFn?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
 ): Promise<number | null> {
   state.fileSelectionGeneration++;
   const currentGen = state.fileSelectionGeneration;
@@ -248,7 +285,8 @@ export async function handleAudioFileSelection(
     const duration = await resolveMediaDuration(
       filePath,
       () => currentGen === state.fileSelectionGeneration,
-      convertUrlFn
+      convertUrlFn,
+      invokeFn
     );
 
     // 遅延完了時に世代が同一であることのみ採用
@@ -634,25 +672,34 @@ export function renderStagingCardHtml(staging: StagedMultiAsrResult): string {
           ? `ASRエンジン ${anchorIndex || 1}の結果を開く (基準時刻なし: ${openTargetName})`
           : `結果を開く (基準外: ${openTargetName})`;
 
-    const finalDocSectionHtml = hasCorrectedFinal && res.finalDocument
-      ? `
-        <div class="compare-final-result" id="compareFinalResultSection">
-          <h5 class="compare-final-title">LLM比較補正済み最終結果 (基準: ${escapeHtml(anchorName)})</h5>
-          <div class="compare-segments-list">
-            ${res.finalDocument.segments
-              .map(
-                (seg) => `
-                  <div class="compare-segment-item">
-                    <span class="compare-segment-time">[${formatCompareTimestamp(seg.start)} - ${formatCompareTimestamp(seg.end)}]</span>
-                    <span class="compare-segment-text">${escapeHtml(seg.text)}</span>
-                  </div>
-                `
-              )
-              .join("")}
+    const isSimpleSuccess =
+      !res.partialAsrFailure &&
+      !hasCorrectionFailure &&
+      (hasCorrectedFinal || res.anchorAvailable) &&
+      Boolean(openTargetName);
+
+    if (isSimpleSuccess) {
+      return `
+      <div class="multi-asr-card card-success">
+        <div class="card-header">
+          <span class="material-symbols-outlined icon-success">compare</span>
+          <div class="card-header-titles">
+            <h4 class="card-title">${escapeHtml(statusTitle)}</h4>
           </div>
         </div>
-      `
-      : "";
+        <div class="card-actions">
+          <button id="btnOpenMultiAsrInEditor" class="btn btn-primary" type="button">
+            <span class="material-symbols-outlined">edit_note</span>
+            <span>正本編集を開く</span>
+          </button>
+          <button id="btnCopyMultiAsrCompareJson" class="btn btn-secondary" type="button">
+            <span class="material-symbols-outlined">content_copy</span>
+            <span>比較JSONをコピー</span>
+          </button>
+        </div>
+      </div>
+    `;
+    }
 
     return `
       <div class="multi-asr-card ${res.anchorAvailable && !res.partialAsrFailure && !hasCorrectionFailure ? "card-success" : "card-warning"}">
@@ -667,7 +714,6 @@ export function renderStagingCardHtml(staging: StagedMultiAsrResult): string {
         </div>
         <div class="card-body">
           <p class="card-description">${escapeHtml(statusDescription)}</p>
-          ${finalDocSectionHtml}
           ${renderCompareColumnsHtml(res)}
         </div>
         <div class="card-actions">
@@ -744,6 +790,170 @@ function renderEngineSummaryList(records: EngineExecutionRecord[]): string {
 export interface PreparedHandoffData {
   document: TranscriptDocument;
   proposalsMap: Map<string, CorrectionProposal[]> | null;
+  compareContext?: EditorCompareContext | null;
+}
+
+export function buildEditorCompareContext(
+  res: Extract<MultiAsrOrchestrationResult, { status: "compare_ready" }>
+): EditorCompareContext | null {
+  const engine1Id = res.engineOrder[0];
+  const engine2Id = res.engineOrder[1];
+  if (!engine1Id || !engine2Id) return null;
+
+  const getDisplayName = (engineId: string) => {
+    const engineRes = res.session.results[engineId];
+    const rec = res.engineRecords.find((r) => r.engineId === engineId);
+    return engineRes?.displayName ?? rec?.displayName ?? engineId;
+  };
+
+  const engine1Label = `エンジン1 (${getDisplayName(engine1Id)})`;
+  const engine2Label = `エンジン2 (${getDisplayName(engine2Id)})`;
+  const anchorEngineIndex: 1 | 2 = res.designatedAnchorEngineId === engine2Id ? 2 : 1;
+  const partnerEngineIndex: 1 | 2 = anchorEngineIndex === 1 ? 2 : 1;
+  const partnerEngineId = anchorEngineIndex === 1 ? engine2Id : engine1Id;
+
+  const engine1Doc = res.session.results[engine1Id]?.document;
+  const engine2Doc = res.session.results[engine2Id]?.document;
+  const anchorDoc = res.session.results[res.designatedAnchorEngineId]?.document;
+  const partnerDoc = res.session.results[partnerEngineId]?.document;
+  const targetDoc = res.finalDocument ?? anchorDoc ?? engine1Doc ?? engine2Doc;
+  if (!targetDoc) return null;
+
+  let engine1WholeText: string | undefined =
+    engine1Doc && engine1Doc.segments.length === 0 && engine1Doc.transcriptTextWithoutTiming
+      ? engine1Doc.transcriptTextWithoutTiming
+      : undefined;
+  let engine2WholeText: string | undefined =
+    engine2Doc && engine2Doc.segments.length === 0 && engine2Doc.transcriptTextWithoutTiming
+      ? engine2Doc.transcriptTextWithoutTiming
+      : undefined;
+
+  if (res.compareInput?.partnerWholeTextWithoutTiming) {
+    if (partnerEngineIndex === 1 && !engine1WholeText) {
+      engine1WholeText = res.compareInput.partnerWholeTextWithoutTiming;
+    } else if (partnerEngineIndex === 2 && !engine2WholeText) {
+      engine2WholeText = res.compareInput.partnerWholeTextWithoutTiming;
+    }
+  }
+
+  const rowsBySegmentId: Record<string, EditorCompareSegmentRow> = {};
+  const unalignedPartnerSegments: EditorCompareUnalignedSegment[] = [];
+
+  const engine1Untimed = res.session.results[engine1Id]?.timingGranularity === "whole_audio";
+  const engine2Untimed = res.session.results[engine2Id]?.timingGranularity === "whole_audio";
+
+  const makeRow = (
+    anchorSeg: { start: number; end: number },
+    anchorText: string,
+    partnerText: string,
+    partnerRange?: { start: number; end: number }
+  ): EditorCompareSegmentRow => {
+    const anchorValid = anchorSeg.end > anchorSeg.start && anchorSeg.start >= 0;
+    const partnerValid =
+      partnerRange !== undefined && partnerRange.end > partnerRange.start && partnerRange.start >= 0;
+    if (anchorEngineIndex === 1) {
+      return {
+        engine1Text: anchorText,
+        engine2Text: partnerText,
+        engine1Start: !engine1Untimed && anchorValid ? anchorSeg.start : undefined,
+        engine1End: !engine1Untimed && anchorValid ? anchorSeg.end : undefined,
+        engine2Start: !engine2Untimed && partnerValid ? partnerRange.start : undefined,
+        engine2End: !engine2Untimed && partnerValid ? partnerRange.end : undefined,
+      };
+    }
+    return {
+      engine1Text: partnerText,
+      engine2Text: anchorText,
+      engine1Start: !engine1Untimed && partnerValid ? partnerRange.start : undefined,
+      engine1End: !engine1Untimed && partnerValid ? partnerRange.end : undefined,
+      engine2Start: !engine2Untimed && anchorValid ? anchorSeg.start : undefined,
+      engine2End: !engine2Untimed && anchorValid ? anchorSeg.end : undefined,
+    };
+  };
+
+  if (res.compareInput) {
+    const itemBySegId = new Map(res.compareInput.items.map((item) => [item.segmentId, item]));
+    const matchedUnalignedIndices = new Set<number>();
+    for (const seg of targetDoc.segments) {
+      const item = itemBySegId.get(seg.id);
+      const anchorText = item ? item.anchorText : (anchorDoc?.segments.find((s) => s.id === seg.id)?.text ?? "");
+      let partnerText = item ? item.partnerCandidates.map((c) => c.text).join("\n") : "";
+      let partnerRange: { start: number; end: number } | undefined =
+        item && item.partnerCandidates.length > 0
+          ? {
+              start: Math.min(...item.partnerCandidates.map((c) => c.start)),
+              end: Math.max(...item.partnerCandidates.map((c) => c.end)),
+            }
+          : undefined;
+      if (!partnerText && res.compareInput.unalignedPartnerSegments.length > 0 && seg.end > seg.start) {
+        const overlapping: typeof res.compareInput.unalignedPartnerSegments = [];
+        res.compareInput.unalignedPartnerSegments.forEach((u, idx) => {
+          if (u.end > u.start && u.start < seg.end && u.end > seg.start) {
+            overlapping.push(u);
+            matchedUnalignedIndices.add(idx);
+          }
+        });
+        if (overlapping.length > 0) {
+          partnerText = overlapping.map((u) => u.text).join("\n");
+          partnerRange = {
+            start: Math.min(...overlapping.map((u) => u.start)),
+            end: Math.max(...overlapping.map((u) => u.end)),
+          };
+        }
+      }
+      rowsBySegmentId[seg.id] = makeRow(seg, anchorText, partnerText, partnerRange);
+    }
+    res.compareInput.unalignedPartnerSegments.forEach((u, idx) => {
+      if (!matchedUnalignedIndices.has(idx)) {
+        unalignedPartnerSegments.push({
+          engineIndex: partnerEngineIndex,
+          start: u.start,
+          end: u.end,
+          text: u.text,
+        });
+      }
+    });
+  } else {
+    const partnerSegments = partnerDoc?.segments ?? [];
+    const matchedPartnerIds = new Set<string>();
+    for (const seg of targetDoc.segments) {
+      const anchorSegText = anchorDoc?.segments.find((s) => s.id === seg.id)?.text ?? seg.text;
+      const overlapping = partnerSegments.filter((p) => p.start < seg.end && p.end > seg.start);
+      for (const p of overlapping) {
+        matchedPartnerIds.add(p.id);
+      }
+      const partnerText = overlapping.map((p) => p.text).join("\n");
+      const partnerRange =
+        overlapping.length > 0
+          ? {
+              start: Math.min(...overlapping.map((p) => p.start)),
+              end: Math.max(...overlapping.map((p) => p.end)),
+            }
+          : undefined;
+      rowsBySegmentId[seg.id] = makeRow(seg, anchorSegText, partnerText, partnerRange);
+    }
+    for (const p of partnerSegments) {
+      if (!matchedPartnerIds.has(p.id)) {
+        unalignedPartnerSegments.push({
+          engineIndex: partnerEngineIndex,
+          start: p.start,
+          end: p.end,
+          text: p.text,
+        });
+      }
+    }
+  }
+
+  return {
+    engine1Label,
+    engine2Label,
+    mergedLabel: "統合",
+    anchorEngineIndex,
+    rowsBySegmentId,
+    unalignedPartnerSegments: unalignedPartnerSegments.length > 0 ? unalignedPartnerSegments : undefined,
+    engine1WholeText,
+    engine2WholeText,
+  };
 }
 
 export function prepareHandoffData(
@@ -789,6 +999,7 @@ export function prepareHandoffData(
       return {
         document: res.finalDocument,
         proposalsMap: null,
+        compareContext: buildEditorCompareContext(res),
       };
     }
     if (
@@ -802,6 +1013,7 @@ export function prepareHandoffData(
       return {
         document: anchorDoc,
         proposalsMap: null,
+        compareContext: buildEditorCompareContext(res),
       };
     }
     const fallbackId = res.engineOrder.find((id) => Boolean(res.session.results[id]?.document));
@@ -810,6 +1022,7 @@ export function prepareHandoffData(
     return {
       document: fallbackDoc,
       proposalsMap: null,
+      compareContext: buildEditorCompareContext(res),
     };
   }
 
@@ -822,9 +1035,15 @@ export async function executeEditorHandoff(
   setEditorDocWithProposals: (
     doc: TranscriptDocument,
     proposals: Map<string, CorrectionProposal[]>,
-    filePath: string | null
+    filePath: string | null,
+    compareContext?: EditorCompareContext | null
   ) => void,
-  setEditorDoc: (doc: TranscriptDocument, filePath: string | null) => void,
+  setEditorDoc: (
+    doc: TranscriptDocument,
+    filePath: string | null,
+    initialProposals?: Map<string, CorrectionProposal[]> | null,
+    compareContext?: EditorCompareContext | null
+  ) => void,
   renderEditor: (nav: any) => void
 ): Promise<boolean> {
   // 1. 事前準備 & 検証 (失敗時はEditor状態に一切触らない)
@@ -848,10 +1067,11 @@ export async function executeEditorHandoff(
   }
 
   // 4. ナビゲーション確定後にアトミックにドキュメント置換
+  const compareCtx = prepared.compareContext ?? null;
   if (prepared.proposalsMap && prepared.proposalsMap.size > 0) {
-    setEditorDocWithProposals(prepared.document, prepared.proposalsMap, null);
+    setEditorDocWithProposals(prepared.document, prepared.proposalsMap, null, compareCtx);
   } else {
-    setEditorDoc(prepared.document, null);
+    setEditorDoc(prepared.document, null, null, compareCtx);
   }
   renderEditor(navigateTo);
 
@@ -920,7 +1140,7 @@ export function createMultiAsrEnginesByOrder(
     const timingGranularity: TimingGranularity | undefined =
       sourceMode === "cloud"
         ? (engineId === "google_stt" ? "segment" : "whole_audio")
-        : ("timingGranularity" in entry ? (entry.timingGranularity as TimingGranularity) : undefined);
+        : undefined;
     return {
       choiceId: `${sourceMode}:${engineId}`,
       sourceMode,
@@ -1067,7 +1287,15 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
     return;
   }
 
-  const duration = options.duration !== undefined ? options.duration : getSelectedAudioDurationSec();
+  const invokeFn = options.invokeFn ?? (async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<T>(cmd, args);
+  });
+
+  let duration = options.duration !== undefined ? options.duration : getSelectedAudioDurationSec();
+  if (!duration || duration <= 0) {
+    duration = await handleAudioFileSelection(targetFilePath, undefined, invokeFn);
+  }
   if (!duration || duration <= 0) {
     await showDialog({
       title: "エラー",
@@ -1086,11 +1314,6 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
   const runGeneration = incrementMultiAsrRunGeneration();
   setMultiAsrLastFailed(null);
   syncMultiAsrUiFromState();
-
-  const invokeFn = options.invokeFn ?? (async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke<T>(cmd, args);
-  });
 
   const executionMode: MultiAsrExecutionMode = options.executionMode ?? "synthesis";
   const rawGoogleResponses: Record<string, GoogleSttRawResponse> = {};
@@ -1152,8 +1375,11 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
         }
         correctionMode = resolved.mode;
         synthesisProvider = new OllamaSynthesisProvider({
+          providerId: resolved.providerId,
           baseUrl: resolved.baseUrl,
           model: resolved.model,
+          reasoningEffort: resolved.reasoningEffort,
+          thinkingMode: resolved.thinkingMode,
           invokeTauri: invokeFn,
         });
       } catch (e) {
@@ -1207,8 +1433,11 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
           }
           correctionMode = resolved.mode;
           compareCorrectionProvider = new OllamaCompareCorrectionProvider({
+            providerId: resolved.providerId,
             baseUrl: resolved.baseUrl,
             model: resolved.model,
+            reasoningEffort: resolved.reasoningEffort,
+            thinkingMode: resolved.thinkingMode,
             invokeTauri: invokeFn,
           });
         } catch (e) {

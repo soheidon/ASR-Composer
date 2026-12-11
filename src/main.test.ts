@@ -30,6 +30,9 @@ import {
   getCorrectionThinkingAndEffortConfig,
   loadAndRenderCorrectionContextPaths,
   setFileOpenDialogForTest,
+  appendAppLog,
+  clearAppLog,
+  getAppLogText,
 } from "./main";
 import { getCodexReviewerModels, MODEL_CAPABILITIES, MODEL_CATALOG } from "./modelCapabilities";
 import {
@@ -1265,31 +1268,26 @@ describe("Persistent Workspace DOM Retention", () => {
   it("Case PW-C: Switching tabs updates header active nav classes", async () => {
     await navigateTo("transcribe");
     let navLinks = document.querySelectorAll<HTMLElement>(".header-nav .nav-link");
+    expect(navLinks).toHaveLength(3);
+    expect(document.querySelector('[data-page="merge"]')).toBeNull();
+    expect(document.getElementById("page-merge")).toBeNull();
     expect(navLinks[0].classList.contains("active")).toBe(true); // 文字起こし
     expect(navLinks[1].classList.contains("active")).toBe(false); // 正本編集
-    expect(navLinks[2].classList.contains("active")).toBe(false); // 統合
-    expect(navLinks[3].classList.contains("active")).toBe(false); // 設定
+    expect(navLinks[2].classList.contains("active")).toBe(false); // 設定
 
     await navigateTo("editor");
     navLinks = document.querySelectorAll<HTMLElement>(".header-nav .nav-link");
+    expect(navLinks).toHaveLength(3);
     expect(navLinks[0].classList.contains("active")).toBe(false);
     expect(navLinks[1].classList.contains("active")).toBe(true);
     expect(navLinks[2].classList.contains("active")).toBe(false);
-    expect(navLinks[3].classList.contains("active")).toBe(false);
-
-    await navigateTo("merge");
-    navLinks = document.querySelectorAll<HTMLElement>(".header-nav .nav-link");
-    expect(navLinks[0].classList.contains("active")).toBe(false);
-    expect(navLinks[1].classList.contains("active")).toBe(false);
-    expect(navLinks[2].classList.contains("active")).toBe(true);
-    expect(navLinks[3].classList.contains("active")).toBe(false);
 
     await navigateTo("settings-ollama");
     navLinks = document.querySelectorAll<HTMLElement>(".header-nav .nav-link");
+    expect(navLinks).toHaveLength(3);
     expect(navLinks[0].classList.contains("active")).toBe(false);
     expect(navLinks[1].classList.contains("active")).toBe(false);
-    expect(navLinks[2].classList.contains("active")).toBe(false);
-    expect(navLinks[3].classList.contains("active")).toBe(true);
+    expect(navLinks[2].classList.contains("active")).toBe(true);
   });
 
   it("Case PW-D: Repeated navigation does not duplicate event listeners", async () => {
@@ -3067,8 +3065,8 @@ describe("Persistent Workspace DOM Retention", () => {
       "WEBVTT\n\n1\n00:00:00.000 --> 00:00:00.500\nhello",
     );
     const savedInfo = document.getElementById("savedFilesInfo") as HTMLElement;
-    expect(savedInfo.style.display).toBe("");
-    expect(savedInfo.textContent).toContain("C:\\Users\\test\\Downloads");
+    expect(savedInfo.style.display).toBe("none");
+    expect(savedInfo.textContent).not.toContain("保存済み:");
   });
 
   it("handles timing-less Google STT results: saves txt/json/md/csv without fake timestamps, reports skipped srt/vtt, and fails if only srt/vtt selected", async () => {
@@ -3152,7 +3150,9 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(savedFiles.has("C:/out/notime.srt")).toBe(false);
     expect(savedFiles.has("C:/out/notime.vtt")).toBe(false);
     const savedInfo = document.getElementById("savedFilesInfo") as HTMLElement;
+    expect(savedInfo.style.display).toBe("");
     expect(savedInfo.textContent).toContain("未出力（タイムスタンプ情報なし）: SRT, VTT");
+    expect(savedInfo.textContent).not.toContain("保存済み:");
 
     // Now select ONLY srt -> must fail explicitly without saving
     savedFiles.clear();
@@ -4944,22 +4944,40 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(dropZoneTextEl.innerHTML).toContain("<br");
     expect(dropZoneTextEl.innerHTML.replace(/\s+/g, "")).toBe("音声ファイルをドロップするか<br>クリックして選択");
     expect(leftCol.querySelector("#correctionSection")).toBeNull();
+    const transcribeProgress = leftCol.querySelector("#transcribeProgressSection")!;
+    const multiAsrProgress = leftCol.querySelector("#multiAsrProgressSection")!;
+    const multiAsrResult = leftCol.querySelector("#multiAsrResultSection")!;
+    const resultSection = leftCol.querySelector("#resultSection")!;
+    expect(transcribeProgress).toBeTruthy();
+    expect(multiAsrProgress).toBeTruthy();
+    expect(multiAsrResult).toBeTruthy();
+    expect(resultSection).toBeTruthy();
+    expect(Boolean(actionRow.compareDocumentPosition(transcribeProgress) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(transcribeProgress.compareDocumentPosition(multiAsrProgress) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(multiAsrProgress.compareDocumentPosition(multiAsrResult) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(multiAsrResult.compareDocumentPosition(resultSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-    // Right column holds ASR settings, correction, output settings, progress, and results (not brand or .action-row / #startBtn)
+    const resultTextarea = resultSection.querySelector<HTMLTextAreaElement>("#resultText")!;
+    expect(resultTextarea.getAttribute("rows")).toBe("6");
+    const resultActions = resultSection.querySelector(".result-actions")!;
+    const savedFilesInfo = resultSection.querySelector("#savedFilesInfo")!;
+    expect(Boolean(resultActions.compareDocumentPosition(savedFilesInfo) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Right column holds ASR settings, correction, output settings (not brand, .action-row / #startBtn, progress, or result cards)
     expect(rightCol.querySelector(".transcribe-brand")).toBeNull();
     expect(rightCol.querySelector(".action-row")).toBeNull();
     expect(rightCol.querySelector("#startBtn")).toBeNull();
     expect(rightCol.querySelector("#cancelBtn")).toBeNull();
     expect(rightCol.querySelector("#cancelMultiAsrBtn")).toBeNull();
+    expect(rightCol.querySelector("#transcribeProgressSection")).toBeNull();
+    expect(rightCol.querySelector("#multiAsrProgressSection")).toBeNull();
+    expect(rightCol.querySelector("#multiAsrResultSection")).toBeNull();
+    expect(rightCol.querySelector("#resultSection")).toBeNull();
     for (const selector of [
       "#asrExecutionModeRow",
       "#singleAsrEngineRow",
       "#correctionSection",
       "#outputPathInput",
-      "#multiAsrProgressSection",
-      "#multiAsrResultSection",
-      "#transcribeProgressSection",
-      "#resultSection",
     ]) {
       expect(rightCol.querySelector(selector)).toBeTruthy();
     }
@@ -4976,12 +4994,19 @@ describe("Persistent Workspace DOM Retention", () => {
     const allIds = Array.from(workspace.querySelectorAll<HTMLElement>("[id]")).map((el) => el.id);
     expect(allIds.length).toBe(new Set(allIds).size);
 
-    // Other pages' .content-wrapper remain unaffected (no .transcribe-layout or .transcribe-brand)
-    await navigateTo("merge");
-    const mergeWrapper = document.querySelector("#page-merge .content-wrapper");
-    expect(mergeWrapper).toBeTruthy();
-    expect(mergeWrapper!.classList.contains("transcribe-layout")).toBe(false);
-    expect(document.querySelector("#page-merge .transcribe-brand")).toBeNull();
+    // Other pages remain unaffected (no .transcribe-layout or .transcribe-brand)
+    await navigateTo("editor");
+    const editorPage = document.getElementById("page-editor");
+    expect(editorPage).toBeTruthy();
+    expect(editorPage!.querySelector(".transcribe-layout")).toBeNull();
+    expect(editorPage!.querySelector(".transcribe-brand")).toBeNull();
+
+    await navigateTo("settings-general");
+    const settingsPage = document.getElementById("page-settings");
+    expect(settingsPage).toBeTruthy();
+    expect(settingsPage!.querySelector(".settings-subpage")).toBeTruthy();
+    expect(settingsPage!.querySelector(".transcribe-layout")).toBeNull();
+    expect(settingsPage!.querySelector(".transcribe-brand")).toBeNull();
 
     // Verify 1024px responsive fallback & sticky reset in styles.css
     const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
@@ -4990,6 +5015,10 @@ describe("Persistent Workspace DOM Retention", () => {
     const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
     expect(cssText).toMatch(/\.content-wrapper\.transcribe-layout\s*\{[^}]*grid-template-columns:/s);
     expect(cssText).toMatch(/@media\s*\(max-width:\s*1024px\)\s*\{[\s\S]*?\.content-wrapper\.transcribe-layout\s*\{[^}]*grid-template-columns:\s*1fr/);
+    expect(cssText).toMatch(/#resultSection\s+\.section-header\s*\{[\s\S]*?flex-wrap:\s*wrap/);
+    expect(cssText).toMatch(/\.result-actions\s*\{[\s\S]*?flex-wrap:\s*wrap/);
+    expect(cssText).toMatch(/\.result-actions\s+\.btn-ghost\s*\{[\s\S]*?white-space:\s*nowrap/);
+    expect(cssText).toMatch(/\.result-actions\s+\.btn-primary\s*\{[\s\S]*?min-width:\s*0[\s\S]*?white-space:\s*nowrap/);
     expect(cssText).toMatch(/@media\s*\(max-width:\s*1024px\)\s*\{[\s\S]*?\.transcribe-left-col\s*\{[^}]*position:\s*static/);
   });
 
@@ -5436,6 +5465,86 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(stateLabel.textContent).toBe("標準");
   });
 
+  it("renders info icon next to 大 with 5-mode correction policy tooltip, click/Escape/outside-click/mouseleave dismissal, and non-clipping CSS", async () => {
+    resetMountedPagesForTest();
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") return { correction_enabled: false, providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const subWrap = document.getElementById("correctionModeSubWrap")!;
+    const endLabels = Array.from(subWrap.querySelectorAll(".correction-mode-end-label"));
+    const daiLabel = endLabels[1]!;
+    const infoWrap = document.getElementById("correctionModeInfoWrap")!;
+    const infoBtn = document.getElementById("correctionModeInfoBtn") as HTMLButtonElement;
+    const tooltip = document.getElementById("correctionModeTooltip")!;
+
+    expect(daiLabel.textContent).toBe("大");
+    expect(Boolean(daiLabel.compareDocumentPosition(infoWrap) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(infoBtn.disabled).toBe(false);
+    expect(infoBtn.getAttribute("aria-describedby")).toBe("correctionModeTooltip");
+    expect(tooltip.getAttribute("role")).toBe("tooltip");
+
+    const text = tooltip.textContent || "";
+    expect(text).toContain("minimal");
+    expect(text).toContain("最小修正");
+    expect(text).toContain("原文構造・口語性を完全維持。明白な ASR 誤認識・固有名詞・辞書合致語句・最低限の句読点のみ");
+    expect(text).toContain("conservative");
+    expect(text).toContain("控えめ");
+    expect(text).toContain("minimal ＋ 文脈から確実性の高い同音異義語・表記ゆれ・最低限の句読点");
+    expect(text).toContain("standard");
+    expect(text).toContain("標準（デフォルト）");
+    expect(text).toContain("文脈に基づく高確度な誤認識補正・自然な句読点・軽微な文法不自然さの修正");
+    expect(text).toContain("moderate");
+    expect(text).toContain("やや積極");
+    expect(text).toContain("standard ＋ 明白な助詞脱落の補正・明らかな語の重複や言い直しの整理");
+    expect(text).toContain("aggressive");
+    expect(text).toContain("積極修正");
+    expect(text).toContain("moderate ＋ 明白なフィラーの整理・軽微な語順整理（要約や新事実の追加は禁止）");
+
+    // Click opens tooltip; second click dismisses with .is-dismissed; mouseleave clears .is-dismissed
+    infoBtn.click();
+    expect(infoWrap.classList.contains("is-open")).toBe(true);
+    expect(infoWrap.classList.contains("is-dismissed")).toBe(false);
+    expect(infoBtn.getAttribute("aria-expanded")).toBe("true");
+
+    infoBtn.click();
+    expect(infoWrap.classList.contains("is-open")).toBe(false);
+    expect(infoWrap.classList.contains("is-dismissed")).toBe(true);
+    expect(infoBtn.getAttribute("aria-expanded")).toBe("false");
+
+    infoWrap.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+    expect(infoWrap.classList.contains("is-dismissed")).toBe(false);
+
+    // Outside click dismisses
+    infoBtn.click();
+    expect(infoWrap.classList.contains("is-open")).toBe(true);
+    document.body.click();
+    expect(infoWrap.classList.contains("is-open")).toBe(false);
+    expect(infoWrap.classList.contains("is-dismissed")).toBe(true);
+    infoWrap.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+    expect(infoWrap.classList.contains("is-dismissed")).toBe(false);
+
+    // Escape key dismisses
+    infoBtn.click();
+    expect(infoWrap.classList.contains("is-open")).toBe(true);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(infoWrap.classList.contains("is-open")).toBe(false);
+    expect(infoWrap.classList.contains("is-dismissed")).toBe(true);
+
+    // Verify CSS positioning, z-index, hover/focus-visible/is-open selectors, and no ancestor clipping
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+    expect(cssText).toMatch(/\.correction-mode-tooltip\s*\{[^}]*position:\s*absolute;[^}]*z-index:\s*1000;/s);
+    expect(cssText).toContain(".correction-mode-info-wrap:not(.is-dismissed):hover .correction-mode-tooltip");
+    expect(cssText).toContain(".correction-mode-info-wrap:not(.is-dismissed) .correction-mode-info-btn:focus-visible + .correction-mode-tooltip");
+    expect(cssText).toContain(".correction-mode-info-wrap.is-open .correction-mode-tooltip");
+  });
+
   it("opens file selection dialog for dictionary/background browse buttons, persists selected paths, and preserves state on cancel (§32)", async () => {
     const invokedCommands: string[] = [];
     const setPathCalls: any[] = [];
@@ -5509,6 +5618,336 @@ describe("Persistent Workspace DOM Retention", () => {
     } finally {
       setFileOpenDialogForTest(null);
     }
+  });
+
+  it("renders single-line compact output filename input + 3 checkboxes (年月日/ASR名/モード) without preview, persists/restores, confirms overwrite, and handles OUTPUT_FILE_CONFLICT", async () => {
+    resetMountedPagesForTest();
+    resetMultiAsrMainStateForTest();
+    const savedSettingsPayloads: any[] = [];
+    const localAsrCalls: any[] = [];
+    let existingFilesResponse: string[] = ["dialogue01_part01_standard.txt"];
+    let simulateConflictOnTranscribe = false;
+
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          asr_mode: "local",
+          asr_engine: "kotoba-whisper-v2",
+          asr_execution_mode: "single",
+          output_path: "C:\\out",
+          output_file_name: "",
+          output_file_name_include_date: false,
+          output_file_name_include_engine: false,
+          output_file_name_include_mode: true,
+          correction_enabled: true,
+          correction_mode: "standard",
+          providers: {},
+        };
+      }
+      if (cmd === "local_asr_get_status") return [];
+      if (cmd === "google_auth_get_status") {
+        return {
+          state: "connected",
+          projectId: "test-proj",
+          canonicalScopes: ["identity:openid", "identity:email", "google_cloud_api"],
+        };
+      }
+      if (cmd === "save_output_file_name_settings") {
+        savedSettingsPayloads.push(args);
+        return undefined;
+      }
+      if (cmd === "resolve_output_directory") {
+        return args.outputPath || "C:\\out";
+      }
+      if (cmd === "check_existing_output_files") {
+        return existingFilesResponse;
+      }
+      if (cmd === "local_asr_transcribe") {
+        localAsrCalls.push(args);
+        if (simulateConflictOnTranscribe) {
+          throw new Error("OUTPUT_FILE_CONFLICT:dialogue01_part01_standard.txt");
+        }
+        return {
+          txtContent: "hello",
+          vttContent: "",
+          engine: "kotoba-whisper-v2",
+          language: "ja",
+          savedFiles: [],
+          document: null,
+        };
+      }
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const fileNameInput = document.getElementById("outputFileNameInput") as HTMLInputElement;
+    const includeDateCb = document.getElementById("outputFileNameIncludeDateCheckbox") as HTMLInputElement;
+    const includeEngineCb = document.getElementById("outputFileNameIncludeEngineCheckbox") as HTMLInputElement;
+    const includeModeCb = document.getElementById("outputFileNameIncludeModeCheckbox") as HTMLInputElement;
+    const resolvedEl = document.getElementById("outputFileNameResolved") as HTMLElement;
+    const row = fileNameInput.closest(".output-filename-row") as HTMLElement;
+
+    expect(fileNameInput).toBeTruthy();
+    expect(document.getElementById("outputFileNamePreview")).toBeNull();
+    expect(resolvedEl).toBeTruthy();
+    expect(row).toBeTruthy();
+    expect(row.contains(includeDateCb)).toBe(true);
+    expect(row.contains(includeEngineCb)).toBe(true);
+    expect(row.contains(includeModeCb)).toBe(true);
+    expect(row.contains(resolvedEl)).toBe(true);
+    expect(Boolean(includeModeCb.compareDocumentPosition(resolvedEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(fileNameInput.value).toBe("");
+    expect(includeDateCb.checked).toBe(false);
+    expect(includeEngineCb.checked).toBe(false);
+    expect(includeModeCb.checked).toBe(true);
+    // Even without selected file and with blank custom input, checked parts are shown
+    expect(resolvedEl.textContent).toBe("standard");
+
+    // No-file + blank-name preview updates across 年月日 / ASR名 / モード / correctionEnabled / engineSelect / asrModeSelect
+    const correctionEnabledCb = document.getElementById("correctionEnabledCheckbox") as HTMLInputElement;
+    const engineSelectEl = document.getElementById("engineSelect") as HTMLSelectElement;
+    const asrModeSelectInit = document.getElementById("asrModeSelect") as HTMLSelectElement;
+
+    includeDateCb.checked = true;
+    includeDateCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-standard$/);
+
+    includeModeCb.checked = false;
+    includeModeCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    includeEngineCb.checked = true;
+    includeEngineCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-.+$/);
+
+    // Changing engineSelect updates ASR名 token in no-file state
+    engineSelectEl.innerHTML = '<option value="kotoba-whisper-v2">Kotoba v2</option><option value="reazonspeech">Reazon</option>';
+    engineSelectEl.value = "reazonspeech";
+    engineSelectEl.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-reazonspeech$/);
+    });
+
+    // Changing asrModeSelect to cloud updates ASR名 token in no-file state
+    asrModeSelectInit.value = "cloud";
+    asrModeSelectInit.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-google_stt$/);
+    });
+    asrModeSelectInit.value = "local";
+    asrModeSelectInit.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(resolvedEl.textContent).not.toContain("google_stt");
+    });
+
+    // Toggling correctionEnabled OFF switches mode token to raw
+    includeEngineCb.checked = false;
+    includeModeCb.checked = true;
+    includeModeCb.dispatchEvent(new Event("change"));
+    correctionEnabledCb.checked = false;
+    correctionEnabledCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-raw$/);
+    correctionEnabledCb.checked = true;
+    correctionEnabledCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-standard$/);
+
+    // All unchecked + no file + blank input -> empty
+    includeDateCb.checked = false;
+    includeModeCb.checked = false;
+    includeModeCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toBe("");
+
+    // Restore date OFF, mode ON for subsequent checks
+    includeModeCb.checked = true;
+    includeModeCb.dispatchEvent(new Event("change"));
+
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+    expect(cssText).toMatch(/\.output-filename-row\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+    expect(cssText).toMatch(/\.output-filename-input\s*\{[^}]*max-width:\s*220px;/s);
+    expect(cssText).toMatch(/\.output-filename-resolved\s*\{[^}]*text-overflow:\s*ellipsis;/s);
+
+    // Toggling 年月日 with custom name "テスト" -> YYYY-MM-DD-テスト_standard
+    fileNameInput.value = "テスト";
+    fileNameInput.dispatchEvent(new Event("input"));
+    includeDateCb.checked = true;
+    includeDateCb.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(savedSettingsPayloads.some((p) => p.includeDate === true && p.includeMode === true)).toBe(true);
+    });
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-テスト_standard$/);
+
+    // Clearing custom name and selecting dialogue01_part01.wav with 年月日 ON, モード OFF -> YYYY-MM-DD-dialogue01_part01
+    fileNameInput.value = "";
+    fileNameInput.dispatchEvent(new Event("input"));
+    includeModeCb.checked = false;
+    includeModeCb.dispatchEvent(new Event("change"));
+    setSelectedAudioFileForTest("C:\\sample\\dialogue01_part01.wav");
+    await navigateTo("transcribe");
+    // Re-trigger display update via input/mode change after selecting file
+    includeModeCb.checked = true;
+    includeModeCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toMatch(/^\d{4}-\d{2}-\d{2}-dialogue01_part01_standard$/);
+
+    // Reset date OFF, mode ON for overwrite confirmation check
+    includeDateCb.checked = false;
+    includeDateCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toBe("dialogue01_part01_standard");
+
+    // Switching asrModeSelect asynchronously repopulates engineSelect -> resolvedEl updates after engine changes
+    includeEngineCb.checked = true;
+    includeEngineCb.dispatchEvent(new Event("change"));
+    const asrModeSelect = document.getElementById("asrModeSelect") as HTMLSelectElement;
+    asrModeSelect.value = "cloud";
+    asrModeSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(resolvedEl.textContent).toContain("_google_stt_standard");
+    });
+    asrModeSelect.value = "local";
+    asrModeSelect.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(resolvedEl.textContent).not.toContain("_google_stt_standard");
+    });
+    includeEngineCb.checked = false;
+    includeEngineCb.dispatchEvent(new Event("change"));
+    expect(resolvedEl.textContent).toBe("dialogue01_part01_standard");
+    const startBtn = document.getElementById("startBtn") as HTMLButtonElement;
+
+    // 1. Existing files present -> confirm dialog shown; Cancel aborts without calling local_asr_transcribe
+    startBtn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector(".app-dialog-overlay")).toBeTruthy();
+    });
+    expect(document.querySelector(".app-dialog-title")?.textContent).toBe("ファイルの上書き確認");
+    expect(document.querySelector(".app-dialog-message")?.textContent).toContain("dialogue01_part01_standard.txt");
+    const cancelDialogBtn = Array.from(document.querySelectorAll<HTMLButtonElement>(".app-dialog button")).find(
+      (b) => b.textContent === "キャンセル",
+    )!;
+    cancelDialogBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(localAsrCalls.length).toBe(0);
+
+    // 2. Confirm overwrite -> calls local_asr_transcribe with resolved outputFileName and allowOverwrite: true
+    startBtn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector(".app-dialog-overlay")).toBeTruthy();
+    });
+    const confirmDialogBtn = Array.from(document.querySelectorAll<HTMLButtonElement>(".app-dialog button")).find(
+      (b) => b.textContent === "上書きして開始",
+    )!;
+    confirmDialogBtn.click();
+    await vi.waitFor(() => {
+      expect(localAsrCalls.length).toBe(1);
+    });
+    expect(localAsrCalls[0].outputFileName).toBe("dialogue01_part01_standard");
+    expect(localAsrCalls[0].allowOverwrite).toBe(true);
+
+    // 3. No existing files -> starts without confirm dialog, passes allowOverwrite: false, and surfaces OUTPUT_FILE_CONFLICT
+    existingFilesResponse = [];
+    simulateConflictOnTranscribe = true;
+    startBtn.click();
+    await vi.waitFor(() => {
+      expect(localAsrCalls.length).toBe(2);
+    });
+    expect(localAsrCalls[1].allowOverwrite).toBe(false);
+    await vi.waitFor(() => {
+      const msg = document.querySelector(".app-dialog-message")?.textContent || "";
+      expect(msg).toContain("既存ファイルを保護して保存を中止しました");
+      expect(msg).toContain("dialogue01_part01_standard.txt");
+    });
+  });
+
+  it("maintains 8px vertical spacing between ASRエンジン row and 音声の言語 row in 1-engine mode despite hidden dualAsrEngineRow", async () => {
+    resetMountedPagesForTest();
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          asr_mode: "local",
+          asr_engine: "kotoba-whisper-v2",
+          asr_execution_mode: "single",
+          providers: {},
+        };
+      }
+      if (cmd === "local_asr_get_status") return [];
+      if (cmd === "google_auth_get_status") {
+        return {
+          state: "connected",
+          projectId: "test-proj",
+          canonicalScopes: ["identity:openid", "identity:email", "google_cloud_api"],
+        };
+      }
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const singleRow = document.getElementById("singleAsrEngineRow") as HTMLElement;
+    const dualRow = document.getElementById("dualAsrEngineRow") as HTMLElement;
+    const langSelect = document.getElementById("langSelect") as HTMLElement;
+    const langRow = langSelect.closest(".engine-row") as HTMLElement;
+
+    expect(singleRow.style.display).not.toBe("none");
+    expect(dualRow.style.display).toBe("none");
+    expect(dualRow.nextElementSibling).toBe(langRow);
+    expect(langRow.matches(".dual-asr-engine-group + .engine-row")).toBe(true);
+
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+    expect(cssText).toMatch(/\.engine-row\s*\+\s*\.engine-row,\s*\.dual-asr-engine-group\s*\+\s*\.engine-row\s*\{\s*margin-top:\s*8px;\s*\}/s);
+    expect(cssText).not.toMatch(/\.dual-asr-engine-group\s*\{[^}]*margin-bottom:/s);
+  });
+
+  it("renders collapsible app log window below output settings, appends detailed logs, copies without toggling details, and clears logs", async () => {
+    clearAppLog();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") return {};
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const rightCol = document.querySelector(".transcribe-right-col")!;
+    const outputCard = document.getElementById("outputPathInput")!.closest(".section-card")!;
+    const logSection = rightCol.querySelector("#appLogSection")!;
+    const logDetails = document.getElementById("appLogDetails") as HTMLDetailsElement;
+    const logTextArea = document.getElementById("appLogText") as HTMLTextAreaElement;
+    const logBadge = document.getElementById("appLogCountBadge")!;
+    const copyBtn = document.getElementById("copyAppLogBtn") as HTMLButtonElement;
+    const clearBtn = document.getElementById("clearAppLogBtn") as HTMLButtonElement;
+
+    expect(logSection).toBeTruthy();
+    expect(Boolean(outputCard.compareDocumentPosition(logSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(logDetails.open).toBe(false);
+
+    appendAppLog("info", "LLM補正", "テスト開始", { provider: "cli:codex" });
+    appendAppLog("error", "LLM補正", "補正失敗", new Error("Codex exit 1"));
+
+    expect(logTextArea.value).toContain("[INFO] [LLM補正] テスト開始");
+    expect(logTextArea.value).toContain("[ERROR] [LLM補正] 補正失敗 | Codex exit 1");
+    expect(logBadge.textContent).toBe("2件 (エラーあり)");
+    expect(logBadge.classList.contains("has-error")).toBe(true);
+
+    copyBtn.click();
+    await Promise.resolve();
+    expect(writeTextMock).toHaveBeenCalledWith(getAppLogText());
+    expect(logDetails.open).toBe(false);
+
+    clearBtn.click();
+    expect(getAppLogText()).toBe("");
+    expect(logTextArea.value).toBe("");
+    expect(logBadge.textContent).toBe("0件");
+    expect(logBadge.classList.contains("has-error")).toBe(false);
   });
 });
 

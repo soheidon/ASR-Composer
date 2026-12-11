@@ -191,13 +191,13 @@ describe("correction-settings.ts", () => {
       });
     });
 
-    it("api / cli / api:* / cli:* 指定時は ollama へフォールバックせず unsupported_provider を返す", async () => {
+    it("cli:dsh や bare な api / cli / openai / unknown:foo は unsupported_provider を返す", async () => {
       for (const [providerId, modelId] of [
         ["api", ""],
         ["cli", ""],
-        ["api:deepseek", ""],
-        ["cli:codex", ""],
-        ["cli:antigravity", "neon"],
+        ["cli:dsh", "deepseek-chat"],
+        ["openai", "gpt-5"],
+        ["unknown:foo", "bar"],
       ]) {
         const mockInvoke = vi.fn().mockResolvedValue({
           providers: { ollama: { base_url: "http://localhost:11434", default_model: "gemma3:4b" } },
@@ -208,6 +208,46 @@ describe("correction-settings.ts", () => {
         expect(await resolveCorrectionProviderDetailed(mockInvoke as any)).toEqual({
           status: "unsupported_provider",
           providerId,
+        });
+      }
+    });
+
+    it("cli:antigravity / cli:codex / api:openai / api:anthropic をオプション付きで解決する", async () => {
+      for (const [providerId, storageKey, model, expectedBaseUrl] of [
+        ["cli:antigravity", "cli:antigravity", "gemini-4-hydrogen", ""],
+        ["cli:codex", "cli:codex", "gpt-6-luna", ""],
+        ["api:openai", "openai", "gpt-5.4-mini", "https://api.openai.com/v1"],
+        ["api:anthropic", "anthropic", "claude-sonnet", "https://api.anthropic.com"],
+      ] as const) {
+        const mockInvoke = vi.fn().mockResolvedValue({
+          providers: {
+            [storageKey]: {
+              base_url: expectedBaseUrl || undefined,
+              default_model: "fallback-model",
+              options: {
+                reasoning_effort: "high",
+                thinking_mode: "thinking",
+              },
+            },
+          },
+          correction_provider: providerId,
+          correction_model: model,
+          correction_mode: "conservative",
+        });
+
+        const res = await resolveCorrectionProviderDetailed(mockInvoke as any);
+        expect(res).toEqual({
+          status: "ready",
+          provider: {
+            providerId,
+            baseUrl: expectedBaseUrl,
+            model,
+            mode: "conservative",
+            reasoningEffort: "high",
+            thinkingMode: "thinking",
+            useDictionary: true,
+            useBackground: true,
+          },
         });
       }
     });

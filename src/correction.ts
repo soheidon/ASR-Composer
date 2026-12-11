@@ -63,6 +63,31 @@ export interface CorrectionProposal extends ParsedProposalCandidate {
  */
 export type CorrectionMode = "minimal" | "conservative" | "standard" | "moderate" | "aggressive";
 export const DEFAULT_CORRECTION_MODE: CorrectionMode = "standard";
+export type CorrectionAdjustmentDirection = "stronger" | "gentler";
+
+const CORRECTION_MODE_ORDER: readonly CorrectionMode[] = [
+  "minimal",
+  "conservative",
+  "standard",
+  "moderate",
+  "aggressive",
+];
+
+/**
+ * 現在の補正モードを1段階強め ("stronger") または控えめ ("gentler") に調整する。
+ */
+export function adjustCorrectionMode(
+  mode: CorrectionMode,
+  direction: CorrectionAdjustmentDirection,
+): CorrectionMode {
+  const idx = CORRECTION_MODE_ORDER.indexOf(mode);
+  const baseIdx = idx >= 0 ? idx : CORRECTION_MODE_ORDER.indexOf(DEFAULT_CORRECTION_MODE);
+  const nextIdx =
+    direction === "stronger"
+      ? Math.min(CORRECTION_MODE_ORDER.length - 1, baseIdx + 1)
+      : Math.max(0, baseIdx - 1);
+  return CORRECTION_MODE_ORDER[nextIdx];
+}
 
 /**
  * UI表示用差分構造
@@ -130,6 +155,13 @@ export interface ApplyProposalResult {
   error?: ApplyProposalError;
 }
 
+export interface CorrectionCompareHint {
+  engine1Label?: string;
+  engine1Text?: string;
+  engine2Label?: string;
+  engine2Text?: string;
+}
+
 /**
  * 補正リクエスト
  */
@@ -138,6 +170,9 @@ export interface CorrectionRequest {
   dictionary?: CorrectionDictionaryEntry[];
   context?: CorrectionContext;
   mode?: CorrectionMode;
+  targetSegmentIds?: string[];
+  adjustmentDirection?: CorrectionAdjustmentDirection;
+  compareHints?: Record<string, CorrectionCompareHint>;
 }
 
 /**

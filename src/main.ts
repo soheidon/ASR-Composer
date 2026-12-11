@@ -1,5 +1,18 @@
 import "./styles.css";
 import { setStatusBadge, classifyFetchError, populateModelSelect, showAppDialog, showAppConfirm } from "./status";
+import {
+  buildExpectedOutputFileNames,
+  buildOutputBaseName,
+} from "./output-filename";
+import {
+  renderOutputSettingsPanelHtml,
+  bindOutputSettingsPanel,
+  syncAllOutputSettingsPanels,
+  setOutputSettingsState,
+  setOutputPreviewContext,
+  getSelectedOutputFormats,
+  buildFormattedTranscriptOutputs,
+} from "./output-settings-panel";
 import { asrProviders, llmProviders, type ProviderDefinition } from "./providers";
 import {
   buildAsrApiSettingsPage,
@@ -70,7 +83,6 @@ import {
   setEditorDocumentWithProposals,
   setEditorInvoke,
   isEditorDirty,
-  formatTimestamp,
 } from "./editor";
 import {
   convertGoogleRawResponseToTranscriptDocument,
@@ -266,6 +278,44 @@ const transcribePage = `
             <span>中止</span>
           </button>
         </div>
+
+        <section class="section-card" id="transcribeProgressSection" style="display:none">
+          <h3 class="section-header"><span class="section-title">文字起こし中</span></h3>
+          <div class="progress-stage" id="progressStage">準備中...</div>
+        </section>
+
+        <section class="section-card" id="multiAsrProgressSection" style="display:none">
+          <h3 class="section-header"><span class="section-title">Multi-ASR 処理中</span></h3>
+          <div class="multi-asr-progress-container">
+            <div class="multi-asr-progress-text">準備中...</div>
+            <div class="progress-bar-container">
+              <div class="multi-asr-progress-bar" style="width: 0%;"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section-card" id="multiAsrResultSection" style="display:none"></section>
+
+        <section class="section-card" id="resultSection" style="display:none">
+          <h3 class="section-header">
+            <span class="section-title">文字起こし結果</span>
+            <span id="correctionStatusBadge" style="margin-left: 12px; font-size: 13px; font-weight: normal; color: var(--color-primary, #2563eb); display: none;"></span>
+            <button class="btn btn-secondary btn-sm" id="btnCancelAutoCorrection" type="button" style="display: none; margin-left: 8px; font-size: 12px; padding: 2px 8px; height: 26px;">
+              <span class="material-symbols-outlined" style="font-size: 16px;">cancel</span>
+              キャンセル
+            </button>
+          </h3>
+          <textarea class="result-textarea" id="resultText" readonly rows="6"></textarea>
+          <div class="result-actions">
+            <button class="btn-ghost" id="copyResultBtn">コピー</button>
+            <button class="btn-ghost" id="saveResultBtn">保存</button>
+            <button class="btn-primary" id="openEditorBtn" style="display:none">
+              <span class="material-symbols-outlined">edit_note</span>
+              正本編集を開く
+            </button>
+          </div>
+          <div class="saved-files-info" id="savedFilesInfo" style="display:none"></div>
+        </section>
       </div>
 
       <div class="transcribe-right-col">
@@ -448,6 +498,50 @@ const transcribePage = `
                 <button type="button" class="correction-mode-step" data-mode="aggressive" role="radio" aria-checked="false" aria-label="積極修正" title="積極修正" tabindex="-1"></button>
               </div>
               <span class="correction-mode-end-label">大</span>
+              <span class="correction-mode-info-wrap" id="correctionModeInfoWrap">
+                <button
+                  type="button"
+                  class="correction-mode-info-btn"
+                  id="correctionModeInfoBtn"
+                  aria-label="修正幅の説明"
+                  aria-describedby="correctionModeTooltip"
+                  aria-expanded="false"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true">info</span>
+                </button>
+                <div class="correction-mode-tooltip" id="correctionModeTooltip" role="tooltip">
+                  <div class="correction-mode-tooltip-title">修正幅の補正方針</div>
+                  <table class="correction-mode-tooltip-table">
+                    <tbody>
+                      <tr>
+                        <th>minimal</th>
+                        <td class="correction-mode-tooltip-label">最小修正</td>
+                        <td>原文構造・口語性を完全維持。明白な ASR 誤認識・固有名詞・辞書合致語句・最低限の句読点のみ</td>
+                      </tr>
+                      <tr>
+                        <th>conservative</th>
+                        <td class="correction-mode-tooltip-label">控えめ</td>
+                        <td>minimal ＋ 文脈から確実性の高い同音異義語・表記ゆれ・最低限の句読点</td>
+                      </tr>
+                      <tr>
+                        <th>standard</th>
+                        <td class="correction-mode-tooltip-label">標準（デフォルト）</td>
+                        <td>文脈に基づく高確度な誤認識補正・自然な句読点・軽微な文法不自然さの修正</td>
+                      </tr>
+                      <tr>
+                        <th>moderate</th>
+                        <td class="correction-mode-tooltip-label">やや積極</td>
+                        <td>standard ＋ 明白な助詞脱落の補正・明らかな語の重複や言い直しの整理</td>
+                      </tr>
+                      <tr>
+                        <th>aggressive</th>
+                        <td class="correction-mode-tooltip-label">積極修正</td>
+                        <td>moderate ＋ 明白なフィラーの整理・軽微な語順整理（要約や新事実の追加は禁止）</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </span>
             </div>
             <select class="engine-select" id="correctionModeSelect" title="LLM補正の修正幅を選択" style="display: none;">
               <option value="minimal">最小修正</option>
@@ -488,72 +582,31 @@ const transcribePage = `
         </div>
       </section>
 
-      <section class="section-card">
-        <h3 class="section-header"><span class="section-title">出力設定</span></h3>
-        <div class="settings-grid">
-          <div>
-            <div class="path-label-row">
-              <label class="field-label">保存先パス</label>
-              <p class="path-hint">指定しない場合はデフォルトのダウンロードフォルダに保存されます</p>
-            </div>
-            <div class="path-row">
-              <input type="text" class="path-input" id="outputPathInput" placeholder="/Users/username/Documents/Transcripts" />
-              <button class="btn-icon" id="browseOutputPathBtn" title="フォルダを参照" type="button">
-                <span class="material-symbols-outlined">folder_open</span>
-              </button>
-            </div>
-          </div>
-          <div>
-            <label class="field-label">出力形式</label>
-            <div class="format-options">
-              <label class="format-option"><input type="checkbox" class="output-format-checkbox" value="txt" checked /><span>テキスト</span></label>
-              <label class="format-option"><input type="checkbox" class="output-format-checkbox" value="json" /><span>JSON</span></label>
-              <label class="format-option"><input type="checkbox" class="output-format-checkbox" value="md" /><span>Markdown</span></label>
-              <label class="format-option"><input type="checkbox" class="output-format-checkbox" value="srt" /><span>SRT</span></label>
-              <label class="format-option"><input type="checkbox" class="output-format-checkbox" value="csv" /><span>CSV</span></label>
-              <label class="format-option"><input type="checkbox" class="output-format-checkbox" value="vtt" /><span>VTT</span></label>
-            </div>
-          </div>
-        </div>
+      ${renderOutputSettingsPanelHtml({ idPrefix: "" })}
+
+      <section class="section-card" id="appLogSection">
+        <details id="appLogDetails" class="app-log-details">
+          <summary class="app-log-summary">
+            <span class="app-log-title-group">
+              <span class="material-symbols-outlined app-log-chevron" aria-hidden="true">chevron_right</span>
+              <span class="section-title">実行ログ</span>
+              <span id="appLogCountBadge" class="app-log-count-badge">0件</span>
+            </span>
+            <span class="app-log-actions">
+              <button type="button" class="btn-ghost btn-sm" id="copyAppLogBtn">コピー</button>
+              <button type="button" class="btn-ghost btn-sm" id="clearAppLogBtn">クリア</button>
+            </span>
+          </summary>
+          <textarea
+            id="appLogText"
+            class="app-log-textarea"
+            readonly
+            rows="8"
+            placeholder="実行ログはまだありません"
+          ></textarea>
+        </details>
       </section>
 
-      <section class="section-card" id="multiAsrProgressSection" style="display:none">
-        <h3 class="section-header"><span class="section-title">Multi-ASR 処理中</span></h3>
-        <div class="multi-asr-progress-container">
-          <div class="multi-asr-progress-text">準備中...</div>
-          <div class="progress-bar-container">
-            <div class="multi-asr-progress-bar" style="width: 0%;"></div>
-          </div>
-        </div>
-      </section>
-
-      <section class="section-card" id="multiAsrResultSection" style="display:none"></section>
-
-      <section class="section-card" id="transcribeProgressSection" style="display:none">
-        <h3 class="section-header"><span class="section-title">文字起こし中</span></h3>
-        <div class="progress-stage" id="progressStage">準備中...</div>
-      </section>
-
-      <section class="section-card" id="resultSection" style="display:none">
-        <h3 class="section-header">
-          <span class="section-title">文字起こし結果</span>
-          <span id="correctionStatusBadge" style="margin-left: 12px; font-size: 13px; font-weight: normal; color: var(--color-primary, #2563eb); display: none;"></span>
-          <button class="btn btn-secondary btn-sm" id="btnCancelAutoCorrection" type="button" style="display: none; margin-left: 8px; font-size: 12px; padding: 2px 8px; height: 26px;">
-            <span class="material-symbols-outlined" style="font-size: 16px;">cancel</span>
-            キャンセル
-          </button>
-        </h3>
-        <textarea class="result-textarea" id="resultText" readonly rows="15"></textarea>
-        <div class="saved-files-info" id="savedFilesInfo" style="display:none"></div>
-        <div class="result-actions">
-          <button class="btn-ghost" id="copyResultBtn">コピー</button>
-          <button class="btn-ghost" id="saveResultBtn">保存</button>
-          <button class="btn-primary" id="openEditorBtn" style="display:none">
-            <span class="material-symbols-outlined">edit_note</span>
-            正本編集を開く
-          </button>
-        </div>
-      </section>
       </div>
 
     </div>
@@ -815,11 +868,10 @@ const settingsCliPage = `
   </div>
 `;
 
-export type WorkspacePage = "transcribe" | "editor" | "merge" | "settings";
+export type WorkspacePage = "transcribe" | "editor" | "settings";
 export type PageName =
   | "transcribe"
   | "editor"
-  | "merge"
   | "settings"
   | "settings-llm-api"
   | "settings-ollama"
@@ -829,23 +881,11 @@ export type PageName =
   | "settings-background"
   | "settings-general";
 
-const mergePage = `
-  <main class="main-content">
-    <div class="content-wrapper">
-      <section class="section-card">
-        <h3 class="section-header"><span class="section-title">統合処理</span></h3>
-        <p style="color: var(--on-surface-variant); padding: 16px 0;">複数文字起こし結果の統合・比較機能は今後実装予定です。</p>
-      </section>
-    </div>
-  </main>
-`;
-
 function getWorkspaceForPage(page: PageName): WorkspacePage {
   if (page.startsWith("settings")) {
     return "settings";
   }
   if (page === "editor") return "editor";
-  if (page === "merge") return "merge";
   return "transcribe";
 }
 
@@ -853,7 +893,6 @@ function renderHeader(activePage: PageName): string {
   const ws = getWorkspaceForPage(activePage);
   const transcribeActive = ws === "transcribe" ? "active" : "";
   const editorActive = ws === "editor" ? "active" : "";
-  const mergeActive = ws === "merge" ? "active" : "";
   const settingsActive = ws === "settings" ? "active" : "";
   return `
   <header class="app-header">
@@ -861,7 +900,6 @@ function renderHeader(activePage: PageName): string {
       <nav class="header-nav">
         <a class="nav-link ${transcribeActive}" href="#" data-page="transcribe"${transcribeActive ? ' aria-current="page"' : ""}>文字起こし</a>
         <a class="nav-link ${editorActive}" href="#" data-page="editor"${editorActive ? ' aria-current="page"' : ""}>正本編集</a>
-        <a class="nav-link ${mergeActive}" href="#" data-page="merge"${mergeActive ? ' aria-current="page"' : ""}>統合</a>
         <a class="nav-link ${settingsActive}" href="#" data-page="settings-general"${settingsActive ? ' aria-current="page"' : ""}>設定</a>
       </nav>
     </div>
@@ -1256,10 +1294,30 @@ async function restoreAsrSelection(): Promise<void> {
     await saveAsrSelection();
   }
 
-  if (settings.output_path) {
-    const outputInput = document.getElementById("outputPathInput") as HTMLInputElement | null;
-    if (outputInput) outputInput.value = settings.output_path;
+  const savedNameRaw = settings.output_file_name ?? settings.output_file_name_template ?? "";
+  let restoredCustomName = savedNameRaw;
+  let restoredIncludeDate = Boolean(settings.output_file_name_include_date);
+  let restoredIncludeEngine = Boolean(settings.output_file_name_include_engine);
+  let restoredIncludeMode = Boolean(settings.output_file_name_include_mode);
+  // Migrate legacy Feature 2 template placeholders if present
+  if (/\{(name|datetime|engine|mode)\}/.test(savedNameRaw)) {
+    if (savedNameRaw.includes("{datetime}")) restoredIncludeDate = true;
+    if (savedNameRaw.includes("{engine}")) restoredIncludeEngine = true;
+    if (savedNameRaw.includes("{mode}")) restoredIncludeMode = true;
+    restoredCustomName = savedNameRaw
+      .replace(/\{(name|datetime|engine|mode)\}/g, "")
+      .replace(/[_-]+/g, "_")
+      .replace(/^_+|_+$/g, "");
   }
+  setOutputSettingsState({
+    outputPath: settings.output_path || "",
+    customBaseName: restoredCustomName,
+    includeDate: restoredIncludeDate,
+    includeEngine: restoredIncludeEngine,
+    includeMode: restoredIncludeMode,
+  });
+  syncAllOutputSettingsPanels();
+  updateOutputFileNameDisplay();
 
   const execModeSelect = document.getElementById("asrExecutionModeSelect") as HTMLSelectElement | null;
   if (execModeSelect) {
@@ -1318,6 +1376,7 @@ function bindAsrModeSelect(): void {
       const currentEngine = engineSelect.value || "";
       const savedLanguage = savedLanguages[currentEngine] ?? "";
       populateLanguagesForEngine(currentEngine, savedLanguage);
+      updateOutputFileNameDisplay();
       await saveAsrSelection();
     } catch (e) {
       console.error("bindAsrModeSelect change handler error:", e);
@@ -1334,6 +1393,7 @@ function bindAsrModeSelect(): void {
     const savedLanguage = savedLanguages[currentEngine] ?? "";
     populateLanguagesForEngine(currentEngine, savedLanguage);
     void saveAsrSelection();
+    updateOutputFileNameDisplay();
   });
   if (languageSelect) {
     languageSelect.addEventListener("change", () => {
@@ -1485,6 +1545,7 @@ export function syncCorrectionModeToggleUi(): void {
   if (stateLabel) {
     stateLabel.textContent = CORRECTION_MODE_LABELS[mode];
   }
+  updateOutputFileNameDisplay();
 }
 
 export async function saveCorrectionSelection(): Promise<void> {
@@ -1963,6 +2024,39 @@ function openCorrectionModelMenu(): void {
 }
 
 let correctionModelMenuGlobalBound = false;
+let correctionModeInfoGlobalBound = false;
+
+function adjustCorrectionModeTooltipPosition(): void {
+  const tooltip = document.getElementById("correctionModeTooltip") as HTMLElement | null;
+  if (!tooltip) return;
+  tooltip.style.left = "0px";
+  const rect = tooltip.getBoundingClientRect();
+  if (!rect || rect.width <= 0) return;
+  const margin = 16;
+  const maxRight = window.innerWidth - margin;
+  let offset = 0;
+  if (rect.right > maxRight) {
+    offset -= rect.right - maxRight;
+  }
+  if (rect.left + offset < margin) {
+    offset += margin - (rect.left + offset);
+  }
+  if (offset !== 0) {
+    tooltip.style.left = `${Math.round(offset)}px`;
+  }
+}
+
+function closeCorrectionModeTooltip(dismissed: boolean): void {
+  const wrap = document.getElementById("correctionModeInfoWrap") as HTMLElement | null;
+  const btn = document.getElementById("correctionModeInfoBtn") as HTMLButtonElement | null;
+  if (!wrap) return;
+  wrap.classList.remove("is-open");
+  if (dismissed) {
+    wrap.classList.add("is-dismissed");
+  }
+  btn?.setAttribute("aria-expanded", "false");
+  btn?.blur();
+}
 
 export async function fetchCorrectionModelsForSelect(
   selectedModel?: string,
@@ -2286,6 +2380,7 @@ function bindCorrectionSelection(): void {
 
   enabledCheckbox?.addEventListener("change", async () => {
     updateCorrectionUiState();
+    updateOutputFileNameDisplay();
     await saveCorrectionSelection();
   });
 
@@ -2362,6 +2457,56 @@ function bindCorrectionSelection(): void {
     syncCorrectionModeToggleUi();
     await saveCorrectionSelection();
   });
+
+  const infoWrap = document.getElementById("correctionModeInfoWrap") as HTMLElement | null;
+  const infoBtn = document.getElementById("correctionModeInfoBtn") as HTMLButtonElement | null;
+
+  infoBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!infoWrap) return;
+    const isOpen = infoWrap.classList.contains("is-open");
+    if (isOpen) {
+      closeCorrectionModeTooltip(true);
+    } else {
+      infoWrap.classList.remove("is-dismissed");
+      infoWrap.classList.add("is-open");
+      infoBtn.setAttribute("aria-expanded", "true");
+      adjustCorrectionModeTooltipPosition();
+    }
+  });
+
+  infoWrap?.addEventListener("mouseenter", () => {
+    adjustCorrectionModeTooltipPosition();
+  });
+
+  infoWrap?.addEventListener("focusin", () => {
+    adjustCorrectionModeTooltipPosition();
+  });
+
+  infoWrap?.addEventListener("mouseleave", () => {
+    infoWrap.classList.remove("is-dismissed");
+  });
+
+  if (!correctionModeInfoGlobalBound) {
+    correctionModeInfoGlobalBound = true;
+    document.addEventListener("click", (e) => {
+      const wrap = document.getElementById("correctionModeInfoWrap") as HTMLElement | null;
+      if (!wrap || !wrap.classList.contains("is-open")) return;
+      const target = e.target as Node | null;
+      if (target && wrap.contains(target)) return;
+      closeCorrectionModeTooltip(true);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      const wrap = document.getElementById("correctionModeInfoWrap") as HTMLElement | null;
+      if (!wrap) return;
+      const btn = document.getElementById("correctionModeInfoBtn") as HTMLButtonElement | null;
+      const isFocused = document.activeElement === btn;
+      if (wrap.classList.contains("is-open") || isFocused || wrap.matches(":hover")) {
+        closeCorrectionModeTooltip(true);
+      }
+    });
+  }
 
   dictCheckbox?.addEventListener("change", async () => {
     await saveCorrectionSelection();
@@ -2626,7 +2771,6 @@ function ensureAppShell(activePage: PageName = "transcribe"): void {
       <div class="workspace-viewport">
         <div id="page-transcribe" class="workspace-page"></div>
         <div id="page-editor" class="workspace-page hidden"></div>
-        <div id="page-merge" class="workspace-page hidden"></div>
         <div id="page-settings" class="workspace-page hidden"></div>
       </div>
     `;
@@ -2673,13 +2817,6 @@ function mountEditorWorkspace(): MountResult {
   if (!container) throw new Error("Missing #page-editor container");
   container.innerHTML = renderEditorPage();
   bindEditorEvents(navigateTo);
-  return "mounted";
-}
-
-function mountMergeWorkspace(): MountResult {
-  const container = document.getElementById("page-merge");
-  if (!container) throw new Error("Missing #page-merge container");
-  container.innerHTML = mergePage;
   return "mounted";
 }
 
@@ -2843,8 +2980,6 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
         return await mountTranscribeWorkspace();
       } else if (activeWorkspace === "editor") {
         return mountEditorWorkspace();
-      } else if (activeWorkspace === "merge") {
-        return mountMergeWorkspace();
       } else if (activeWorkspace === "settings") {
         return mountSettingsWorkspace();
       }
@@ -2893,7 +3028,7 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
 
   updateHeaderActiveNav(page);
 
-  const workspaces: WorkspacePage[] = ["transcribe", "editor", "merge", "settings"];
+  const workspaces: WorkspacePage[] = ["transcribe", "editor", "settings"];
   for (const ws of workspaces) {
     const wsEl = document.getElementById(`page-${ws}`);
     if (wsEl) {
@@ -3211,6 +3346,7 @@ function updateFileDisplay(filePath: string): void {
   if (hintEl) {
     hintEl.textContent = filePath;
   }
+  updateOutputFileNameDisplay();
 }
 
 const ALLOWED_AUDIO_EXTENSIONS = new Set(["mp3", "wav", "mp4", "m4a", "flac"]);
@@ -3344,103 +3480,7 @@ function setTranscriptionRunning(running: boolean): void {
   if (cancelLabel) cancelLabel.textContent = "中止";
 }
 
-function escapeCsvCell(value: string): string {
-  const escaped = value.replace(/"/g, '""');
-  return `"${escaped}"`;
-}
-
-export function buildGoogleSttFormattedOutputs(
-  doc: TranscriptDocument,
-  txtContent: string,
-  outputFormats: string[],
-): {
-  files: Array<{ format: string; ext: string; content: string }>;
-  vttContent: string | null;
-  skippedFormats: string[];
-} {
-  const vttContent =
-    doc.segments.length > 0
-      ? [
-          "WEBVTT",
-          ...doc.segments.map(
-            (s, idx) =>
-              `${idx + 1}\n${formatTimestamp(s.start)} --> ${formatTimestamp(s.end)}\n${s.text}`,
-          ),
-        ].join("\n\n")
-      : null;
-
-  const files: Array<{ format: string; ext: string; content: string }> = [];
-  const skippedFormats: string[] = [];
-
-  for (const fmt of outputFormats) {
-    switch (fmt) {
-      case "txt":
-        files.push({ format: "txt", ext: "txt", content: txtContent });
-        break;
-      case "json":
-        files.push({ format: "json", ext: "json", content: JSON.stringify(doc, null, 2) });
-        break;
-      case "md": {
-        const header = [
-          `# ${doc.mediaFileName}`,
-          "",
-          `- Engine: ${doc.sourceEngine || "cloud:google_stt"}`,
-          `- Language: ${doc.language || ""}`,
-          "",
-        ].join("\n");
-        const body =
-          doc.segments.length > 0
-            ? doc.segments
-                .map((s) => `- **[${formatTimestamp(s.start)} - ${formatTimestamp(s.end)}]** ${s.text}`)
-                .join("\n")
-            : txtContent;
-        files.push({ format: "md", ext: "md", content: `${header}${body}\n` });
-        break;
-      }
-      case "csv": {
-        const rows =
-          doc.segments.length > 0
-            ? doc.segments.map(
-                (s) =>
-                  `${formatTimestamp(s.start)},${formatTimestamp(s.end)},${escapeCsvCell(s.text)}`,
-              )
-            : [`, ,${escapeCsvCell(txtContent)}`.replace(", ,", ",,")];
-        files.push({
-          format: "csv",
-          ext: "csv",
-          content: ["start,end,text", ...rows].join("\n") + "\n",
-        });
-        break;
-      }
-      case "srt": {
-        if (doc.segments.length === 0) {
-          skippedFormats.push("srt");
-        } else {
-          const srtContent = doc.segments
-            .map(
-              (s, idx) =>
-                `${idx + 1}\n${formatTimestamp(s.start).replace(".", ",")} --> ${formatTimestamp(s.end).replace(".", ",")}\n${s.text}`,
-            )
-            .join("\n\n");
-          files.push({ format: "srt", ext: "srt", content: srtContent });
-        }
-        break;
-      }
-      case "vtt": {
-        if (vttContent === null) {
-          skippedFormats.push("vtt");
-        } else {
-          files.push({ format: "vtt", ext: "vtt", content: vttContent });
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  }
-
-  return { files, vttContent, skippedFormats };
-}
+export const buildGoogleSttFormattedOutputs = buildFormattedTranscriptOutputs;
 
 async function runSingleGoogleSttTranscription(params: {
   jobId: string;
@@ -3448,9 +3488,11 @@ async function runSingleGoogleSttTranscription(params: {
   language: string;
   outputPath: string;
   outputFormats: string[];
+  outputFileName?: string;
+  allowOverwrite?: boolean;
   isCancelled?: () => boolean;
 }): Promise<TranscriptionResult> {
-  const { jobId, audioPath, language, outputPath, outputFormats, isCancelled } = params;
+  const { jobId, audioPath, language, outputPath, outputFormats, outputFileName, allowOverwrite, isCancelled } = params;
   const assertNotCancelled = () => {
     if (isCancelled?.()) {
       throw new Error("Transcription cancelled");
@@ -3594,7 +3636,7 @@ async function runSingleGoogleSttTranscription(params: {
   }> = [];
   const sep = resolvedOutputDir.includes("\\") ? "\\" : "/";
   const baseDir = resolvedOutputDir.replace(/[\\/]+$/, "");
-  const baseName = mediaFileName.replace(/\.[^.]+$/, "") || "transcript";
+  const baseName = outputFileName?.trim() || mediaFileName.replace(/\.[^.]+$/, "") || "transcript";
 
   const cleanupStagedFiles = async () => {
     for (const s of stagedFiles) {
@@ -3637,6 +3679,7 @@ async function runSingleGoogleSttTranscription(params: {
     try {
       await invokeTauri("commit_staged_output_files", {
         files: stagedFiles.map(({ tempPath, finalPath }) => ({ tempPath, finalPath })),
+        ...(allowOverwrite !== undefined ? { allowOverwrite } : {}),
       });
     } finally {
       isCommittingOutputs = false;
@@ -3720,13 +3763,73 @@ function bindStartButton(): void {
     const outputPath =
       (document.getElementById("outputPathInput") as HTMLInputElement | null)
         ?.value.trim() ?? "";
-    const outputFormats = Array.from(
-      document.querySelectorAll<HTMLInputElement>(".output-format-checkbox:checked"),
-    ).map((el) => el.value);
+    const outputFormats = getSelectedOutputFormats("");
 
     if (outputFormats.length === 0) {
       const { showAppDialog } = await import("./status");
       showAppDialog({ title: "エラー", message: "出力を1形式以上選択してください", type: "error" });
+      return;
+    }
+
+    const selectedMode =
+      (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
+    const selectedEngine =
+      (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
+    const selectedLanguage =
+      (document.getElementById("langSelect") as HTMLSelectElement | null)?.value || "ja";
+    const isGoogleStt = selectedMode === "cloud" && selectedEngine === "google_stt";
+    const mediaFileName = selectedFilePath.split(/[\\/]/).pop() ?? selectedFilePath;
+
+    const resolvedNameResult = buildCurrentOutputBaseNameResult(mediaFileName);
+    if (!resolvedNameResult.ok) {
+      showAppDialog({
+        title: "エラー",
+        message: resolvedNameResult.error,
+        type: "error",
+      });
+      return;
+    }
+    const resolvedOutputFileName = resolvedNameResult.value;
+
+    let allowOverwrite: boolean | undefined;
+    try {
+      const resolvedDir = await invokeTauri<string>("resolve_output_directory", { outputPath });
+      if (typeof resolvedDir === "string" && resolvedDir.length > 0) {
+        const expectedNames = buildExpectedOutputFileNames(
+          resolvedOutputFileName,
+          outputFormats,
+          isGoogleStt,
+        );
+        const existingFiles = await invokeTauri<string[]>("check_existing_output_files", {
+          outputDir: resolvedDir,
+          fileNames: expectedNames,
+        });
+        if (Array.isArray(existingFiles)) {
+          if (existingFiles.length > 0) {
+            const confirmed = await showAppConfirm({
+              title: "ファイルの上書き確認",
+              message:
+                "保存先に同名のファイルが既に存在します。上書きして文字起こしを開始しますか？\n\n" +
+                existingFiles.join("\n"),
+              confirmText: "上書きして開始",
+              cancelText: "キャンセル",
+              variant: "danger",
+            });
+            if (!confirmed) {
+              return;
+            }
+            allowOverwrite = true;
+          } else {
+            allowOverwrite = false;
+          }
+        }
+      }
+    } catch (preflightErr) {
+      showAppDialog({
+        title: "エラー",
+        message: String(preflightErr),
+        type: "error",
+      });
       return;
     }
 
@@ -3745,22 +3848,17 @@ function bindStartButton(): void {
     showProgressSection("準備中...");
     hideResultSection();
 
-    const selectedMode =
-      (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
-    const selectedEngine =
-      (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
-    const selectedLanguage =
-      (document.getElementById("langSelect") as HTMLSelectElement | null)?.value || "ja";
-
     try {
       const result =
-        selectedMode === "cloud" && selectedEngine === "google_stt"
+        isGoogleStt
           ? await runSingleGoogleSttTranscription({
               jobId,
               audioPath: selectedFilePath,
               language: selectedLanguage,
               outputPath,
               outputFormats,
+              outputFileName: resolvedOutputFileName,
+              allowOverwrite,
               isCancelled: () => cancelRequested || generationAtStart !== asrGeneration,
             })
           : await invokeTauri<TranscriptionResult>("local_asr_transcribe", {
@@ -3768,6 +3866,8 @@ function bindStartButton(): void {
               audioPath: selectedFilePath,
               outputPath,
               outputFormats,
+              outputFileName: resolvedOutputFileName,
+              ...(allowOverwrite !== undefined ? { allowOverwrite } : {}),
             });
       if (!cancelRequested) {
         displayTranscriptionResult(result);
@@ -3790,10 +3890,16 @@ function bindStartButton(): void {
       }
     } catch (error) {
       if (!cancelRequested) {
-        const { showAppDialog } = await import("./status");
+        const rawErr = String(error);
+        const conflictMarker = "OUTPUT_FILE_CONFLICT:";
+        const conflictIdx = rawErr.indexOf(conflictMarker);
+        const message =
+          conflictIdx >= 0
+            ? `処理中に同名のファイルが作成されたため、既存ファイルを保護して保存を中止しました:\n${rawErr.slice(conflictIdx + conflictMarker.length).trim()}`
+            : formatGoogleSttErrorMessage(error);
         showAppDialog({
           title: "文字起こしエラー",
-          message: formatGoogleSttErrorMessage(error),
+          message,
           type: "error",
         });
       }
@@ -3843,6 +3949,7 @@ let dualAsrOptionsGeneration = 0;
 
 export function setSelectedAudioFileForTest(path: string | null): void {
   selectedFilePath = path;
+  updateOutputFileNameDisplay();
 }
 
 export function resetMultiAsrMainStateForTest(): void {
@@ -4231,6 +4338,63 @@ export function getLastTranscriptionDocumentForTest(): TranscriptDocument | null
   return lastTranscriptionDocument;
 }
 
+export function appendAppLog(
+  level: "info" | "warn" | "error",
+  category: string,
+  message: string,
+  detail?: unknown,
+): void {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  const detailStr =
+    detail === undefined
+      ? ""
+      : detail instanceof Error
+        ? ` | ${detail.message}`
+        : typeof detail === "string"
+          ? ` | ${detail}`
+          : (() => {
+              try {
+                return ` | ${JSON.stringify(detail)}`;
+              } catch {
+                return ` | ${String(detail)}`;
+              }
+            })();
+  const line = `[${hh}:${mm}:${ss}] [${level.toUpperCase()}] [${category}] ${message}${detailStr}`;
+  appLogEntries.push({ level, line });
+  if (appLogEntries.length > 500) {
+    appLogEntries.splice(0, appLogEntries.length - 500);
+  }
+  syncAppLogUi();
+}
+
+export function clearAppLog(): void {
+  appLogEntries.length = 0;
+  syncAppLogUi();
+}
+
+export function getAppLogText(): string {
+  return appLogEntries.map((e) => e.line).join("\n");
+}
+
+const appLogEntries: Array<{ level: "info" | "warn" | "error"; line: string }> = [];
+
+function syncAppLogUi(): void {
+  const textArea = document.getElementById("appLogText") as HTMLTextAreaElement | null;
+  if (textArea) {
+    textArea.value = appLogEntries.map((e) => e.line).join("\n");
+    textArea.scrollTop = textArea.scrollHeight;
+  }
+  const badge = document.getElementById("appLogCountBadge");
+  if (badge) {
+    const hasError = appLogEntries.some((e) => e.level === "error");
+    badge.textContent = hasError ? `${appLogEntries.length}件 (エラーあり)` : `${appLogEntries.length}件`;
+    badge.classList.toggle("has-error", hasError);
+  }
+}
+
 export function bindResultButtonsForTest(): void {
   bindResultButtons();
 }
@@ -4280,6 +4444,7 @@ export async function runAsrAutoCorrection(
 
     if (resolution.status === "unsupported_provider") {
       console.warn(`自動LLM補正: 未対応の補正Provider (${resolution.providerId}) のためスキップします`);
+      appendAppLog("warn", "LLM補正", `未対応の補正Provider (${resolution.providerId}) のためスキップしました`);
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.textContent = "選択中の補正Providerは実行アダプター未対応のため自動補正をスキップしました";
         badgeEl.style.display = "inline-block";
@@ -4293,6 +4458,7 @@ export async function runAsrAutoCorrection(
 
     if (resolution.status !== "ready" || !resolution.provider.model) {
       console.warn("自動LLM補正: プロバイダーまたはモデルが解決できないためスキップします");
+      appendAppLog("warn", "LLM補正", "プロバイダーまたはモデルが未設定のためスキップしました");
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.style.display = "none";
       }
@@ -4303,10 +4469,18 @@ export async function runAsrAutoCorrection(
     }
 
     const resolved = resolution.provider;
+    appendAppLog(
+      "info",
+      "LLM補正",
+      `自動補正を開始 (provider=${resolved.providerId}, model=${resolved.model}, effort=${resolved.reasoningEffort ?? "-"}, mode=${resolved.mode}, segments=${doc.segments.length})`,
+    );
 
     const provider = new OllamaCorrectionProvider({
+      providerId: resolved.providerId,
       baseUrl: resolved.baseUrl,
       model: resolved.model,
+      reasoningEffort: resolved.reasoningEffort,
+      thinkingMode: resolved.thinkingMode,
       invokeTauri,
       isCancelled: () => !isCurrentAutoCorrectionRun(correctionRunId, generation, doc),
     });
@@ -4328,6 +4502,7 @@ export async function runAsrAutoCorrection(
 
     if (contextLoadResult.status !== "success") {
       console.warn("自動LLM補正中断:", contextLoadResult.message);
+      appendAppLog("error", "LLM補正", `コンテキスト読込失敗 (${contextLoadResult.status}): ${contextLoadResult.message}`);
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.textContent = contextLoadResult.status === "dictionary_syntax_error"
           ? "辞書ファイルの形式に問題があります (手動確認要)"
@@ -4379,6 +4554,7 @@ export async function runAsrAutoCorrection(
         correctionRunId,
       };
       const totalProps = Array.from(proposals.values()).reduce((sum, list) => sum + list.length, 0);
+      appendAppLog("info", "LLM補正", `自動補正が完了しました (補正候補 ${totalProps}件)`);
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.textContent = totalProps > 0 ? `補正候補 (${totalProps}件) を生成しました` : `補正候補はありませんでした (0件)`;
         badgeEl.style.display = "inline-block";
@@ -4388,6 +4564,7 @@ export async function runAsrAutoCorrection(
   } catch (err) {
     if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
       console.warn("自動LLM補正中にエラーが発生しました (ASR結果は保持されます):", err);
+      appendAppLog("error", "LLM補正", "自動LLM補正に失敗しました", err);
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.textContent = "LLM補正に失敗しました (手動実行可)";
         badgeEl.style.display = "inline-block";
@@ -4421,17 +4598,14 @@ function displayTranscriptionResult(result: TranscriptionResult): void {
     textArea.value = result.txtContent;
   }
   const savedFilesEl = document.getElementById("savedFilesInfo");
-  if (savedFilesEl && result.savedFiles.length > 0) {
-    const dir = result.savedFiles[0].path.replace(/[\\/][^\\/]+$/, "");
-    const list = result.savedFiles.map((f) => `・${f.fileName}`).join("\n");
-    const skippedNotice =
-      result.skippedFormats && result.skippedFormats.length > 0
-        ? `\n未出力（タイムスタンプ情報なし）: ${result.skippedFormats.map((f) => f.toUpperCase()).join(", ")}`
-        : "";
-    savedFilesEl.textContent = `保存済み:\n${list}\n保存先: ${dir}${skippedNotice}`;
-    savedFilesEl.style.display = "";
-  } else if (savedFilesEl) {
-    savedFilesEl.style.display = "none";
+  if (savedFilesEl) {
+    if (result.skippedFormats && result.skippedFormats.length > 0) {
+      savedFilesEl.textContent = `未出力（タイムスタンプ情報なし）: ${result.skippedFormats.map((f) => f.toUpperCase()).join(", ")}`;
+      savedFilesEl.style.display = "";
+    } else {
+      savedFilesEl.textContent = "";
+      savedFilesEl.style.display = "none";
+    }
   }
 
   const openEditorBtn = document.getElementById("openEditorBtn");
@@ -4440,27 +4614,92 @@ function displayTranscriptionResult(result: TranscriptionResult): void {
   }
 }
 
-function bindBrowseOutputPath(): void {
-  const btn = document.getElementById("browseOutputPathBtn");
-  if (!btn) return;
-  btn.addEventListener("click", async () => {
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const folder = await open({ directory: true, multiple: false });
-      if (folder) {
-        const input = document.getElementById("outputPathInput") as HTMLInputElement | null;
-        if (input) input.value = folder;
-        void invokeTauri("save_output_path", { path: folder }).catch((e: unknown) => {
-          console.error("save_output_path error:", e);
-        });
-      }
-    } catch (e) {
-      console.error("browseOutputPath error:", e);
-    }
+function buildCurrentOutputBaseNameResult(mediaFileName: string) {
+  const customBaseName =
+    (document.getElementById("outputFileNameInput") as HTMLInputElement | null)?.value ?? "";
+  const includeDate =
+    (document.getElementById("outputFileNameIncludeDateCheckbox") as HTMLInputElement | null)?.checked ?? false;
+  const includeEngine =
+    (document.getElementById("outputFileNameIncludeEngineCheckbox") as HTMLInputElement | null)?.checked ?? false;
+  const includeMode =
+    (document.getElementById("outputFileNameIncludeModeCheckbox") as HTMLInputElement | null)?.checked ?? false;
+  const selectedMode =
+    (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
+  const selectedEngine =
+    (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
+  const correctionEnabled =
+    (document.getElementById("correctionEnabledCheckbox") as HTMLInputElement | null)?.checked ?? false;
+  const correctionMode = normalizeCorrectionModeValue(
+    (document.getElementById("correctionModeSelect") as HTMLSelectElement | null)?.value,
+  );
+  return buildOutputBaseName({
+    customBaseName,
+    mediaFileName,
+    includeDate,
+    includeEngine,
+    includeMode,
+    engine: selectedEngine || selectedMode,
+    correctionEnabled,
+    correctionMode,
   });
 }
 
+function updateOutputFileNameDisplay(): void {
+  const mediaFileName = selectedFilePath
+    ? (selectedFilePath.split(/[\\/]/).pop() ?? selectedFilePath)
+    : "";
+  const selectedMode =
+    (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
+  const selectedEngine =
+    (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
+  const correctionEnabled =
+    (document.getElementById("correctionEnabledCheckbox") as HTMLInputElement | null)?.checked ?? false;
+  const correctionMode = normalizeCorrectionModeValue(
+    (document.getElementById("correctionModeSelect") as HTMLSelectElement | null)?.value,
+  );
+  setOutputPreviewContext({
+    mediaFileName,
+    engine: selectedEngine || selectedMode,
+    correctionEnabled,
+    correctionMode,
+  });
+  syncAllOutputSettingsPanels();
+}
+
+function bindBrowseOutputPath(): void {
+  bindOutputSettingsPanel({
+    idPrefix: "",
+    invokeTauri,
+  });
+  updateOutputFileNameDisplay();
+}
+
 function bindResultButtons(): void {
+  document.getElementById("copyAppLogBtn")?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const logText = getAppLogText();
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(logText);
+    }
+    const btn = document.getElementById("copyAppLogBtn");
+    if (btn) {
+      const prev = btn.textContent;
+      btn.textContent = "コピー済み";
+      setTimeout(() => {
+        if (btn.textContent === "コピー済み") {
+          btn.textContent = prev;
+        }
+      }, 1500);
+    }
+  });
+  document.getElementById("clearAppLogBtn")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    clearAppLog();
+  });
+  syncAppLogUi();
+
   document.getElementById("copyResultBtn")?.addEventListener("click", async () => {
     const textArea = document.getElementById("resultText") as HTMLTextAreaElement | null;
     if (textArea) {

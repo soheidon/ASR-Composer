@@ -16,6 +16,11 @@ export interface SavedAppSettings {
   speaker_diarization: boolean;
   num_speakers: string;
   output_path: string;
+  output_file_name?: string;
+  output_file_name_template?: string;
+  output_file_name_include_date?: boolean;
+  output_file_name_include_engine?: boolean;
+  output_file_name_include_mode?: boolean;
   correction_enabled?: boolean;
   correction_provider?: string;
   correction_model?: string;
@@ -43,11 +48,19 @@ export interface SavedCorrectionSettings {
   multi_asr_anchor_index?: number;
 }
 
+export type SupportedCorrectionProviderId =
+  | "ollama"
+  | `api:${string}`
+  | "cli:antigravity"
+  | "cli:codex";
+
 export interface ResolvedCorrectionProvider {
-  providerId: "ollama";
+  providerId: SupportedCorrectionProviderId;
   baseUrl: string;
   model: string;
   mode: CorrectionMode;
+  reasoningEffort?: string;
+  thinkingMode?: string;
   useDictionary: boolean;
   useBackground: boolean;
 }
@@ -77,28 +90,52 @@ export async function resolveCorrectionProviderDetailed(
     return { status: "unconfigured" };
   }
 
-  const providerId = settings?.correction_provider?.trim() || "ollama";
-  if (providerId !== "ollama") {
-    console.warn(`Unsupported correction_provider: "${providerId}". Only "ollama" is currently supported.`);
-    return { status: "unsupported_provider", providerId };
+  const rawProviderId = settings?.correction_provider?.trim() || "ollama";
+  let providerId: SupportedCorrectionProviderId;
+  if (
+    rawProviderId === "ollama" ||
+    rawProviderId === "cli:antigravity" ||
+    rawProviderId === "cli:codex"
+  ) {
+    providerId = rawProviderId;
+  } else if (rawProviderId.startsWith("api:") && rawProviderId.slice(4).trim().length > 0) {
+    providerId = `api:${rawProviderId.slice(4).trim()}`;
+  } else {
+    console.warn(`Unsupported correction_provider: "${rawProviderId}".`);
+    return { status: "unsupported_provider", providerId: rawProviderId };
   }
 
-  const ollama = settings?.providers?.["ollama"];
-  let baseUrl = "http://localhost:11434";
-  if (ollama?.base_url && ollama.base_url.trim().length > 0) {
-    baseUrl = ollama.base_url.trim();
+  const storageKey = providerId.startsWith("api:") ? providerId.slice(4) : providerId;
+  const providerSettings = settings?.providers?.[storageKey];
+
+  let baseUrl = "";
+  if (providerId === "ollama") {
+    baseUrl =
+      providerSettings?.base_url && providerSettings.base_url.trim().length > 0
+        ? providerSettings.base_url.trim()
+        : "http://localhost:11434";
+  } else if (providerId.startsWith("api:")) {
+    baseUrl = providerSettings?.base_url?.trim() || "";
   }
 
   // 1. correction_model 優先
   let selectedModel = settings?.correction_model?.trim() || "";
-  // 2. 空なら Ollama default_model フォールバック
-  if (!selectedModel && ollama?.default_model && ollama.default_model.trim().length > 0) {
-    selectedModel = ollama.default_model.trim();
+  // 2. 空なら各プロバイダーの default_model フォールバック（ollama / api:*）
+  if (
+    !selectedModel &&
+    (providerId === "ollama" || providerId.startsWith("api:")) &&
+    providerSettings?.default_model &&
+    providerSettings.default_model.trim().length > 0
+  ) {
+    selectedModel = providerSettings.default_model.trim();
   }
 
   if (!selectedModel) {
     return { status: "unconfigured" };
   }
+
+  const reasoningEffort = providerSettings?.options?.reasoning_effort?.trim() || undefined;
+  const thinkingMode = providerSettings?.options?.thinking_mode?.trim() || undefined;
 
   // 3. correction_mode の解決（無効値・旧設定は "standard" にフォールバック）
   let mode: CorrectionMode = DEFAULT_CORRECTION_MODE;
@@ -115,10 +152,12 @@ export async function resolveCorrectionProviderDetailed(
   return {
     status: "ready",
     provider: {
-      providerId: "ollama",
+      providerId,
       baseUrl,
       model: selectedModel,
       mode,
+      reasoningEffort,
+      thinkingMode,
       useDictionary: settings?.correction_use_dictionary !== false,
       useBackground: settings?.correction_use_background !== false,
     },

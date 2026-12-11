@@ -2,9 +2,11 @@ import {
   type CorrectionProposal,
   type CorrectionProvider,
   type CorrectionRequest,
+  type CorrectionCompareHint,
   type CorrectionDictionaryEntry,
   type CorrectionContext,
   type CorrectionMode,
+  type CorrectionAdjustmentDirection,
   DEFAULT_CORRECTION_MODE,
   type CorrectionProgressCallback,
   createCorrectionProgress,
@@ -17,6 +19,8 @@ import type { TranscriptSegment } from "./transcript";
 export const CHUNK_SIZE = 15;
 export const CONTEXT_BEFORE = 2;
 export const CONTEXT_AFTER = 2;
+export const CONTEXT_BEFORE_SEGMENT = 5;
+export const CONTEXT_AFTER_SEGMENT = 5;
 
 /**
  * Ollama Structured Outputs (JSON Schema)
@@ -58,9 +62,11 @@ export const OLLAMA_PROPOSAL_SCHEMA = {
 };
 
 /**
- * 補正モードおよびグローバル安全ポリシーに基づくシステムプロンプトを構築する（Pure Function）。
+ * 5段階修正幅に応じた補正モードディレクティブを返す（1エンジン・2エンジン比較共通）。
  */
-export function buildSystemPrompt(mode: CorrectionMode = DEFAULT_CORRECTION_MODE): string {
+export function buildCorrectionModeDirective(
+  mode: CorrectionMode = DEFAULT_CORRECTION_MODE,
+): string {
   const modeDirectives: Record<CorrectionMode, string> = {
     minimal: `【補正モード: 最小修正 (minimal)】
 - 目的: 原文の構造・口語性を完全に維持し、ASRとしての明白な誤認識・固有名詞・専門用語・辞書合致語句のみを最小限修正します。
@@ -88,12 +94,38 @@ export function buildSystemPrompt(mode: CorrectionMode = DEFAULT_CORRECTION_MODE
 - 禁止: 新事実の生成、要約、発話外の内容補完、専門的推論による加筆、敬体/常体の全面変換。`,
   };
 
-  const directive = modeDirectives[mode] || modeDirectives.standard;
+  return modeDirectives[mode] || modeDirectives.standard;
+}
+
+/**
+ * 補正モードおよびグローバル安全ポリシーに基づくシステムプロンプトを構築する（Pure Function）。
+ */
+export function buildSystemPrompt(
+  mode: CorrectionMode = DEFAULT_CORRECTION_MODE,
+  adjustmentDirection?: CorrectionAdjustmentDirection,
+): string {
+  const directive = buildCorrectionModeDirective(mode);
+
+  const contextGuidance =
+    "【参照コンテキスト（前・後）】は同じ会話の連続した前後最大5件の発話です。前後の話題・指示語・同音異義語・話者の流れを必ず読み取った上で対象セグメントを補正してください（ただし提案出力は対象セグメントのみ）。";
+
+  const directionDirective =
+    adjustmentDirection === "stronger"
+      ? `\n\n【個別再補正方針: 強め補正 (stronger)】
+- ${contextGuidance}
+- 現在の正本文は1次補正で文脈に反する誤変換になっている可能性があるため、各行に付記された [原文]・[比較（他エンジン候補）]・【参照コンテキスト（前・後）】の会話の流れを必ず照合してください。
+- 対象セグメントの前後文脈・用語辞書・背景情報を最大限に活用し、見落とされた同音異義語・専門用語・助詞脱落・会話の流れとして不自然な言い回しをより踏み込んで精査・補正してください（Global Safety Rules の捏造・要約・数値改変禁止は厳格遵守）。`
+      : adjustmentDirection === "gentler"
+        ? `\n\n【個別再補正方針: 控えめ補正 (gentler)】
+- ${contextGuidance}
+- 現在の正本文が1次補正で文脈に反する誤変換になっている場合は、[原文]・[比較（他エンジン候補）]・【参照コンテキスト（前・後）】を照合して自然な元の表現または適切な候補へ戻してください。
+- 補正のしすぎを避け、対象セグメントの口語性・元の言い回しを極力維持してください。明白なASR誤認識・固有名詞のみを最小限に補正し、言い換えや不要な整形は行わないでください。`
+        : "";
 
   return `あなたは音声認識（ASR）誤認識補正エンジンです。
 【対象セグメント (Target Segments)】のテキストに含まれる音声認識の誤りを補正してください。
 
-${directive}
+${directive}${directionDirective}
 
 【Global Safety Rules（全モード共通・厳格遵守）】
 1. 発話内容の忠実維持: 発話に存在しない新事実・情報・推測を追加しないでください（創作・捏造・ハルシネーションの厳禁）。
@@ -122,6 +154,32 @@ ${directive}
  */
 export const OLLAMA_CORRECTION_SYSTEM_PROMPT = buildSystemPrompt("standard");
 
+function formatPromptSegmentLine(
+  seg: TranscriptSegment,
+  compareHints?: Record<string, CorrectionCompareHint>,
+): string {
+  const speaker = seg.speaker ? ` [${seg.speaker}]` : "";
+  const extras: string[] = [];
+  if (seg.originalText && seg.originalText !== seg.text) {
+    extras.push(`原文: ${seg.originalText}`);
+  }
+  const hint = compareHints?.[seg.id];
+  if (hint) {
+    const compareParts: string[] = [];
+    if (hint.engine1Text) {
+      compareParts.push(`${hint.engine1Label || "エンジン1"}: ${hint.engine1Text}`);
+    }
+    if (hint.engine2Text) {
+      compareParts.push(`${hint.engine2Label || "エンジン2"}: ${hint.engine2Text}`);
+    }
+    if (compareParts.length > 0) {
+      extras.push(`比較: ${compareParts.join(" / ")}`);
+    }
+  }
+  const suffix = extras.length > 0 ? ` (${extras.join(" | ")})` : "";
+  return `- (ID: ${seg.id})${speaker} ${seg.text}${suffix}`;
+}
+
 /**
  * チャンク単位のユーザープロンプトを構築する
  */
@@ -130,7 +188,8 @@ export function buildChunkUserPrompt(
   contextBefore: TranscriptSegment[],
   contextAfter: TranscriptSegment[],
   dictionary?: CorrectionDictionaryEntry[],
-  context?: CorrectionContext
+  context?: CorrectionContext,
+  compareHints?: Record<string, CorrectionCompareHint>,
 ): string {
   const parts: string[] = [];
 
@@ -159,24 +218,21 @@ export function buildChunkUserPrompt(
   if (contextBefore.length > 0) {
     parts.push("【参照コンテキスト（前・補正対象外）】");
     for (const seg of contextBefore) {
-      const speaker = seg.speaker ? ` [${seg.speaker}]` : "";
-      parts.push(`- (ID: ${seg.id})${speaker} ${seg.text}`);
+      parts.push(formatPromptSegmentLine(seg, compareHints));
     }
     parts.push("");
   }
 
   parts.push("【対象セグメント（補正対象）】");
   for (const seg of targetSegments) {
-    const speaker = seg.speaker ? ` [${seg.speaker}]` : "";
-    parts.push(`- (ID: ${seg.id})${speaker} ${seg.text}`);
+    parts.push(formatPromptSegmentLine(seg, compareHints));
   }
   parts.push("");
 
   if (contextAfter.length > 0) {
     parts.push("【参照コンテキスト（後・補正対象外）】");
     for (const seg of contextAfter) {
-      const speaker = seg.speaker ? ` [${seg.speaker}]` : "";
-      parts.push(`- (ID: ${seg.id})${speaker} ${seg.text}`);
+      parts.push(formatPromptSegmentLine(seg, compareHints));
     }
     parts.push("");
   }
@@ -189,8 +245,11 @@ export const DEFAULT_NUM_PREDICT = 1024;
 export type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
 export interface OllamaCorrectionProviderConfig {
+  providerId?: string;
   baseUrl?: string;
   model?: string;
+  reasoningEffort?: string;
+  thinkingMode?: string;
   timeoutSecs?: number;
   numPredict?: number;
   think?: boolean;
@@ -200,8 +259,11 @@ export interface OllamaCorrectionProviderConfig {
 }
 
 export class OllamaCorrectionProvider implements CorrectionProvider {
+  private providerId: string;
   private baseUrl: string;
   private model: string;
+  private reasoningEffort?: string;
+  private thinkingMode?: string;
   private timeoutSecs: number;
   private numPredict: number;
   private think: boolean;
@@ -210,8 +272,11 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
   private isCancelledFn?: () => boolean;
 
   constructor(config: OllamaCorrectionProviderConfig = {}) {
+    this.providerId = config.providerId || "ollama";
     this.baseUrl = config.baseUrl || "http://localhost:11434";
     this.model = config.model || "qwen2.5:7b";
+    this.reasoningEffort = config.reasoningEffort;
+    this.thinkingMode = config.thinkingMode;
     this.timeoutSecs = config.timeoutSecs || 120;
     this.numPredict = config.numPredict ?? DEFAULT_NUM_PREDICT;
     this.think = config.think ?? false;
@@ -246,13 +311,70 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
       return [];
     }
 
-    const totalChunks = Math.ceil(segments.length / CHUNK_SIZE);
-    let completedSegments = 0;
     const allProposals: CorrectionProposal[] = [];
     const allSegmentsMap = new Map(segments.map((s) => [s.id, s]));
 
     const mode = request.mode ?? DEFAULT_CORRECTION_MODE;
-    const systemPrompt = buildSystemPrompt(mode);
+    const systemPrompt = buildSystemPrompt(mode, request.adjustmentDirection);
+
+    interface ChunkPlan {
+      targetSegments: TranscriptSegment[];
+      contextBefore: TranscriptSegment[];
+      contextAfter: TranscriptSegment[];
+      segmentStart: number;
+      segmentEnd: number;
+    }
+
+    const chunks: ChunkPlan[] = [];
+    if (request.targetSegmentIds !== undefined) {
+      const requestedSet = new Set(request.targetSegmentIds);
+      const matchedIndices: number[] = [];
+      for (let i = 0; i < segments.length; i++) {
+        if (requestedSet.has(segments[i].id)) {
+          matchedIndices.push(i);
+        }
+      }
+      if (matchedIndices.length === 0) {
+        return [];
+      }
+      const firstIdx = matchedIndices[0];
+      const lastIdx = matchedIndices[matchedIndices.length - 1];
+      const matchedSet = new Set(matchedIndices);
+      const targetSegments = matchedIndices.map((idx) => segments[idx]);
+      const contextBefore = segments
+        .slice(Math.max(0, firstIdx - CONTEXT_BEFORE_SEGMENT), firstIdx)
+        .filter((_, offset) => {
+          const origIdx = Math.max(0, firstIdx - CONTEXT_BEFORE_SEGMENT) + offset;
+          return !matchedSet.has(origIdx);
+        });
+      const contextAfter = segments
+        .slice(lastIdx + 1, Math.min(segments.length, lastIdx + 1 + CONTEXT_AFTER_SEGMENT))
+        .filter((_, offset) => !matchedSet.has(lastIdx + 1 + offset));
+      chunks.push({
+        targetSegments,
+        contextBefore,
+        contextAfter,
+        segmentStart: firstIdx + 1,
+        segmentEnd: lastIdx + 1,
+      });
+    } else {
+      const totalChunks = Math.ceil(segments.length / CHUNK_SIZE);
+      for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+        const targetStart = chunkIdx * CHUNK_SIZE;
+        const targetEnd = Math.min((chunkIdx + 1) * CHUNK_SIZE, segments.length);
+        chunks.push({
+          targetSegments: segments.slice(targetStart, targetEnd),
+          contextBefore: segments.slice(Math.max(0, targetStart - CONTEXT_BEFORE), targetStart),
+          contextAfter: segments.slice(targetEnd, Math.min(segments.length, targetEnd + CONTEXT_AFTER)),
+          segmentStart: targetStart + 1,
+          segmentEnd: targetEnd,
+        });
+      }
+    }
+
+    const totalChunks = chunks.length;
+    const totalTargetSegments = chunks.reduce((sum, c) => sum + c.targetSegments.length, 0);
+    let completedSegments = 0;
 
     for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
       // チャンク送信前のキャンセル確認
@@ -260,9 +382,8 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
         break;
       }
 
-      const targetStart = chunkIdx * CHUNK_SIZE;
-      const targetEnd = Math.min((chunkIdx + 1) * CHUNK_SIZE, segments.length);
-      const targetSegments = segments.slice(targetStart, targetEnd);
+      const plan = chunks[chunkIdx];
+      const { targetSegments, contextBefore, contextAfter, segmentStart, segmentEnd } = plan;
 
       // バッチ送信前の進捗通知 (phase: 'running', percentageは前バッチまでの完了率)
       if (onProgress && !this.isCancelledFn?.()) {
@@ -273,18 +394,12 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
             completedChunks: chunkIdx,
             totalChunks,
             completedSegments,
-            totalSegments: segments.length,
-            segmentStart: targetStart + 1, // 1-based index (targetSegmentsのみ)
-            segmentEnd: targetEnd,         // 1-based index (targetSegmentsのみ)
+            totalSegments: totalTargetSegments,
+            segmentStart,
+            segmentEnd,
           })
         );
       }
-
-      const contextBeforeStart = Math.max(0, targetStart - CONTEXT_BEFORE);
-      const contextBefore = segments.slice(contextBeforeStart, targetStart);
-
-      const contextAfterEnd = Math.min(segments.length, targetEnd + CONTEXT_AFTER);
-      const contextAfter = segments.slice(targetEnd, contextAfterEnd);
 
       const allowedTargetIds = new Set(targetSegments.map((s) => s.id));
 
@@ -293,7 +408,8 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
         contextBefore,
         contextAfter,
         request.dictionary,
-        request.context
+        request.context,
+        request.compareHints,
       );
 
       const messages = [
@@ -301,20 +417,34 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
         { role: "user", content: userPrompt },
       ];
 
-      const rawResponse = await this.callTauri<unknown>("call_ollama_chat", {
-        input: {
-          baseUrl: this.baseUrl,
-          model: this.model,
-          messages,
-          format: OLLAMA_PROPOSAL_SCHEMA,
-          options: {
-            temperature: 0,
-            num_predict: this.numPredict,
-          },
-          think: this.think,
-          timeoutSecs: this.timeoutSecs,
-        },
-      });
+      const rawResponse =
+        this.providerId === "ollama"
+          ? await this.callTauri<unknown>("call_ollama_chat", {
+              input: {
+                baseUrl: this.baseUrl,
+                model: this.model,
+                messages,
+                format: OLLAMA_PROPOSAL_SCHEMA,
+                options: {
+                  temperature: 0,
+                  num_predict: this.numPredict,
+                },
+                think: this.think,
+                timeoutSecs: this.timeoutSecs,
+              },
+            })
+          : await this.callTauri<unknown>("call_correction_llm", {
+              input: {
+                providerId: this.providerId,
+                model: this.model,
+                baseUrl: this.baseUrl || undefined,
+                reasoningEffort: this.reasoningEffort,
+                thinkingMode: this.thinkingMode,
+                messages,
+                jsonSchema: OLLAMA_PROPOSAL_SCHEMA,
+                timeoutSecs: this.timeoutSecs,
+              },
+            });
 
       // チャンク受信後のキャンセル確認
       if (this.isCancelledFn?.()) {
@@ -339,7 +469,9 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
           promptEvalCount = respObj.prompt_eval_count;
         }
 
-        if ("message" in respObj) {
+        if ("content" in respObj && typeof respObj.content === "string") {
+          contentStr = respObj.content;
+        } else if ("message" in respObj) {
           const msg = (respObj as { message?: { content?: unknown } }).message;
           if (typeof msg?.content === "string") {
             contentStr = msg.content;
@@ -416,9 +548,9 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
             completedChunks: chunkIdx + 1,
             totalChunks,
             completedSegments,
-            totalSegments: segments.length,
-            segmentStart: targetStart + 1,
-            segmentEnd: targetEnd,
+            totalSegments: totalTargetSegments,
+            segmentStart,
+            segmentEnd,
           })
         );
       }

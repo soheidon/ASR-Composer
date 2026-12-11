@@ -1377,4 +1377,63 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
     // 依然として既存の Staging が保持されている
     expect(getPendingCorrectionResultForTest()?.proposals.get(doc.segments[0].id)![0].id).toBe("prop-existing");
   });
+
+  it.each(["cli:antigravity", "cli:codex", "api:openai", "api:anthropic"] as const)(
+    "自動補正が %s 設定時にスキップされず call_correction_llm 経由で実行される",
+    async (providerId) => {
+      const doc = createDoc("auto-non-ollama", "きょうはテストです");
+      setLastTranscriptionDocumentForTest(doc);
+      setAsrGenerationForTest(1);
+      const storageKey = providerId.startsWith("api:") ? providerId.slice(4) : providerId;
+
+      const mockInvoke = vi.fn().mockImplementation(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return createMockSettings({
+            correction_enabled: true,
+            correction_provider: providerId,
+            correction_model: "test-model",
+            providers: {
+              [storageKey]: {
+                base_url: providerId.startsWith("api:") ? "https://example.invalid" : undefined,
+                options: { reasoning_effort: "medium" },
+              },
+            },
+          });
+        }
+        if (cmd === "read_correction_context_files") {
+          return { dictionary_content: null, background_content: null };
+        }
+        if (cmd === "call_correction_llm") {
+          return {
+            content: JSON.stringify({
+              proposals: [
+                {
+                  segmentId: doc.segments[0].id,
+                  originalText: doc.segments[0].text,
+                  correctedText: "今日はテストです",
+                  evidence: [{ type: "context" }],
+                  explanation: "漢字変換",
+                },
+              ],
+            }),
+          };
+        }
+        throw new Error(`Unhandled: ${cmd}`);
+      });
+      setTauriInvokeForTest(mockInvoke);
+
+      await runAsrAutoCorrection("job-non-ollama", doc, 1);
+
+      expect(mockInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({
+          providerId,
+          model: "test-model",
+          reasoningEffort: "medium",
+        }),
+      });
+      expect(getPendingCorrectionResultForTest()?.proposals.get(doc.segments[0].id)?.[0]?.correctedText).toBe(
+        "今日はテストです",
+      );
+    },
+  );
 });

@@ -1,8 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   buildCompareCorrectionInput,
   validateCompareCorrectionBatchOutput,
   runCompareCorrection,
+  OllamaCompareCorrectionProvider,
   type CompareCorrectionItem,
   type CompareCorrectionProvider,
 } from "./compare-correction";
@@ -238,5 +239,186 @@ describe("compare-correction.ts", () => {
       expect(runResult.finalDocument.segments[1].start).toBe(0.75);
       expect(runResult.finalDocument.segments[1].end).toBe(1.25);
     }
+  });
+
+  it("OllamaCompareCorrectionProvider が cli:antigravity / api:openai 指定時に call_correction_llm を呼び出す", async () => {
+    const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+    for (const providerId of ["cli:antigravity", "api:openai"]) {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        content: JSON.stringify({
+          corrections: [{ segmentId: "gword-1", correctedText: "今日" }],
+        }),
+      });
+      const provider = new OllamaCompareCorrectionProvider({
+        providerId,
+        baseUrl: "",
+        model: "test-model",
+        reasoningEffort: "high",
+        invokeTauri: mockInvoke as any,
+      });
+
+      const out = await provider.correctBatch({
+        anchorEngineId: "e1",
+        partnerEngineId: "e2",
+        targets: [
+          {
+            segmentId: "gword-1",
+            start: 0,
+            end: 1,
+            speaker: "S1",
+            anchorEngineId: "e1",
+            anchorText: "きょう",
+            partnerCandidates: [],
+          },
+        ],
+        unalignedPartnerSegments: [],
+      });
+
+      expect(mockInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({
+          providerId,
+          model: "test-model",
+          reasoningEffort: "high",
+        }),
+      });
+      expect(out).toEqual([{ segmentId: "gword-1", correctedText: "今日" }]);
+    }
+  });
+
+  describe("Feature 20: mode directive, homophone context guidance, and batch contextBefore/contextAfter", () => {
+    it("includes buildCorrectionModeDirective and homophone context correction instruction in system prompt", async () => {
+      let capturedMessages: Array<{ role: string; content: string }> = [];
+      const mockInvoke = vi.fn(async (_cmd: string, args: any) => {
+        capturedMessages = args.input.messages;
+        return {
+          content: JSON.stringify({
+            corrections: [{ segmentId: "s1", correctedText: "私、廃人のようなんだけど" }],
+          }),
+        };
+      });
+
+      const provider = new OllamaCompareCorrectionProvider({
+        providerId: "cli:codex",
+        baseUrl: "",
+        model: "gpt-6-luna",
+        invokeTauri: mockInvoke as any,
+      });
+
+      await provider.correctBatch({
+        anchorEngineId: "local:kotoba-whisper",
+        partnerEngineId: "local:reazonspeech",
+        mode: "standard",
+        targets: [
+          {
+            segmentId: "s1",
+            start: 0,
+            end: 2,
+            speaker: "SPEAKER_00",
+            anchorEngineId: "local:kotoba-whisper",
+            anchorText: "私敗人のようなんだけど",
+            partnerCandidates: [
+              {
+                engineId: "local:reazonspeech",
+                segmentId: "p1",
+                start: 0,
+                end: 2,
+                text: "私俳人のようなんだけど",
+              },
+            ],
+          },
+        ],
+        contextBefore: [],
+        contextAfter: [],
+        unalignedPartnerSegments: [],
+      });
+
+      const sysMsg = capturedMessages.find((m) => m.role === "system")?.content ?? "";
+      expect(sysMsg).toContain("【補正モード: 標準 (standard)】");
+      expect(sysMsg).toContain("同音異義語");
+      expect(sysMsg).toContain("contextBefore / contextAfter");
+    });
+
+    it("runCompareCorrection passes contextBefore/contextAfter (max 5) and partnerWholeTextWithoutTiming across batches", async () => {
+      const segs = Array.from({ length: 12 }, (_, idx) => ({
+        id: `s${idx + 1}`,
+        start: idx * 2,
+        end: idx * 2 + 1.5,
+        speaker: "SPEAKER_00",
+        originalSpeaker: "SPEAKER_00",
+        text: `発話${idx + 1}`,
+        originalText: `発話${idx + 1}`,
+        sourceEngine: "kotoba-whisper",
+        sourceSegmentId: null,
+        sourceRunId: "r1",
+        status: "raw" as const,
+      }));
+      const doc1 = {
+        schemaVersion: 1 as const,
+        mediaPath: "C:/test.wav",
+        mediaFileName: "test.wav",
+        createdAt: "2026-12-11T00:00:00Z",
+        updatedAt: "2026-12-11T00:00:00Z",
+        language: "ja",
+        sourceEngine: "kotoba-whisper",
+        sourceRunId: "r1",
+        segments: segs,
+      };
+      const doc2 = {
+        ...doc1,
+        sourceEngine: "reazonspeech",
+        segments: [],
+        transcriptTextWithoutTiming: "相手全体テキスト",
+      };
+      const session: any = {
+        sessionId: "sess-f20",
+        mediaPath: "C:/test.wav",
+        mediaFileName: "test.wav",
+        expectedDurationSec: 30,
+        anchorEngineId: "e1",
+        createdAt: "2026-12-11T00:00:00Z",
+        results: {
+          e1: { engineId: "e1", displayName: "E1", durationSec: 30, completedAt: "2026-12-11T00:00:00Z", timingGranularity: "segment", document: doc1 },
+          e2: { engineId: "e2", displayName: "E2", durationSec: 30, completedAt: "2026-12-11T00:00:00Z", timingGranularity: "whole_audio", document: doc2 },
+        },
+      };
+      const alignment: any = {
+        sessionId: "sess-f20",
+        anchorEngineId: "e1",
+        groups: segs.map((s) => ({ anchorSegment: s, candidates: [] })),
+        unalignedSources: [],
+        warnings: [],
+      };
+
+      const batchRequests: any[] = [];
+      const mockProvider = {
+        correctBatch: vi.fn(async (req: any) => {
+          batchRequests.push(req);
+          return req.targets.map((t: any) => ({ segmentId: t.segmentId, correctedText: t.anchorText }));
+        }),
+      };
+
+      await runCompareCorrection({
+        session,
+        alignment,
+        anchorEngineId: "e1",
+        partnerEngineId: "e2",
+        provider: mockProvider,
+        chunkSize: 5,
+      });
+
+      expect(batchRequests).toHaveLength(3);
+      // Batch 0: items 0..4 -> before=[], after=5..9 (5 items)
+      expect(batchRequests[0].contextBefore).toHaveLength(0);
+      expect(batchRequests[0].contextAfter.map((x: any) => x.segmentId)).toEqual(["s6", "s7", "s8", "s9", "s10"]);
+      expect(batchRequests[0].partnerWholeTextWithoutTiming).toBe("相手全体テキスト");
+      // Batch 1: items 5..9 -> before=0..4 (5 items), after=10..11 (2 items)
+      expect(batchRequests[1].contextBefore.map((x: any) => x.segmentId)).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+      expect(batchRequests[1].contextAfter.map((x: any) => x.segmentId)).toEqual(["s11", "s12"]);
+      expect(batchRequests[1].partnerWholeTextWithoutTiming).toBe("相手全体テキスト");
+      // Batch 2: items 10..11 -> before=5..9 (5 items), after=[]
+      expect(batchRequests[2].contextBefore.map((x: any) => x.segmentId)).toEqual(["s6", "s7", "s8", "s9", "s10"]);
+      expect(batchRequests[2].contextAfter).toHaveLength(0);
+      expect(batchRequests[2].partnerWholeTextWithoutTiming).toBe("相手全体テキスト");
+    });
   });
 });

@@ -64,7 +64,12 @@ export function isDocumentDirty(
   for (let i = 0; i < current.segments.length; i++) {
     const cur = current.segments[i];
     const base = baseline.segments[i];
-    if (cur.speaker !== base.speaker || cur.text !== base.text) {
+    if (
+      cur.speaker !== base.speaker ||
+      cur.text !== base.text ||
+      cur.start !== base.start ||
+      cur.end !== base.end
+    ) {
       return true;
     }
   }

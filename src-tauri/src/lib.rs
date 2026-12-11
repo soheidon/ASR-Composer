@@ -1,4 +1,5 @@
 pub mod cli_tools;
+pub mod correction_llm;
 pub mod google_cloud;
 pub mod google_oauth;
 #[cfg(test)]
@@ -95,6 +96,14 @@ pub struct AppSettings {
     pub num_speakers: String, // "auto" or numeric string like "2"
     #[serde(default)]
     pub output_path: String, // last selected output folder path
+    #[serde(default, alias = "output_file_name_template")]
+    pub output_file_name: String, // optional custom output base filename (no extension)
+    #[serde(default)]
+    pub output_file_name_include_date: bool,
+    #[serde(default)]
+    pub output_file_name_include_engine: bool,
+    #[serde(default)]
+    pub output_file_name_include_mode: bool,
     #[serde(default)]
     pub correction_enabled: bool,
     #[serde(default = "default_correction_provider")]
@@ -133,6 +142,10 @@ impl Default for AppSettings {
             speaker_diarization: true,
             num_speakers: "auto".to_string(),
             output_path: String::new(),
+            output_file_name: String::new(),
+            output_file_name_include_date: false,
+            output_file_name_include_engine: false,
+            output_file_name_include_mode: false,
             correction_enabled: false,
             correction_provider: "ollama".to_string(),
             correction_model: String::new(),
@@ -184,7 +197,7 @@ fn settings_path(app: &tauri::AppHandle) -> PathBuf {
     dir.join("settings.json")
 }
 
-fn load_settings(app: &tauri::AppHandle) -> AppSettings {
+pub(crate) fn load_settings(app: &tauri::AppHandle) -> AppSettings {
     let path = settings_path(app);
     if path.exists() {
         let data = fs::read_to_string(&path).unwrap_or_default();
@@ -391,6 +404,24 @@ fn save_output_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let settings_path = settings_path(&app);
     let mut settings = load_settings(&app);
     settings.output_path = path;
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(&settings_path, json).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_output_file_name_settings(
+    app: tauri::AppHandle,
+    custom_name: String,
+    include_date: bool,
+    include_engine: bool,
+    include_mode: bool,
+) -> Result<(), String> {
+    let settings_path = settings_path(&app);
+    let mut settings = load_settings(&app);
+    settings.output_file_name = custom_name;
+    settings.output_file_name_include_date = include_date;
+    settings.output_file_name_include_engine = include_engine;
+    settings.output_file_name_include_mode = include_mode;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(&settings_path, json).map_err(|e| e.to_string())
 }
@@ -2266,6 +2297,8 @@ async fn local_asr_transcribe(
     output_formats: Vec<String>,
     engine: Option<String>,
     save_to_disk: Option<bool>,
+    output_file_name: Option<String>,
+    allow_overwrite: Option<bool>,
 ) -> Result<TranscriptionResult, String> {
     // 1. Job ID validation
     validate_job_id(&job_id)?;
@@ -2369,26 +2402,25 @@ async fn local_asr_transcribe(
             let mut copy_errors: Vec<String> = Vec::new();
 
             if let Some(ref s_dir) = prepared.save_dir {
-                for fmt in &output_formats {
-                    let ext = fmt.as_str();
-                    let src_name = format!("{}.{ext}", prepared.output_stem);
-                    let src_path = prepared.output_dir.join(&src_name);
-                    if !src_path.exists() {
-                        copy_errors.push(format!("{}: 一時ファイルが見つかりません", src_name));
-                        continue;
-                    }
-                    let dest_path = s_dir.join(&src_name);
-                    match fs::copy(&src_path, &dest_path) {
-                        Ok(_) => {
-                            saved_files.push(SavedOutputFile {
-                                format: ext.to_string(),
-                                path: dest_path.to_string_lossy().to_string(),
-                                file_name: src_name,
-                            });
+                let dest_stem = match output_file_name.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => validate_output_base_name(raw)?,
+                    _ => prepared.output_stem.clone(),
+                };
+                match save_local_asr_outputs(
+                    &prepared.output_dir,
+                    &prepared.output_stem,
+                    s_dir,
+                    &dest_stem,
+                    &output_formats,
+                    &job_id,
+                    allow_overwrite.unwrap_or(true),
+                ) {
+                    Ok(files) => saved_files = files,
+                    Err(e) => {
+                        if e.starts_with("OUTPUT_FILE_CONFLICT:") {
+                            return Err(e);
                         }
-                        Err(e) => {
-                            copy_errors.push(format!("{}: コピーエラー: {}", src_name, e));
-                        }
+                        copy_errors.push(e);
                     }
                 }
             }
@@ -2583,6 +2615,258 @@ fn remove_output_file(path: String) -> Result<(), String> {
     }
 }
 
+const OUTPUT_BASE_NAME_MAX_LEN: usize = 120;
+
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn validate_output_base_name(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("出力ファイル名が空です。".to_string());
+    }
+    if raw.ends_with('.') || raw.ends_with(' ') {
+        return Err("出力ファイル名の末尾にドット（.）や空白は使用できません。".to_string());
+    }
+    let value = raw.trim_start();
+    if value == "." || value == ".." {
+        return Err("出力ファイル名に '.' または '..' は使用できません。".to_string());
+    }
+    if value.contains('/') || value.contains('\\') || value.contains("..") {
+        return Err("出力ファイル名にパス区切り文字（/ \\）や '..' は使用できません。".to_string());
+    }
+    if value.chars().any(|c| {
+        matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) <= 0x1F
+    }) {
+        return Err(
+            "出力ファイル名に使用できない文字（: * ? \" < > | や制御文字）が含まれています。"
+                .to_string(),
+        );
+    }
+    if value.chars().count() > OUTPUT_BASE_NAME_MAX_LEN {
+        return Err(format!(
+            "出力ファイル名は {} 文字以内で指定してください。",
+            OUTPUT_BASE_NAME_MAX_LEN
+        ));
+    }
+    let stem_before_dot = value.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if WINDOWS_RESERVED_DEVICE_NAMES.contains(&stem_before_dot.as_str()) {
+        return Err(format!(
+            "出力ファイル名 '{}' は Windows の予約名のため使用できません。",
+            value
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_single_output_file_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("出力ファイル名が空です。".to_string());
+    }
+    let p = std::path::Path::new(name);
+    let mut components = p.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("不正な出力ファイル名です: {}", name)),
+    }
+}
+
+#[tauri::command]
+fn check_existing_output_files(
+    output_dir: String,
+    file_names: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let dir = resolve_output_dir(output_dir.trim())?;
+    let mut existing = Vec::new();
+    for name in file_names {
+        validate_single_output_file_name(&name)?;
+        if dir.join(&name).exists() {
+            existing.push(name);
+        }
+    }
+    Ok(existing)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NoClobberError {
+    AlreadyExists,
+    Io(String),
+}
+
+fn is_cross_device_or_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // Windows ERROR_NOT_SAME_DEVICE = 17, POSIX EXDEV = 18
+    matches!(err.raw_os_error(), Some(17) | Some(18))
+}
+
+fn persist_file_no_clobber_with_copy<F>(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    force_fallback: bool,
+    mut copy_fn: F,
+) -> Result<(), NoClobberError>
+where
+    F: FnMut(&std::path::Path, &mut fs::File) -> Result<(), String>,
+{
+    if !force_fallback {
+        match fs::hard_link(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(NoClobberError::AlreadyExists);
+            }
+            Err(e) if is_cross_device_or_unsupported(&e) => {
+                // Fall through to atomic create_new fallback
+            }
+            Err(e) => return Err(NoClobberError::Io(e.to_string())),
+        }
+    }
+
+    let mut dst_file = match fs::OpenOptions::new().write(true).create_new(true).open(dest) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(NoClobberError::AlreadyExists);
+        }
+        Err(e) => return Err(NoClobberError::Io(e.to_string())),
+    };
+
+    if let Err(e) = copy_fn(src, &mut dst_file) {
+        drop(dst_file);
+        let _ = fs::remove_file(dest);
+        return Err(NoClobberError::Io(e));
+    }
+    drop(dst_file);
+    Ok(())
+}
+
+fn persist_file_no_clobber(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<(), NoClobberError> {
+    persist_file_no_clobber_with_copy(src, dest, false, |s, dst| {
+        use std::io::Write;
+        let mut src_file = fs::File::open(s).map_err(|e| e.to_string())?;
+        std::io::copy(&mut src_file, dst).map_err(|e| e.to_string())?;
+        dst.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+fn save_local_asr_outputs(
+    src_dir: &std::path::Path,
+    src_stem: &str,
+    dest_dir: &std::path::Path,
+    dest_stem: &str,
+    output_formats: &[String],
+    job_id: &str,
+    allow_overwrite: bool,
+) -> Result<Vec<SavedOutputFile>, String> {
+    let mut plan: Vec<(String, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, String)> =
+        Vec::new();
+    let mut missing_errors: Vec<String> = Vec::new();
+
+    for fmt in output_formats {
+        let ext = fmt.as_str();
+        let src_name = format!("{src_stem}.{ext}");
+        let src_path = src_dir.join(&src_name);
+        if !src_path.exists() {
+            missing_errors.push(format!("{src_name}: 一時ファイルが見つかりません"));
+            continue;
+        }
+        let dest_name = format!("{dest_stem}.{ext}");
+        let dest_path = dest_dir.join(&dest_name);
+        let temp_path = dest_dir.join(format!("{dest_name}.tmp-{job_id}"));
+        plan.push((ext.to_string(), src_path, temp_path, dest_path, dest_name));
+    }
+
+    if !missing_errors.is_empty() {
+        return Err(missing_errors.join("\n"));
+    }
+
+    if !allow_overwrite {
+        let conflicts: Vec<String> = plan
+            .iter()
+            .filter(|(_, _, _, dest_path, _)| dest_path.exists())
+            .map(|(_, _, _, _, dest_name)| dest_name.clone())
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(format!("OUTPUT_FILE_CONFLICT:{}", conflicts.join(", ")));
+        }
+    }
+
+    let mut staged_temps: Vec<std::path::PathBuf> = Vec::new();
+    for (_, src_path, temp_path, _, dest_name) in &plan {
+        if let Err(e) = fs::copy(src_path, temp_path) {
+            for t in &staged_temps {
+                let _ = fs::remove_file(t);
+            }
+            let _ = fs::remove_file(temp_path);
+            return Err(format!("{dest_name}: コピーエラー: {e}"));
+        }
+        staged_temps.push(temp_path.clone());
+    }
+
+    let mut saved_files: Vec<SavedOutputFile> = Vec::new();
+    if !allow_overwrite {
+        let mut created_dests: Vec<std::path::PathBuf> = Vec::new();
+        for (idx, (ext, _, temp_path, dest_path, dest_name)) in plan.iter().enumerate() {
+            match persist_file_no_clobber(temp_path, dest_path) {
+                Ok(()) => {
+                    created_dests.push(dest_path.clone());
+                    if let Err(e) = fs::remove_file(temp_path) {
+                        eprintln!("一時出力ファイルの削除に失敗（成果物は確定済み）: {}: {}", temp_path.display(), e);
+                    }
+                    saved_files.push(SavedOutputFile {
+                        format: ext.clone(),
+                        path: dest_path.to_string_lossy().to_string(),
+                        file_name: dest_name.clone(),
+                    });
+                }
+                Err(err) => {
+                    for created in &created_dests {
+                        let _ = fs::remove_file(created);
+                    }
+                    for (_, _, rem_temp, _, _) in &plan[idx..] {
+                        let _ = fs::remove_file(rem_temp);
+                    }
+                    return match err {
+                        NoClobberError::AlreadyExists => {
+                            Err(format!("OUTPUT_FILE_CONFLICT:{dest_name}"))
+                        }
+                        NoClobberError::Io(msg) => Err(format!("{dest_name}: 保存エラー: {msg}")),
+                    };
+                }
+            }
+        }
+        return Ok(saved_files);
+    }
+
+    let mut copy_errors: Vec<String> = Vec::new();
+    for (ext, _, temp_path, dest_path, dest_name) in &plan {
+        match transcript::replace_file_atomic(temp_path, dest_path) {
+            Ok(()) => {
+                saved_files.push(SavedOutputFile {
+                    format: ext.clone(),
+                    path: dest_path.to_string_lossy().to_string(),
+                    file_name: dest_name.clone(),
+                });
+            }
+            Err(e) => {
+                let _ = fs::remove_file(temp_path);
+                copy_errors.push(format!("{dest_name}: コピーエラー: {e}"));
+            }
+        }
+    }
+
+    if !copy_errors.is_empty() {
+        return Err(copy_errors.join("\n"));
+    }
+    Ok(saved_files)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StagedOutputFileInput {
@@ -2591,7 +2875,11 @@ struct StagedOutputFileInput {
 }
 
 #[tauri::command]
-fn commit_staged_output_files(files: Vec<StagedOutputFileInput>) -> Result<(), String> {
+fn commit_staged_output_files(
+    files: Vec<StagedOutputFileInput>,
+    allow_overwrite: Option<bool>,
+) -> Result<(), String> {
+    let allow = allow_overwrite.unwrap_or(true);
     let file_name = |p: &str| -> String {
         std::path::Path::new(p)
             .file_name()
@@ -2599,6 +2887,53 @@ fn commit_staged_output_files(files: Vec<StagedOutputFileInput>) -> Result<(), S
             .unwrap_or(p)
             .to_string()
     };
+
+    if !allow {
+        let conflicts: Vec<String> = files
+            .iter()
+            .filter(|item| std::path::Path::new(&item.final_path).exists())
+            .map(|item| file_name(&item.final_path))
+            .collect();
+        if !conflicts.is_empty() {
+            for item in &files {
+                let _ = fs::remove_file(&item.temp_path);
+            }
+            return Err(format!("OUTPUT_FILE_CONFLICT:{}", conflicts.join(", ")));
+        }
+
+        let mut created_dests: Vec<std::path::PathBuf> = Vec::new();
+        for (idx, item) in files.iter().enumerate() {
+            let src = std::path::Path::new(&item.temp_path);
+            let dest = std::path::Path::new(&item.final_path);
+            match persist_file_no_clobber(src, dest) {
+                Ok(()) => {
+                    created_dests.push(dest.to_path_buf());
+                    if let Err(e) = fs::remove_file(src) {
+                        eprintln!("一時出力ファイルの削除に失敗（成果物は確定済み）: {}: {}", src.display(), e);
+                    }
+                }
+                Err(err) => {
+                    for created in &created_dests {
+                        let _ = fs::remove_file(created);
+                    }
+                    for rem in &files[idx..] {
+                        let _ = fs::remove_file(&rem.temp_path);
+                    }
+                    let failed_name = file_name(&item.final_path);
+                    return match err {
+                        NoClobberError::AlreadyExists => {
+                            Err(format!("OUTPUT_FILE_CONFLICT:{failed_name}"))
+                        }
+                        NoClobberError::Io(e) => Err(format!(
+                            "出力ファイルの確定に失敗しました（既存ファイルは変更されていません）: {failed_name} ({e})"
+                        )),
+                    };
+                }
+            }
+        }
+        return Ok(());
+    }
+
     for (idx, item) in files.iter().enumerate() {
         let src = std::path::Path::new(&item.temp_path);
         let dest = std::path::Path::new(&item.final_path);
@@ -2764,12 +3099,12 @@ fn provider_defaults(provider_id: &str) -> Option<ProviderDefaults> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedProviderConfig {
-    env_name: String,
-    base_url: String,
+pub(crate) struct ResolvedProviderConfig {
+    pub(crate) env_name: String,
+    pub(crate) base_url: String,
 }
 
-fn resolve_provider_config(
+pub(crate) fn resolve_provider_config(
     provider_id: &str,
     saved: Option<&ProviderSettings>,
 ) -> Result<ResolvedProviderConfig, FetchModelsError> {
@@ -2800,7 +3135,7 @@ fn resolve_provider_config(
     Ok(ResolvedProviderConfig { env_name, base_url })
 }
 
-fn classify_http_error(status: reqwest::StatusCode, body: &str) -> FetchModelsError {
+pub(crate) fn classify_http_error(status: reqwest::StatusCode, body: &str) -> FetchModelsError {
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         FetchModelsError {
             kind: FetchErrorKind::AuthError,
@@ -3221,6 +3556,12 @@ pub struct CallOllamaChatInput {
 async fn call_ollama_chat(
     input: CallOllamaChatInput,
 ) -> Result<serde_json::Value, FetchModelsError> {
+    call_ollama_chat_inner(input).await
+}
+
+pub(crate) async fn call_ollama_chat_inner(
+    input: CallOllamaChatInput,
+) -> Result<serde_json::Value, FetchModelsError> {
     let url = build_ollama_endpoint(&input.base_url, "api/chat")?;
 
     let timeout_secs = input.timeout_secs.unwrap_or(120);
@@ -3290,16 +3631,24 @@ async fn call_ollama_chat(
     Ok(json)
 }
 
-fn is_anthropic_provider(provider_id: &str) -> bool {
+#[tauri::command]
+async fn call_correction_llm(
+    app: tauri::AppHandle,
+    input: correction_llm::CallCorrectionLlmInput,
+) -> Result<correction_llm::CallCorrectionLlmResponse, FetchModelsError> {
+    correction_llm::call_correction_llm_impl(Some(&app), input).await
+}
+
+pub(crate) fn is_anthropic_provider(provider_id: &str) -> bool {
     matches!(provider_id, "anthropic")
 }
 
-enum TokenLimitField {
+pub(crate) enum TokenLimitField {
     MaxTokens,
     MaxCompletionTokens,
 }
 
-fn openai_token_limit_field(provider_id: &str, model: &str) -> TokenLimitField {
+pub(crate) fn openai_token_limit_field(provider_id: &str, model: &str) -> TokenLimitField {
     // OpenAI公式は max_completion_tokens を使用
     if provider_id == "openai" || provider_id == "openai_audio" {
         return TokenLimitField::MaxCompletionTokens;
@@ -6118,11 +6467,13 @@ pub fn run() {
             save_provider_secret,
             save_asr_selection,
             save_output_path,
+            save_output_file_name_settings,
             save_correction_settings,
             save_multi_asr_settings,
             fetch_models,
             test_connection_ollama,
             call_ollama_chat,
+            call_correction_llm,
             test_llm_connection,
             get_env_var,
             google_auth_get_status,
@@ -6153,6 +6504,7 @@ pub fn run() {
             local_asr_transcribe,
             cancel_transcription,
             resolve_output_directory,
+            check_existing_output_files,
             save_text_file,
             remove_output_file,
             commit_staged_output_files,
@@ -6181,7 +6533,8 @@ pub fn run() {
             test_dsh_api_connection,
             get_antigravity_cli_status,
             check_antigravity_cli_latest_version,
-            update_antigravity_cli
+            update_antigravity_cli,
+            get_audio_duration_secs
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -6304,6 +6657,228 @@ async fn check_antigravity_cli_latest_version(
 #[tauri::command]
 async fn update_antigravity_cli() -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
     cli_tools::update_antigravity_cli().await
+}
+
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+
+/// WAV (RIFF/WAVE) ヘッダーとチャンクを解析して再生時間（秒）を返す。
+/// - `Ok(Some(secs))`: 確定した再生時間
+/// - `Ok(None)`: `ffprobe` フォールバック対象（非 `.wav` の非 RIFF、`.wav` の `RF64/WAVE`、`header_byte_rate == 0` の非 PCM 圧縮形式）
+/// - `Err(msg)`: 不正・破損した WAV
+fn parse_wav_duration_secs_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    is_wav_ext: bool,
+) -> Result<Option<f64>, String> {
+    let invalid = || "無効なWAVファイルです".to_string();
+
+    let stream_len = reader.seek(std::io::SeekFrom::End(0)).map_err(|_| invalid())?;
+    reader.seek(std::io::SeekFrom::Start(0)).map_err(|_| invalid())?;
+
+    if stream_len < 12 {
+        return if is_wav_ext { Err(invalid()) } else { Ok(None) };
+    }
+
+    let mut header = [0u8; 12];
+    if reader.read_exact(&mut header).is_err() {
+        return if is_wav_ext { Err(invalid()) } else { Ok(None) };
+    }
+
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        if is_wav_ext && &header[0..4] == b"RF64" && &header[8..12] == b"WAVE" {
+            return Ok(None);
+        }
+        return if is_wav_ext { Err(invalid()) } else { Ok(None) };
+    }
+
+    let riff_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+    if riff_size < 4 {
+        return Err(invalid());
+    }
+    let riff_end = 8u64.checked_add(riff_size).ok_or_else(&invalid)?;
+    if riff_end > stream_len {
+        return Err(invalid());
+    }
+
+    struct WavFmt {
+        audio_format: u16,
+        channels: u16,
+        sample_rate: u32,
+        header_byte_rate: u32,
+        bits_per_sample: u16,
+        subformat: Option<[u8; 16]>,
+    }
+
+    let mut fmt_info: Option<WavFmt> = None;
+    let mut data_size: Option<u64> = None;
+    let mut pos: u64 = 12;
+
+    while pos < riff_end {
+        let hdr_end = pos.checked_add(8).ok_or_else(&invalid)?;
+        if hdr_end > riff_end {
+            return Err(invalid());
+        }
+        let mut chunk_hdr = [0u8; 8];
+        reader.read_exact(&mut chunk_hdr).map_err(|_| invalid())?;
+
+        let chunk_size = u32::from_le_bytes([
+            chunk_hdr[4],
+            chunk_hdr[5],
+            chunk_hdr[6],
+            chunk_hdr[7],
+        ]) as u64;
+        let payload_end = hdr_end.checked_add(chunk_size).ok_or_else(&invalid)?;
+        let pad = chunk_size % 2;
+        let next_pos = payload_end.checked_add(pad).ok_or_else(&invalid)?;
+        if payload_end > riff_end || next_pos > riff_end {
+            return Err(invalid());
+        }
+
+        if &chunk_hdr[0..4] == b"fmt " {
+            if chunk_size < 16 {
+                return Err(invalid());
+            }
+            let read_len = std::cmp::min(chunk_size as usize, 40);
+            let mut fmt_buf = vec![0u8; read_len];
+            reader.read_exact(&mut fmt_buf).map_err(|_| invalid())?;
+
+            let audio_format = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+            let channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+            let sample_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+            let header_byte_rate =
+                u32::from_le_bytes([fmt_buf[8], fmt_buf[9], fmt_buf[10], fmt_buf[11]]);
+            let bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+
+            let subformat = if audio_format == 0xFFFE {
+                if chunk_size < 40 {
+                    return Err(invalid());
+                }
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(&fmt_buf[24..40]);
+                Some(guid)
+            } else {
+                None
+            };
+
+            fmt_info = Some(WavFmt {
+                audio_format,
+                channels,
+                sample_rate,
+                header_byte_rate,
+                bits_per_sample,
+                subformat,
+            });
+        } else if &chunk_hdr[0..4] == b"data" {
+            data_size = Some(chunk_size);
+        }
+
+        reader
+            .seek(std::io::SeekFrom::Start(next_pos))
+            .map_err(|_| invalid())?;
+        pos = next_pos;
+    }
+
+    let fmt = fmt_info.ok_or_else(&invalid)?;
+    let data_bytes = data_size.ok_or_else(&invalid)?;
+    if data_bytes == 0 {
+        return Err(invalid());
+    }
+
+    let is_pcm_or_float = fmt.audio_format == 1
+        || fmt.audio_format == 3
+        || (fmt.audio_format == 0xFFFE
+            && matches!(
+                fmt.subformat,
+                Some(guid)
+                    if guid == KSDATAFORMAT_SUBTYPE_PCM
+                        || guid == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            ));
+
+    if is_pcm_or_float {
+        if fmt.channels == 0
+            || fmt.sample_rate == 0
+            || fmt.bits_per_sample == 0
+            || fmt.bits_per_sample % 8 != 0
+        {
+            return Err(invalid());
+        }
+        let computed_byte_rate = (fmt.sample_rate as u64)
+            .checked_mul(fmt.channels as u64)
+            .and_then(|v| v.checked_mul((fmt.bits_per_sample / 8) as u64))
+            .ok_or_else(&invalid)?;
+        if computed_byte_rate == 0
+            || (fmt.header_byte_rate != 0 && fmt.header_byte_rate as u64 != computed_byte_rate)
+        {
+            return Err(invalid());
+        }
+        let duration = data_bytes as f64 / computed_byte_rate as f64;
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(invalid());
+        }
+        Ok(Some(duration))
+    } else if fmt.header_byte_rate > 0 {
+        let duration = data_bytes as f64 / fmt.header_byte_rate as f64;
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(invalid());
+        }
+        Ok(Some(duration))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn get_audio_duration_secs(file_path: String) -> Result<f64, String> {
+    let path = std::path::Path::new(&file_path);
+    if !path.exists() || !path.is_file() {
+        return Err("音声ファイルが見つかりません".to_string());
+    }
+    let is_wav_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false);
+
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("音声ファイルを開けませんでした: {e}"))?;
+    if let Some(duration) = parse_wav_duration_secs_from_reader(&mut file, is_wav_ext)? {
+        return Ok(duration);
+    }
+
+    let output = new_hidden_tokio_command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            &file_path,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("ffprobeの実行に失敗しました: {e}"))?;
+
+    if !output.status.success() {
+        return Err("音声ファイルの再生時間を取得できませんでした".to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let duration = stdout
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "音声ファイルの再生時間を取得できませんでした".to_string())?;
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err("音声ファイルの再生時間を取得できませんでした".to_string());
+    }
+    Ok(duration)
 }
 
 #[cfg(test)]
@@ -11814,20 +12389,23 @@ mod tests {
         std::fs::create_dir_all(json_final.join("blocker")).unwrap();
         std::fs::write(&asrc_tmp, "{}").unwrap();
 
-        let err = commit_staged_output_files(vec![
-            StagedOutputFileInput {
-                temp_path: txt_tmp.to_string_lossy().to_string(),
-                final_path: txt_final.to_string_lossy().to_string(),
-            },
-            StagedOutputFileInput {
-                temp_path: json_tmp.to_string_lossy().to_string(),
-                final_path: json_final.to_string_lossy().to_string(),
-            },
-            StagedOutputFileInput {
-                temp_path: asrc_tmp.to_string_lossy().to_string(),
-                final_path: asrc_final.to_string_lossy().to_string(),
-            },
-        ])
+        let err = commit_staged_output_files(
+            vec![
+                StagedOutputFileInput {
+                    temp_path: txt_tmp.to_string_lossy().to_string(),
+                    final_path: txt_final.to_string_lossy().to_string(),
+                },
+                StagedOutputFileInput {
+                    temp_path: json_tmp.to_string_lossy().to_string(),
+                    final_path: json_final.to_string_lossy().to_string(),
+                },
+                StagedOutputFileInput {
+                    temp_path: asrc_tmp.to_string_lossy().to_string(),
+                    final_path: asrc_final.to_string_lossy().to_string(),
+                },
+            ],
+            None,
+        )
         .unwrap_err();
 
         assert!(err.contains("確定済み: sample.txt"));
@@ -11839,6 +12417,329 @@ mod tests {
         assert!(!asrc_final.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_output_base_name_contract() {
+        assert_eq!(
+            validate_output_base_name("dialogue01_part01_20261211-133642").unwrap(),
+            "dialogue01_part01_20261211-133642"
+        );
+        let exact_120 = "あ".repeat(120);
+        assert_eq!(validate_output_base_name(&exact_120).unwrap(), exact_120);
+        assert!(validate_output_base_name(&"あ".repeat(121)).is_err());
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\x00b",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "nul",
+            "COM1.txt",
+            "lpt9",
+        ] {
+            assert!(
+                validate_output_base_name(bad).is_err(),
+                "expected error for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_existing_output_files_and_traversal_rejection() {
+        let dir = std::env::temp_dir().join(format!("asrc_check_exist_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.txt"), "hello").unwrap();
+
+        let found = check_existing_output_files(
+            dir.to_string_lossy().to_string(),
+            vec!["clip.txt".to_string(), "clip.json".to_string()],
+        )
+        .unwrap();
+        assert_eq!(found, vec!["clip.txt".to_string()]);
+
+        let err = check_existing_output_files(
+            dir.to_string_lossy().to_string(),
+            vec!["../outside.txt".to_string()],
+        );
+        assert!(err.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_persist_file_no_clobber_protects_existing_and_cleans_fallback_failure() {
+        let dir = std::env::temp_dir().join(format!("asrc_noclobber_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Existing file must fail with AlreadyExists and remain completely untouched
+        let src = dir.join("src.tmp");
+        let dest = dir.join("dest.txt");
+        std::fs::write(&src, "new content").unwrap();
+        std::fs::write(&dest, "original content").unwrap();
+
+        let res = persist_file_no_clobber(&src, &dest);
+        assert_eq!(res, Err(NoClobberError::AlreadyExists));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original content");
+
+        // 2. Fallback create_new copy/flush failure must delete incomplete dest
+        let dest2 = dir.join("dest2.txt");
+        let res2 = persist_file_no_clobber_with_copy(&src, &dest2, true, |_s, f| {
+            use std::io::Write;
+            f.write_all(b"partial").unwrap();
+            Err("simulated disk full".to_string())
+        });
+        assert!(matches!(res2, Err(NoClobberError::Io(_))));
+        assert!(!dest2.exists(), "partial destination must be removed on copy/flush failure");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commit_staged_output_files_no_clobber_rolls_back_and_protects_existing() {
+        let dir = std::env::temp_dir().join(format!("asrc_commit_nc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let txt_tmp = dir.join("clip.txt.tmp-1");
+        let txt_final = dir.join("clip.txt");
+        let json_tmp = dir.join("clip.json.tmp-1");
+        let json_final = dir.join("clip.json");
+
+        std::fs::write(&txt_tmp, "new txt").unwrap();
+        std::fs::write(&json_tmp, "new json").unwrap();
+        std::fs::write(&json_final, "existing json").unwrap();
+
+        let err = commit_staged_output_files(
+            vec![
+                StagedOutputFileInput {
+                    temp_path: txt_tmp.to_string_lossy().to_string(),
+                    final_path: txt_final.to_string_lossy().to_string(),
+                },
+                StagedOutputFileInput {
+                    temp_path: json_tmp.to_string_lossy().to_string(),
+                    final_path: json_final.to_string_lossy().to_string(),
+                },
+            ],
+            Some(false),
+        )
+        .unwrap_err();
+
+        assert!(err.starts_with("OUTPUT_FILE_CONFLICT:"));
+        assert!(err.contains("clip.json"));
+        assert!(!txt_final.exists(), "first file must not be written on conflict");
+        assert_eq!(std::fs::read_to_string(&json_final).unwrap(), "existing json");
+        assert!(!txt_tmp.exists());
+        assert!(!json_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_local_asr_outputs_custom_stem_no_clobber_and_overwrite() {
+        let dir = std::env::temp_dir().join(format!("asrc_local_save_{}", uuid::Uuid::new_v4()));
+        let src_dir = dir.join("work");
+        let dest_dir = dir.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        std::fs::write(src_dir.join("audio.txt"), "transcribed text").unwrap();
+        std::fs::write(src_dir.join("audio.vtt"), "WEBVTT\n").unwrap();
+        std::fs::write(dest_dir.join("custom_01.vtt"), "old vtt").unwrap();
+
+        let formats = vec!["txt".to_string(), "vtt".to_string()];
+
+        // 1. allow_overwrite = false -> conflict, 0 files written, old vtt untouched
+        let err = save_local_asr_outputs(
+            &src_dir,
+            "audio",
+            &dest_dir,
+            "custom_01",
+            &formats,
+            "job-1",
+            false,
+        )
+        .err()
+        .expect("expected OUTPUT_FILE_CONFLICT error");
+        assert!(err.starts_with("OUTPUT_FILE_CONFLICT:"));
+        assert!(!dest_dir.join("custom_01.txt").exists());
+        assert_eq!(std::fs::read_to_string(dest_dir.join("custom_01.vtt")).unwrap(), "old vtt");
+
+        // 2. allow_overwrite = true -> replaces atomically with custom stem
+        let saved = save_local_asr_outputs(
+            &src_dir,
+            "audio",
+            &dest_dir,
+            "custom_01",
+            &formats,
+            "job-2",
+            true,
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].file_name, "custom_01.txt");
+        assert_eq!(saved[1].file_name, "custom_01.vtt");
+        assert_eq!(std::fs::read_to_string(dest_dir.join("custom_01.txt")).unwrap(), "transcribed text");
+        assert_eq!(std::fs::read_to_string(dest_dir.join("custom_01.vtt")).unwrap(), "WEBVTT\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_app_settings_output_file_name_defaults_alias_and_handler_registration() {
+        let parsed: AppSettings = serde_json::from_str(r#"{"providers":{}}"#).unwrap();
+        assert_eq!(parsed.output_file_name, "");
+        assert!(!parsed.output_file_name_include_date);
+        assert!(!parsed.output_file_name_include_engine);
+        assert!(!parsed.output_file_name_include_mode);
+
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"providers":{},"output_file_name_template":"my_notes"}"#)
+                .unwrap();
+        assert_eq!(legacy.output_file_name, "my_notes");
+
+        let lib_src = include_str!("lib.rs");
+        assert!(lib_src.contains("save_output_file_name_settings,"));
+        assert!(lib_src.contains("check_existing_output_files,"));
+        assert!(lib_src.contains("get_audio_duration_secs"));
+    }
+
+    fn build_test_wav_bytes(
+        audio_format: u16,
+        channels: u16,
+        sample_rate: u32,
+        header_byte_rate: u32,
+        bits_per_sample: u16,
+        data_len: u32,
+        subformat: Option<[u8; 16]>,
+    ) -> Vec<u8> {
+        let mut fmt_chunk = Vec::new();
+        fmt_chunk.extend_from_slice(&audio_format.to_le_bytes());
+        fmt_chunk.extend_from_slice(&channels.to_le_bytes());
+        fmt_chunk.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt_chunk.extend_from_slice(&header_byte_rate.to_le_bytes());
+        let block_align = channels.saturating_mul(bits_per_sample / 8);
+        fmt_chunk.extend_from_slice(&block_align.to_le_bytes());
+        fmt_chunk.extend_from_slice(&bits_per_sample.to_le_bytes());
+        if let Some(guid) = subformat {
+            fmt_chunk.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+            fmt_chunk.extend_from_slice(&bits_per_sample.to_le_bytes()); // wValidBitsPerSample
+            fmt_chunk.extend_from_slice(&0u32.to_le_bytes()); // dwChannelMask
+            fmt_chunk.extend_from_slice(&guid);
+        }
+
+        let fmt_size = fmt_chunk.len() as u32;
+        let data_pad = (data_len % 2) as u32;
+        let riff_size = 4 + 8 + fmt_size + 8 + data_len + data_pad;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&fmt_size.to_le_bytes());
+        buf.extend_from_slice(&fmt_chunk);
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.resize(buf.len() + data_len as usize + data_pad as usize, 0);
+        buf
+    }
+
+    #[test]
+    fn parse_wav_duration_pcm_ieee_and_extensible() {
+        // PCM 16kHz / 16bit / mono / 2.0s => 64000 bytes
+        let pcm = build_test_wav_bytes(1, 1, 16000, 32000, 16, 64000, None);
+        let mut cursor = std::io::Cursor::new(pcm);
+        let dur = parse_wav_duration_secs_from_reader(&mut cursor, true)
+            .unwrap()
+            .unwrap();
+        assert!((dur - 2.0).abs() < 1e-6);
+
+        // IEEE float 48kHz / 32bit / stereo / 1.5s => byte_rate 384000, data 576000
+        let ieee = build_test_wav_bytes(3, 2, 48000, 384000, 32, 576000, None);
+        let mut cursor = std::io::Cursor::new(ieee);
+        let dur = parse_wav_duration_secs_from_reader(&mut cursor, true)
+            .unwrap()
+            .unwrap();
+        assert!((dur - 1.5).abs() < 1e-6);
+
+        // WAVE_FORMAT_EXTENSIBLE with PCM SubFormat GUID
+        let ext_pcm = build_test_wav_bytes(
+            0xFFFE,
+            2,
+            16000,
+            64000,
+            16,
+            64000,
+            Some(KSDATAFORMAT_SUBTYPE_PCM),
+        );
+        let mut cursor = std::io::Cursor::new(ext_pcm);
+        let dur = parse_wav_duration_secs_from_reader(&mut cursor, true)
+            .unwrap()
+            .unwrap();
+        assert!((dur - 1.0).abs() < 1e-6);
+
+        // WAVE_FORMAT_EXTENSIBLE with unknown SubFormat GUID and header_byte_rate == 0 -> Ok(None) fallback
+        let unknown_guid = [0x99u8; 16];
+        let ext_other = build_test_wav_bytes(0xFFFE, 2, 16000, 0, 16, 64000, Some(unknown_guid));
+        let mut cursor = std::io::Cursor::new(ext_other);
+        assert_eq!(parse_wav_duration_secs_from_reader(&mut cursor, true).unwrap(), None);
+    }
+
+    #[test]
+    fn parse_wav_duration_malformed_and_fallback_boundaries() {
+        // Non-RIFF with .wav extension -> Err (no ffprobe fallback)
+        let mut cursor = std::io::Cursor::new(b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00".to_vec());
+        assert!(parse_wav_duration_secs_from_reader(&mut cursor, true).is_err());
+
+        // Non-RIFF with non-.wav extension -> Ok(None) (ffprobe fallback)
+        let mut cursor = std::io::Cursor::new(b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00".to_vec());
+        assert_eq!(parse_wav_duration_secs_from_reader(&mut cursor, false).unwrap(), None);
+
+        // RF64/WAVE with .wav extension -> Ok(None) (ffprobe fallback)
+        let mut cursor = std::io::Cursor::new(b"RF64\xff\xff\xff\xffWAVE".to_vec());
+        assert_eq!(parse_wav_duration_secs_from_reader(&mut cursor, true).unwrap(), None);
+
+        // Mismatched header_byte_rate -> Err
+        let bad_rate = build_test_wav_bytes(1, 1, 16000, 99999, 16, 32000, None);
+        let mut cursor = std::io::Cursor::new(bad_rate);
+        assert!(parse_wav_duration_secs_from_reader(&mut cursor, true).is_err());
+
+        // Truncated chunk / overflow beyond RIFF end -> Err
+        let mut truncated = build_test_wav_bytes(1, 1, 16000, 32000, 16, 32000, None);
+        truncated.truncate(truncated.len() - 10);
+        let mut cursor = std::io::Cursor::new(truncated);
+        assert!(parse_wav_duration_secs_from_reader(&mut cursor, true).is_err());
+
+        // Missing data chunk -> Err
+        let mut no_data = Vec::new();
+        no_data.extend_from_slice(b"RIFF");
+        no_data.extend_from_slice(&28u32.to_le_bytes());
+        no_data.extend_from_slice(b"WAVE");
+        no_data.extend_from_slice(b"fmt ");
+        no_data.extend_from_slice(&16u32.to_le_bytes());
+        no_data.extend_from_slice(&1u16.to_le_bytes());
+        no_data.extend_from_slice(&1u16.to_le_bytes());
+        no_data.extend_from_slice(&16000u32.to_le_bytes());
+        no_data.extend_from_slice(&32000u32.to_le_bytes());
+        no_data.extend_from_slice(&2u16.to_le_bytes());
+        no_data.extend_from_slice(&16u16.to_le_bytes());
+        let mut cursor = std::io::Cursor::new(no_data);
+        assert!(parse_wav_duration_secs_from_reader(&mut cursor, true).is_err());
     }
 }
 

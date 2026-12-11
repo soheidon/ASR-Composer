@@ -17,4 +17,5 @@ __pycache__/
 /stitch-screens/
 /icon/
 /.plan/
+/.sample/
 /oauth-client.dev.json

@@ -15,6 +15,9 @@ import {
   escapeAttr,
   runCorrectionForDocument,
   formatCorrectionProgress,
+  adjustCorrectionMode,
+  type CorrectionAdjustmentDirection,
+  type CorrectionCompareHint,
   type CorrectionProposal,
   type CorrectionProvider,
   type CorrectionDictionaryEntry,
@@ -24,6 +27,21 @@ import {
 import { OllamaCorrectionProvider } from "./ollama-provider";
 import { resolveCorrectionProviderDetailed } from "./correction-settings";
 import { loadCorrectionContext } from "./correction-context";
+import {
+  runContextConsistencyCheck,
+  type ContextCheckIssue,
+  type ContextCheckRequest,
+} from "./context-check";
+import { buildExpectedOutputFileNames, buildOutputBaseName } from "./output-filename";
+import {
+  renderOutputSettingsPanelHtml,
+  bindOutputSettingsPanel,
+  setEditorPreviewContext,
+  getOutputSettingsState,
+  getEffectivePreviewContext,
+  getSelectedOutputFormats,
+  buildFormattedTranscriptOutputs,
+} from "./output-settings-panel";
 
 // Tauri invokeラッパー型
 type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -46,15 +64,51 @@ let currentDoc: TranscriptDocument | null = null;
 let savedBaselineDoc: TranscriptDocument | null = null;
 let currentFilePath: string | null = null;
 let activeProposals = new Map<string, CorrectionProposal[]>();
+let currentCompareContext: EditorCompareContext | null = null;
 let editorDocumentSessionId = 0;
 let correctionRunGeneration = 0;
 let currentActiveRunId = 0;
+
+export interface EditorCompareSegmentRow {
+  engine1Text: string;
+  engine2Text: string;
+  engine1Start?: number;
+  engine1End?: number;
+  engine2Start?: number;
+  engine2End?: number;
+}
+
+export interface EditorCompareUnalignedSegment {
+  engineIndex: 1 | 2;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface EditorCompareContext {
+  engine1Label: string;
+  engine2Label: string;
+  mergedLabel: string;
+  anchorEngineIndex: 1 | 2;
+  rowsBySegmentId: Record<string, EditorCompareSegmentRow>;
+  unalignedPartnerSegments?: EditorCompareUnalignedSegment[];
+  engine1WholeText?: string;
+  engine2WholeText?: string;
+}
+
+export function getEditorCompareContext(): EditorCompareContext | null {
+  return currentCompareContext;
+}
 
 interface CorrectionRunToken {
   isCancelled: boolean;
 }
 let activeCorrectionRun: CorrectionRunToken | null = null;
 let customCorrectionProvider: CorrectionProvider | null = null;
+let customContextCheckRunner:
+  | ((req: ContextCheckRequest) => Promise<ContextCheckIssue[]>)
+  | null = null;
+let proposalSeqCounter = 0;
 
 export function getEditorDocumentSessionId(): number {
   return editorDocumentSessionId;
@@ -68,6 +122,36 @@ export function setCorrectionProviderForTest(provider: CorrectionProvider | null
   customCorrectionProvider = provider;
 }
 
+export function setContextCheckRunnerForTest(
+  runner: ((req: ContextCheckRequest) => Promise<ContextCheckIssue[]>) | null,
+): void {
+  customContextCheckRunner = runner;
+}
+
+export function buildCompareHintsForDocument(
+  doc: TranscriptDocument,
+  compareCtx: EditorCompareContext | null,
+): Record<string, CorrectionCompareHint> | undefined {
+  if (!compareCtx) return undefined;
+  const hints: Record<string, CorrectionCompareHint> = {};
+  let hasAny = false;
+  for (const seg of doc.segments) {
+    const row = compareCtx.rowsBySegmentId[seg.id];
+    if (!row) continue;
+    const e1 = row.engine1Text?.trim() ? row.engine1Text : undefined;
+    const e2 = row.engine2Text?.trim() ? row.engine2Text : undefined;
+    if (!e1 && !e2) continue;
+    hints[seg.id] = {
+      engine1Label: compareCtx.engine1Label,
+      engine1Text: e1,
+      engine2Label: compareCtx.engine2Label,
+      engine2Text: e2,
+    };
+    hasAny = true;
+  }
+  return hasAny ? hints : undefined;
+}
+
 export function cancelActiveCorrectionRunAndResetUi(): void {
   currentActiveRunId = 0;
   if (activeCorrectionRun) {
@@ -75,14 +159,22 @@ export function cancelActiveCorrectionRunAndResetUi(): void {
     activeCorrectionRun = null;
   }
   const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement | null;
-  const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement | null;
   if (btnLlm) {
     btnLlm.disabled = false;
     btnLlm.innerHTML = `<span class="material-symbols-outlined">auto_fix_high</span> LLM補正`;
   }
-  if (btnCancel) {
-    btnCancel.style.display = "none";
+  const btnCtx = document.getElementById("btnEditorContextCheck") as HTMLButtonElement | null;
+  if (btnCtx) {
+    btnCtx.disabled = false;
+    btnCtx.innerHTML = `<span class="material-symbols-outlined">fact_check</span> 文脈チェック`;
   }
+  document.getElementById("btnEditorContextCheckCancel")?.remove();
+  document.querySelectorAll<HTMLButtonElement>(".btn-segment-llm-correct").forEach((btn) => {
+    btn.disabled = false;
+    const dir = btn.dataset.direction === "gentler" ? "gentler" : "stronger";
+    btn.textContent = dir === "gentler" ? "控えめ補正" : "強め補正";
+  });
+  document.querySelectorAll(".btn-segment-llm-cancel").forEach((el) => el.remove());
 }
 
 export function cancelActiveCorrection(): void {
@@ -95,6 +187,7 @@ export function getActiveProposals(): Map<string, CorrectionProposal[]> {
 
 export function clearActiveProposalsForTest(): void {
   activeProposals.clear();
+  updateBulkProposalsBar();
 }
 
 export function setActiveProposalsForTest(proposals: Map<string, CorrectionProposal[]>): void {
@@ -153,11 +246,14 @@ export function discardEditorChanges(): void {
   cancelActiveCorrection();
   if (currentFilePath !== null && savedBaselineDoc !== null) {
     currentDoc = cloneTranscriptDocument(savedBaselineDoc);
+    currentCompareContext = null;
   } else {
     currentDoc = null;
     savedBaselineDoc = null;
     currentFilePath = null;
+    currentCompareContext = null;
   }
+  updateBulkProposalsBar();
 }
 
 /**
@@ -166,11 +262,13 @@ export function discardEditorChanges(): void {
  * filePath が null の場合は新規作成（未保存状態）、
  * filePath がある場合はディスクから読み込まれた保存済み状態とする。
  * initialProposals が渡された場合、新ドキュメントのセグメントに適合する提案のみを atomic に activeProposals へ投入する。
+ * compareContext が渡された場合は 3 カラム比較編集モードとして保持し、未指定時は null へリセットする。
  */
 export function setEditorDocument(
   doc: TranscriptDocument | null,
   filePath: string | null = null,
   initialProposals?: Map<string, CorrectionProposal[]> | null,
+  compareContext?: EditorCompareContext | null,
 ): void {
   if (doc === null) {
     activeProposals.clear();
@@ -179,6 +277,8 @@ export function setEditorDocument(
     currentDoc = null;
     savedBaselineDoc = null;
     currentFilePath = null;
+    currentCompareContext = null;
+    updateBulkProposalsBar();
     return;
   }
 
@@ -205,6 +305,7 @@ export function setEditorDocument(
   currentDoc = newDoc;
   currentFilePath = filePath;
   savedBaselineDoc = newBaseline;
+  currentCompareContext = compareContext ? cloneTranscriptDocument(compareContext) : null;
 }
 
 /**
@@ -214,8 +315,9 @@ export function setEditorDocumentWithProposals(
   doc: TranscriptDocument,
   proposals: Map<string, CorrectionProposal[]>,
   filePath: string | null = null,
+  compareContext?: EditorCompareContext | null,
 ): void {
-  setEditorDocument(doc, filePath, proposals);
+  setEditorDocument(doc, filePath, proposals, compareContext);
 }
 
 /**
@@ -261,8 +363,68 @@ export function renderEditorPage(): string {
     .map((seg, idx) => renderSegmentCard(seg, idx))
     .join("");
 
+  const compareCtx = currentCompareContext;
+  const containerClass = compareCtx ? "editor-container editor-compare-3col" : "editor-container";
+
+  const compareHeaderHtml = compareCtx
+    ? `
+      <div class="editor-compare-header" id="editorCompareHeader">
+        <div class="editor-compare-header-col">${escapeHtml(compareCtx.engine1Label)}</div>
+        <div class="editor-compare-header-col">${escapeHtml(compareCtx.engine2Label)}</div>
+        <div class="editor-compare-header-col editor-compare-header-merged">${escapeHtml(compareCtx.mergedLabel)}</div>
+      </div>
+    `
+    : "";
+
+  const wholeTextHtml =
+    compareCtx &&
+    (compareCtx.engine1WholeText || compareCtx.engine2WholeText || currentDoc.segments.length === 0)
+      ? `
+      <div class="editor-compare-whole-text" id="editorCompareWholeText">
+        <div class="editor-compare-whole-title">全体テキスト参照（時間情報なし）</div>
+        <div class="segment-compare-3col-grid">
+          <div class="segment-compare-col" data-col="engine1">
+            <div class="segment-compare-mobile-label">${escapeHtml(compareCtx.engine1Label)}</div>
+            <div class="segment-compare-source${compareCtx.engine1WholeText ? "" : " is-empty"}">${compareCtx.engine1WholeText ? escapeHtml(compareCtx.engine1WholeText) : "（該当なし）"}</div>
+          </div>
+          <div class="segment-compare-col" data-col="engine2">
+            <div class="segment-compare-mobile-label">${escapeHtml(compareCtx.engine2Label)}</div>
+            <div class="segment-compare-source${compareCtx.engine2WholeText ? "" : " is-empty"}">${compareCtx.engine2WholeText ? escapeHtml(compareCtx.engine2WholeText) : "（該当なし）"}</div>
+          </div>
+          <div class="segment-compare-col segment-compare-merged" data-col="merged">
+            <div class="segment-compare-mobile-label">${escapeHtml(compareCtx.mergedLabel)}</div>
+            <div class="segment-compare-source${currentDoc.transcriptTextWithoutTiming ? "" : " is-empty"}">${currentDoc.transcriptTextWithoutTiming ? escapeHtml(currentDoc.transcriptTextWithoutTiming) : "（セグメントなし）"}</div>
+          </div>
+        </div>
+      </div>
+    `
+      : "";
+
+  const unalignedHtml =
+    compareCtx &&
+    compareCtx.unalignedPartnerSegments &&
+    compareCtx.unalignedPartnerSegments.length > 0
+      ? `
+      <div class="editor-compare-unaligned" id="editorCompareUnaligned">
+        <div class="editor-compare-unaligned-title">時刻未一致の相手エンジン発話（参照用）</div>
+        <div class="editor-compare-unaligned-list">
+          ${compareCtx.unalignedPartnerSegments
+            .map(
+              (u) => `
+              <div class="editor-compare-unaligned-item">
+                <span class="editor-compare-unaligned-meta">エンジン${u.engineIndex} [${formatTimestamp(u.start)} - ${formatTimestamp(u.end)}]</span>
+                <span class="editor-compare-unaligned-text">${escapeHtml(u.text)}</span>
+              </div>
+            `,
+            )
+            .join("")}
+        </div>
+      </div>
+    `
+      : "";
+
   return `
-    <div class="editor-container">
+    <div class="${containerClass}">
       <!-- ツールバー -->
       <div class="editor-header-card">
         <div class="editor-header-left">
@@ -278,17 +440,13 @@ export function renderEditorPage(): string {
           <div class="editor-status-container" id="editorStatusContainer">
             ${dirtyBadge}
           </div>
+          <button class="btn btn-secondary" id="btnEditorContextCheck" type="button" title="会話の流れに照らして不自然な箇所をLLMでチェック">
+            <span class="material-symbols-outlined">fact_check</span>
+            文脈チェック
+          </button>
           <button class="btn btn-secondary" id="btnEditorOpenFile" type="button" title="別の正本ファイルを開く">
             <span class="material-symbols-outlined">folder_open</span>
             開く
-          </button>
-          <button class="btn btn-secondary" id="btnEditorLlmCorrection" type="button" title="ローカルLLM（Ollama）による音声誤認識補正">
-            <span class="material-symbols-outlined">auto_fix_high</span>
-            LLM補正
-          </button>
-          <button class="btn btn-secondary btn-editor-cancel-correction" id="btnEditorCancelCorrection" type="button" title="補正処理をキャンセル" style="display: none;">
-            <span class="material-symbols-outlined">cancel</span>
-            キャンセル
           </button>
           <button class="btn btn-secondary" id="btnEditorSaveAs" type="button" title="名前を付けて保存">
             <span class="material-symbols-outlined">save_as</span>
@@ -301,10 +459,19 @@ export function renderEditorPage(): string {
         </div>
       </div>
 
+      ${renderOutputSettingsPanelHtml({ idPrefix: "editor_", showExportButton: true })}
+
+      ${renderBulkProposalsBarHtml()}
+
+      ${compareHeaderHtml}
+      ${wholeTextHtml}
+
       <!-- セグメントリスト -->
       <div class="editor-segments-list" id="editorSegmentsList">
         ${segmentRows}
       </div>
+
+      ${unalignedHtml}
     </div>
   `;
 }
@@ -398,6 +565,42 @@ export function renderProposalBox(seg: TranscriptSegment): string {
   `;
 }
 
+/**
+ * 事前反映済み補正の履歴（原文 vs 現在テキストの色分け差分 ＋ 原文に戻すボタン）を描画する
+ */
+export function renderCorrectionHistoryBox(seg: TranscriptSegment): string {
+  const proposals = activeProposals.get(seg.id);
+  if ((proposals && proposals.length > 0) || seg.text === seg.originalText) {
+    return "";
+  }
+  const diff = renderSideBySideDiff(seg.originalText, seg.text);
+  return `
+    <div class="correction-history-box" data-segment-id="${escapeAttr(seg.id)}">
+      <div class="correction-history-header">
+        <div class="correction-history-title-wrap">
+          <span class="material-symbols-outlined correction-history-icon">history</span>
+          <span class="correction-history-title">補正履歴</span>
+        </div>
+        <button
+          class="btn btn-sm btn-secondary btn-revert-to-original"
+          type="button"
+          data-segment-id="${escapeAttr(seg.id)}"
+        >原文に戻す</button>
+      </div>
+      <div class="proposal-side-by-side">
+        <div class="proposal-col proposal-col-before">
+          <div class="proposal-col-title">補正前（原文）</div>
+          <div class="proposal-col-text">${diff.originalHtml}</div>
+        </div>
+        <div class="proposal-col proposal-col-after">
+          <div class="proposal-col-title">現在（補正後）</div>
+          <div class="proposal-col-text">${diff.correctedHtml}</div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function refreshSegmentCardProposal(card: HTMLElement, seg: TranscriptSegment): void {
   const container = card.querySelector<HTMLElement>(".segment-proposals-container");
   const newHtml = renderProposalBox(seg);
@@ -412,12 +615,91 @@ function refreshSegmentCardProposal(card: HTMLElement, seg: TranscriptSegment): 
   }
 }
 
+function countTotalActiveProposals(): number {
+  let count = 0;
+  for (const list of activeProposals.values()) {
+    count += list.length;
+  }
+  return count;
+}
+
+function renderBulkProposalsBarInnerHtml(totalCount: number): string {
+  if (totalCount <= 0) return "";
+  return `
+    <span class="editor-bulk-proposals-count" id="editorBulkProposalsCount">未処理の補正候補: ${totalCount}件</span>
+    <div class="editor-bulk-proposals-actions">
+      <button class="btn btn-primary btn-sm" id="btnEditorAcceptAllProposals" type="button">すべて採用</button>
+      <button class="btn btn-secondary btn-sm" id="btnEditorRejectAllProposals" type="button">すべて却下</button>
+    </div>
+  `;
+}
+
+function renderBulkProposalsBarHtml(): string {
+  const totalCount = countTotalActiveProposals();
+  const displayStyle = totalCount > 0 ? "" : "display: none;";
+  return `<div class="editor-bulk-proposals-bar" id="editorBulkProposalsBar" style="${displayStyle}">${renderBulkProposalsBarInnerHtml(totalCount)}</div>`;
+}
+
+function updateBulkProposalsBar(): void {
+  const bar = document.getElementById("editorBulkProposalsBar");
+  if (!bar) return;
+  const totalCount = countTotalActiveProposals();
+  if (totalCount > 0) {
+    bar.innerHTML = renderBulkProposalsBarInnerHtml(totalCount);
+    bar.style.display = "";
+  } else {
+    bar.innerHTML = "";
+    bar.style.display = "none";
+  }
+}
+
+export async function acceptAllProposals(): Promise<void> {
+  if (!currentDoc || activeProposals.size === 0) return;
+  const entries = Array.from(activeProposals.entries()).map(([segId, props]) => [segId, [...props]] as const);
+  let appliedCount = 0;
+  let skippedSegments = 0;
+
+  for (const [, candidates] of entries) {
+    let appliedForSegment = false;
+    for (const prop of candidates) {
+      const res = applyProposal(prop, currentDoc, activeProposals);
+      if (res.ok) {
+        appliedCount++;
+        appliedForSegment = true;
+        break;
+      }
+    }
+    if (!appliedForSegment && candidates.length > 0) {
+      skippedSegments++;
+    }
+  }
+
+  renderSegmentsList();
+  updateDirtyBadge();
+
+  if (skippedSegments > 0) {
+    await showAppDialog({
+      title: "一括採用の結果",
+      message: `${appliedCount}件を採用し、${skippedSegments}件のセグメント（Staleまたは無効な候補）をスキップしました。`,
+      type: "info",
+    });
+  }
+}
+
+export function rejectAllProposals(): void {
+  if (activeProposals.size === 0) return;
+  activeProposals.clear();
+  renderSegmentsList();
+}
+
 export function renderSegmentsList(): void {
   const list = document.getElementById("editorSegmentsList");
-  if (!list || !currentDoc) return;
-  list.innerHTML = currentDoc.segments
-    .map((seg, idx) => renderSegmentCard(seg, idx))
-    .join("");
+  if (list && currentDoc) {
+    list.innerHTML = currentDoc.segments
+      .map((seg, idx) => renderSegmentCard(seg, idx))
+      .join("");
+  }
+  updateBulkProposalsBar();
 }
 
 export function generateMockFixturesForDoc(doc: TranscriptDocument): CorrectionProposal[] {
@@ -541,8 +823,11 @@ export async function runLlmCorrection(): Promise<void> {
       mode = resolved.mode;
 
       provider = new OllamaCorrectionProvider({
+        providerId: resolved.providerId,
         baseUrl: resolved.baseUrl,
         model: resolved.model,
+        reasoningEffort: resolved.reasoningEffort,
+        thinkingMode: resolved.thinkingMode,
         invokeTauri: invokeFn || undefined,
         isCancelled,
       });
@@ -629,11 +914,360 @@ export async function runLlmCorrection(): Promise<void> {
   }
 }
 
+/**
+ * 単一セグメントカードに対して「強め補正」または「控えめ補正」を前後文脈込みで実行する。
+ */
+export async function runSegmentLlmCorrection(
+  segmentId: string,
+  direction: CorrectionAdjustmentDirection = "stronger",
+): Promise<void> {
+  if (!currentDoc || currentDoc.segments.length === 0) return;
+  const targetSeg = currentDoc.segments.find((s) => s.id === segmentId);
+  if (!targetSeg) return;
+  if (currentActiveRunId !== 0) return;
+
+  const runId = ++correctionRunGeneration;
+  const requestSessionId = editorDocumentSessionId;
+  currentActiveRunId = runId;
+
+  const runToken: CorrectionRunToken = { isCancelled: false };
+  activeCorrectionRun = runToken;
+
+  const isCancelled = () =>
+    runId !== currentActiveRunId ||
+    requestSessionId !== editorDocumentSessionId ||
+    runToken.isCancelled;
+
+  // 実行中UI: 全カードの補正ボタンを無効化し、対象カードに「補正中...」＋キャンセルボタンを表示
+  document.querySelectorAll<HTMLButtonElement>(".btn-segment-llm-correct").forEach((btn) => {
+    btn.disabled = true;
+    if (btn.dataset.segmentId === segmentId && btn.dataset.direction === direction) {
+      btn.textContent = "補正中...";
+      if (!btn.parentElement?.querySelector(".btn-segment-llm-cancel")) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-secondary btn-sm btn-segment-llm-cancel";
+        cancelBtn.dataset.segmentId = segmentId;
+        cancelBtn.textContent = "キャンセル";
+        btn.insertAdjacentElement("afterend", cancelBtn);
+      }
+    }
+  });
+
+  try {
+    let provider: CorrectionProvider;
+    let dictionary: CorrectionDictionaryEntry[] | undefined;
+    let context: CorrectionContext | undefined;
+    let adjustedMode: CorrectionMode | undefined;
+
+    if (customCorrectionProvider) {
+      provider = customCorrectionProvider;
+      adjustedMode = adjustCorrectionMode("standard", direction);
+    } else {
+      const resolution = await resolveCorrectionProviderDetailed(invokeFn || invokeTauri);
+      if (isCancelled()) return;
+
+      if (resolution.status === "unsupported_provider") {
+        await showAppDialog({
+          title: "未対応の補正Provider",
+          message: `選択中の補正Provider（${resolution.providerId}）は実行アダプター未対応のため補正を実行できません。`,
+          type: "info",
+        });
+        return;
+      }
+
+      if (resolution.status !== "ready" || !resolution.provider.model) {
+        await showAppDialog({
+          title: "LLMモデル未設定",
+          message: "LLM補正のモデルが選択されていません。設定画面でモデルを選択してください。",
+          type: "info",
+        });
+        return;
+      }
+
+      const resolved = resolution.provider;
+      adjustedMode = adjustCorrectionMode(resolved.mode, direction);
+
+      provider = new OllamaCorrectionProvider({
+        providerId: resolved.providerId,
+        baseUrl: resolved.baseUrl,
+        model: resolved.model,
+        reasoningEffort: resolved.reasoningEffort,
+        thinkingMode: resolved.thinkingMode,
+        invokeTauri: invokeFn || undefined,
+        isCancelled,
+      });
+
+      if (isCancelled()) return;
+
+      const contextRes = await loadCorrectionContext({
+        useDictionary: resolved.useDictionary,
+        useBackground: resolved.useBackground,
+        invokeFn: invokeFn || undefined,
+      });
+
+      if (isCancelled()) return;
+
+      if (contextRes.status !== "success") {
+        await showAppDialog({
+          title: contextRes.status === "dictionary_syntax_error" ? "辞書ファイル形式エラー" : "コンテキスト読み込みエラー",
+          message: contextRes.message,
+          type: "error",
+        });
+        return;
+      }
+
+      dictionary = contextRes.dictionary;
+      context = contextRes.context;
+    }
+
+    if (isCancelled()) return;
+
+    const proposals = await provider.correct({
+      document: cloneTranscriptDocument(currentDoc),
+      dictionary,
+      context,
+      mode: adjustedMode,
+      targetSegmentIds: [segmentId],
+      adjustmentDirection: direction,
+      compareHints: buildCompareHintsForDocument(currentDoc, currentCompareContext),
+    });
+
+    if (isCancelled() || !currentDoc) return;
+
+    const nextForSegment = proposals.filter((p) => p.segmentId === segmentId);
+    if (nextForSegment.length > 0) {
+      activeProposals.set(segmentId, nextForSegment);
+    } else {
+      activeProposals.delete(segmentId);
+      await showAppDialog({
+        title: "補正候補なし",
+        message: "このセグメントに対する追加の補正候補は見つかりませんでした。",
+        type: "info",
+      });
+    }
+
+    const card = document.querySelector<HTMLElement>(
+      `.segment-card[data-segment-id="${CSS.escape ? CSS.escape(segmentId) : segmentId}"]`,
+    );
+    const liveSeg = currentDoc.segments.find((s) => s.id === segmentId);
+    if (card && liveSeg) {
+      refreshSegmentCardProposal(card, liveSeg);
+    } else {
+      renderSegmentsList();
+    }
+    updateBulkProposalsBar();
+  } catch (err: unknown) {
+    if (isCancelled()) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    await showAppDialog({
+      title: "LLM補正エラー",
+      message: `補正処理中にエラーが発生しました。\n${msg}`,
+      type: "error",
+    });
+  } finally {
+    if (runId === currentActiveRunId) {
+      cancelActiveCorrectionRunAndResetUi();
+    }
+  }
+}
+
+/**
+ * ドキュメント全体に対して「会話の流れ・文脈整合性チェック」を実行し、不自然な箇所を補正候補として提示する。
+ */
+export async function runContextCheckForEditor(): Promise<void> {
+  if (!currentDoc || currentDoc.segments.length === 0) return;
+  if (currentActiveRunId !== 0) return;
+
+  const runId = ++correctionRunGeneration;
+  const requestSessionId = editorDocumentSessionId;
+  currentActiveRunId = runId;
+
+  const runToken: CorrectionRunToken = { isCancelled: false };
+  activeCorrectionRun = runToken;
+
+  const isCancelled = () =>
+    runId !== currentActiveRunId ||
+    requestSessionId !== editorDocumentSessionId ||
+    runToken.isCancelled;
+
+  const btnCtx = document.getElementById("btnEditorContextCheck") as HTMLButtonElement | null;
+  if (btnCtx) {
+    btnCtx.disabled = true;
+    btnCtx.textContent = "チェック中...";
+    if (!document.getElementById("btnEditorContextCheckCancel")) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.id = "btnEditorContextCheckCancel";
+      cancelBtn.className = "btn btn-secondary btn-editor-context-check-cancel";
+      cancelBtn.textContent = "キャンセル";
+      cancelBtn.addEventListener("click", () => {
+        cancelActiveCorrectionRunAndResetUi();
+      });
+      btnCtx.insertAdjacentElement("afterend", cancelBtn);
+    }
+  }
+  document.querySelectorAll<HTMLButtonElement>(".btn-segment-llm-correct").forEach((btn) => {
+    btn.disabled = true;
+  });
+
+  try {
+    let providerId = "ollama";
+    let baseUrl: string | undefined;
+    let model = "";
+    let reasoningEffort: string | undefined;
+    let thinkingMode: string | undefined;
+    let dictionary: CorrectionDictionaryEntry[] | undefined;
+    let context: CorrectionContext | undefined;
+
+    if (!customContextCheckRunner) {
+      const resolution = await resolveCorrectionProviderDetailed(invokeFn || invokeTauri);
+      if (isCancelled()) return;
+
+      if (resolution.status === "unsupported_provider") {
+        await showAppDialog({
+          title: "未対応の補正Provider",
+          message: `選択中の補正Provider（${resolution.providerId}）は実行アダプター未対応のため文脈チェックを実行できません。`,
+          type: "info",
+        });
+        return;
+      }
+
+      if (resolution.status !== "ready" || !resolution.provider.model) {
+        await showAppDialog({
+          title: "LLMモデル未設定",
+          message: "LLM補正のモデルが選択されていません。設定画面でモデルを選択してください。",
+          type: "info",
+        });
+        return;
+      }
+
+      providerId = resolution.provider.providerId;
+      baseUrl = resolution.provider.baseUrl;
+      model = resolution.provider.model;
+      reasoningEffort = resolution.provider.reasoningEffort;
+      thinkingMode = resolution.provider.thinkingMode;
+
+      const contextRes = await loadCorrectionContext({
+        useDictionary: resolution.provider.useDictionary,
+        useBackground: resolution.provider.useBackground,
+        invokeFn: invokeFn || undefined,
+      });
+
+      if (isCancelled()) return;
+
+      if (contextRes.status !== "success") {
+        await showAppDialog({
+          title: contextRes.status === "dictionary_syntax_error" ? "辞書ファイル形式エラー" : "コンテキスト読み込みエラー",
+          message: contextRes.message,
+          type: "error",
+        });
+        return;
+      }
+
+      dictionary = contextRes.dictionary;
+      context = contextRes.context;
+    }
+
+    if (isCancelled() || !currentDoc) return;
+
+    const snapshotDoc = cloneTranscriptDocument(currentDoc);
+    const compareHints = buildCompareHintsForDocument(snapshotDoc, currentCompareContext);
+    const checkRequest: ContextCheckRequest = {
+      document: snapshotDoc,
+      providerId,
+      baseUrl,
+      model,
+      reasoningEffort,
+      thinkingMode,
+      dictionary,
+      context,
+      compareHints,
+      invokeTauri: invokeFn || undefined,
+      isCancelled,
+    };
+
+    const issues = customContextCheckRunner
+      ? await customContextCheckRunner(checkRequest)
+      : await runContextConsistencyCheck(checkRequest);
+
+    if (isCancelled() || !currentDoc) return;
+
+    const validProposals: CorrectionProposal[] = [];
+    for (const issue of issues) {
+      const liveSeg = currentDoc.segments.find((s) => s.id === issue.segmentId);
+      const snapshotSeg = snapshotDoc.segments.find((s) => s.id === issue.segmentId);
+      if (!liveSeg || !snapshotSeg) continue;
+      // 陳腐化チェック: 実行中にユーザーが手動編集したセグメントはスキップ
+      if (liveSeg.text !== snapshotSeg.text) continue;
+      if (!issue.suggestedText || issue.suggestedText === liveSeg.text) continue;
+
+      const proposalId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `ctxcheck-${crypto.randomUUID()}`
+          : `ctxcheck-${Date.now()}-${++proposalSeqCounter}`;
+
+      const proposal: CorrectionProposal = {
+        id: proposalId,
+        segmentId: issue.segmentId,
+        originalText: liveSeg.text,
+        correctedText: issue.suggestedText,
+        explanation: issue.reason,
+        evidence: [{ type: "context", sourceId: "context-check", description: "文脈チェック" }],
+      };
+
+      const val = validateProposal(proposal, liveSeg);
+      if (val.valid) {
+        validProposals.push(proposal);
+      }
+    }
+
+    if (validProposals.length === 0) {
+      await showAppDialog({
+        title: "文脈チェック完了",
+        message: "会話の流れに照らして不自然な箇所は見つかりませんでした。",
+        type: "info",
+      });
+      return;
+    }
+
+    for (const proposal of validProposals) {
+      const existing = activeProposals.get(proposal.segmentId) || [];
+      const preserved = existing.filter(
+        (p) => !p.evidence.some((e) => e.sourceId === "context-check"),
+      );
+      activeProposals.set(proposal.segmentId, [...preserved, proposal]);
+
+      const card = document.querySelector<HTMLElement>(
+        `.segment-card[data-segment-id="${CSS.escape ? CSS.escape(proposal.segmentId) : proposal.segmentId}"]`,
+      );
+      const liveSeg = currentDoc.segments.find((s) => s.id === proposal.segmentId);
+      if (card && liveSeg) {
+        refreshSegmentCardProposal(card, liveSeg);
+      }
+    }
+    updateBulkProposalsBar();
+  } catch (err: unknown) {
+    if (isCancelled()) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    await showAppDialog({
+      title: "文脈チェックエラー",
+      message: `文脈チェック処理中にエラーが発生しました。\n${msg}`,
+      type: "error",
+    });
+  } finally {
+    if (runId === currentActiveRunId) {
+      cancelActiveCorrectionRunAndResetUi();
+    }
+  }
+}
+
 function renderSegmentCard(seg: TranscriptSegment, index: number): string {
   const timeRange = `${formatTimestamp(seg.start)} - ${formatTimestamp(seg.end)}`;
   const statusLabel = seg.status === "edited" ? "編集済" : "原文";
   const statusClass = seg.status === "edited" ? "segment-status-edited" : "segment-status-raw";
   const proposalsHtml = renderProposalBox(seg);
+  const historyHtml = renderCorrectionHistoryBox(seg);
 
   const speakerRowHtml =
     seg.speaker !== null
@@ -650,19 +1284,72 @@ function renderSegmentCard(seg: TranscriptSegment, index: number): string {
         </div>`
       : "";
 
-  return `
-    <div class="segment-card" data-index="${index}" data-segment-id="${escapeAttr(seg.id)}">
-      <div class="segment-card-header">
-        <div class="segment-time-wrap">
-          <span class="material-symbols-outlined segment-time-icon">schedule</span>
-          <span class="segment-time-text">${timeRange}</span>
-          <span class="segment-id-tag">${escapeHtml(seg.id)}</span>
-        </div>
-        <div class="segment-status-wrap">
-          <span class="segment-status-badge ${statusClass}" data-segment-status>${statusLabel}</span>
-        </div>
-      </div>
-      <div class="segment-card-body">
+  const compareCtx = currentCompareContext;
+  const bodyHtml = compareCtx
+    ? (() => {
+        const row = compareCtx.rowsBySegmentId[seg.id];
+        const e1Text = row?.engine1Text ?? "";
+        const e2Text = row?.engine2Text ?? "";
+        const renderCompareTimeRow = (start?: number, end?: number) => {
+          if (
+            typeof start !== "number" ||
+            typeof end !== "number" ||
+            !Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            start < 0 ||
+            end <= start
+          ) {
+            return "";
+          }
+          const differs = Math.abs(start - seg.start) >= 0.05 || Math.abs(end - seg.end) >= 0.05;
+          const timeLabel = `${formatTimestamp(start)} - ${formatTimestamp(end)}`;
+          if (!differs) return "";
+          return `
+            <div class="segment-compare-time-row">
+              <span class="segment-compare-time">${timeLabel}</span>
+              <button
+                class="btn btn-secondary btn-sm btn-adopt-compare-timestamp"
+                type="button"
+                data-segment-id="${escapeAttr(seg.id)}"
+                data-start="${start}"
+                data-end="${end}"
+              >この時刻を採用</button>
+            </div>
+          `;
+        };
+        const e1TimeHtml = renderCompareTimeRow(row?.engine1Start, row?.engine1End);
+        const e2TimeHtml = renderCompareTimeRow(row?.engine2Start, row?.engine2End);
+        return `
+          <div class="segment-compare-3col-grid">
+            <div class="segment-compare-col" data-col="engine1">
+              <div class="segment-compare-mobile-label">${escapeHtml(compareCtx.engine1Label)}</div>
+              <div class="segment-compare-source${e1Text ? "" : " is-empty"}">${e1Text ? escapeHtml(e1Text) : "（該当なし）"}</div>
+              ${e1TimeHtml}
+            </div>
+            <div class="segment-compare-col" data-col="engine2">
+              <div class="segment-compare-mobile-label">${escapeHtml(compareCtx.engine2Label)}</div>
+              <div class="segment-compare-source${e2Text ? "" : " is-empty"}">${e2Text ? escapeHtml(e2Text) : "（該当なし）"}</div>
+              ${e2TimeHtml}
+            </div>
+            <div class="segment-compare-col segment-compare-merged" data-col="merged">
+              <div class="segment-compare-mobile-label">${escapeHtml(compareCtx.mergedLabel)}</div>
+              ${speakerRowHtml}
+              <div class="segment-text-row">
+                <label class="segment-field-label">正本文</label>
+                <textarea
+                  class="segment-text-input"
+                  rows="2"
+                  placeholder="文字起こしテキスト"
+                  data-field="text"
+                >${escapeHtml(seg.text)}</textarea>
+              </div>
+              ${proposalsHtml}
+              ${historyHtml}
+            </div>
+          </div>
+        `;
+      })()
+    : `
         ${speakerRowHtml}
         <div class="segment-text-row">
           <label class="segment-field-label">正本文</label>
@@ -674,6 +1361,37 @@ function renderSegmentCard(seg: TranscriptSegment, index: number): string {
           >${escapeHtml(seg.text)}</textarea>
         </div>
         ${proposalsHtml}
+        ${historyHtml}
+      `;
+
+  return `
+    <div class="segment-card" data-index="${index}" data-segment-id="${escapeAttr(seg.id)}">
+      <div class="segment-card-header">
+        <div class="segment-time-wrap">
+          <span class="material-symbols-outlined segment-time-icon">schedule</span>
+          <span class="segment-time-text">${timeRange}</span>
+          <span class="segment-id-tag">${escapeHtml(seg.id)}</span>
+        </div>
+        <div class="segment-status-wrap">
+          <button
+            class="btn btn-secondary btn-sm btn-segment-llm-correct btn-segment-llm-stronger"
+            type="button"
+            data-segment-id="${escapeAttr(seg.id)}"
+            data-direction="stronger"
+            title="現在の修正幅より強めにLLM再補正"
+          >強め補正</button>
+          <button
+            class="btn btn-secondary btn-sm btn-segment-llm-correct btn-segment-llm-gentler"
+            type="button"
+            data-segment-id="${escapeAttr(seg.id)}"
+            data-direction="gentler"
+            title="補正しすぎを抑えて控えめにLLM再補正"
+          >控えめ補正</button>
+          <span class="segment-status-badge ${statusClass}" data-segment-status>${statusLabel}</span>
+        </div>
+      </div>
+      <div class="segment-card-body">
+        ${bodyHtml}
       </div>
     </div>
   `;
@@ -759,8 +1477,71 @@ export function bindEditorEvents(onNavigate?: (page: any) => Promise<unknown>): 
         renderSegmentsList();
         return;
       }
+
+      const segmentLlmBtn = target.closest<HTMLElement>(".btn-segment-llm-correct");
+      if (segmentLlmBtn) {
+        const segmentId = segmentLlmBtn.dataset.segmentId;
+        const direction = segmentLlmBtn.dataset.direction === "gentler" ? "gentler" : "stronger";
+        if (!segmentId) return;
+        await runSegmentLlmCorrection(segmentId, direction);
+        return;
+      }
+
+      const adoptTimeBtn = target.closest<HTMLElement>(".btn-adopt-compare-timestamp");
+      if (adoptTimeBtn && currentDoc) {
+        const segmentId = adoptTimeBtn.dataset.segmentId;
+        const nextStart = Number(adoptTimeBtn.dataset.start);
+        const nextEnd = Number(adoptTimeBtn.dataset.end);
+        if (
+          !segmentId ||
+          !Number.isFinite(nextStart) ||
+          !Number.isFinite(nextEnd) ||
+          nextStart < 0 ||
+          nextEnd <= nextStart
+        ) {
+          return;
+        }
+        const seg = currentDoc.segments.find((s) => s.id === segmentId);
+        if (!seg) return;
+        seg.start = nextStart;
+        seg.end = nextEnd;
+        currentDoc.updatedAt = new Date().toISOString();
+        renderSegmentsList();
+        updateDirtyBadge();
+        return;
+      }
+
+      const revertBtn = target.closest<HTMLElement>(".btn-revert-to-original");
+      if (revertBtn && currentDoc) {
+        const segmentId = revertBtn.dataset.segmentId;
+        if (!segmentId) return;
+        const seg = currentDoc.segments.find((s) => s.id === segmentId);
+        if (!seg) return;
+        seg.text = seg.originalText;
+        seg.status = deriveSegmentStatus(seg);
+        currentDoc.updatedAt = new Date().toISOString();
+        renderSegmentsList();
+        updateDirtyBadge();
+        return;
+      }
+
+      const segmentCancelBtn = target.closest<HTMLElement>(".btn-segment-llm-cancel");
+      if (segmentCancelBtn) {
+        cancelActiveCorrectionRunAndResetUi();
+        return;
+      }
     });
   }
+
+  // 一括採用・一括却下ボタン（動的再描画にも対応するため委譲）
+  document.getElementById("editorBulkProposalsBar")?.addEventListener("click", async (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("#btnEditorAcceptAllProposals")) {
+      await acceptAllProposals();
+    } else if (target.closest("#btnEditorRejectAllProposals")) {
+      rejectAllProposals();
+    }
+  });
 
   // LLM補正ボタン
   document.getElementById("btnEditorLlmCorrection")?.addEventListener("click", async () => {
@@ -770,6 +1551,11 @@ export function bindEditorEvents(onNavigate?: (page: any) => Promise<unknown>): 
   // キャンセルボタン
   document.getElementById("btnEditorCancelCorrection")?.addEventListener("click", () => {
     cancelActiveCorrectionRunAndResetUi();
+  });
+
+  // 文脈チェックボタン
+  document.getElementById("btnEditorContextCheck")?.addEventListener("click", async () => {
+    await runContextCheckForEditor();
   });
 
   // 保存ボタン
@@ -874,7 +1660,163 @@ async function executeSaveDocument(path: string): Promise<boolean> {
 /**
  * エディターUIを現在の currentDoc で明示的に再描画し、イベントリスナーを再バインドする
  */
+export async function exportEditorWithOutputSettings(): Promise<boolean> {
+  if (!currentDoc) return false;
+  const shared = getOutputSettingsState();
+  const formats = getSelectedOutputFormats("editor_");
+  if (formats.length === 0) {
+    await showAppDialog({
+      title: "出力エラー",
+      message: "出力を1形式以上選択してください。",
+      type: "error",
+    });
+    return false;
+  }
+
+  const ctx = getEffectivePreviewContext("editor_");
+  const mediaFileName = currentDoc.mediaFileName || ctx.mediaFileName || "transcript";
+  const engine = currentDoc.sourceEngine || ctx.engine || "local";
+  const hasEdited = currentDoc.segments.some((s) => s.status === "edited");
+  const correctionEnabled = ctx.correctionEnabled || hasEdited;
+
+  const baseRes = buildOutputBaseName({
+    customBaseName: shared.customBaseName,
+    mediaFileName,
+    includeDate: shared.includeDate,
+    includeEngine: shared.includeEngine,
+    includeMode: shared.includeMode,
+    engine,
+    correctionEnabled,
+    correctionMode: ctx.correctionMode,
+  });
+  if (!baseRes.ok) {
+    await showAppDialog({
+      title: "ファイル名エラー",
+      message: baseRes.error,
+      type: "error",
+    });
+    return false;
+  }
+
+  const txtContent =
+    currentDoc.segments.length > 0
+      ? currentDoc.segments.map((s) => s.text).join("\n")
+      : currentDoc.transcriptTextWithoutTiming || "";
+  const formatted = buildFormattedTranscriptOutputs(currentDoc, txtContent, formats);
+  if (formatted.files.length === 0 && formatted.skippedFormats.length > 0) {
+    await showAppDialog({
+      title: "出力エラー",
+      message: `タイムスタンプ情報が含まれていないため、選択された形式（${formatted.skippedFormats
+        .map((f) => f.toUpperCase())
+        .join(" / ")}）を出力できませんでした。テキストやJSON等の形式を選択してください。`,
+      type: "error",
+    });
+    return false;
+  }
+
+  const stagedFiles: Array<{ tempPath: string; finalPath: string }> = [];
+  const cleanupStaged = async () => {
+    for (const s of stagedFiles) {
+      try {
+        await invokeTauri("remove_output_file", { path: s.tempPath });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  };
+
+  try {
+    const resolvedDir = await invokeTauri<string>("resolve_output_directory", {
+      outputPath: shared.outputPath,
+    });
+    const expectedNames = buildExpectedOutputFileNames(
+      baseRes.value,
+      formatted.files.map((f) => f.ext),
+      false,
+    );
+    const existingFiles = await invokeTauri<string[]>("check_existing_output_files", {
+      outputDir: resolvedDir,
+      fileNames: expectedNames,
+    });
+
+    let allowOverwrite = false;
+    if (existingFiles.length > 0) {
+      const confirmed = await showAppConfirm({
+        title: "上書き確認",
+        message: `以下のファイルは既に存在します。上書きして保存しますか？\n\n${existingFiles.join("\n")}`,
+        confirmText: "上書き保存",
+        cancelText: "キャンセル",
+      });
+      if (!confirmed) {
+        return false;
+      }
+      allowOverwrite = true;
+    }
+
+    const sep = resolvedDir.includes("\\") ? "\\" : "/";
+    const baseDir = resolvedDir.replace(/[\\/]+$/, "");
+    const exportId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : String(Date.now());
+
+    const writtenNames: string[] = [];
+    for (const out of formatted.files) {
+      const fileName = `${baseRes.value}.${out.ext}`;
+      const finalPath = `${baseDir}${sep}${fileName}`;
+      const tempPath = `${finalPath}.tmp-${exportId}`;
+      stagedFiles.push({ tempPath, finalPath });
+      await invokeTauri("save_text_file", { path: tempPath, content: out.content });
+      writtenNames.push(fileName);
+    }
+
+    await invokeTauri("commit_staged_output_files", {
+      stagedFiles,
+      allowOverwrite,
+    });
+
+    await showAppDialog({
+      title: "書き出し完了",
+      message: `以下のファイルを書き出しました:\n${writtenNames.join("\n")}\n\n保存先: ${resolvedDir}`,
+      type: "success",
+    });
+    return true;
+  } catch (err) {
+    await cleanupStaged();
+    await showAppDialog({
+      title: "書き出しエラー",
+      message: `ファイルの書き出しに失敗しました: ${err}`,
+      type: "error",
+    });
+    return false;
+  }
+}
+
 export function renderEditor(onNavigate?: (page: any) => Promise<unknown>): void {
+  if (currentDoc) {
+    const baseCtx = getEffectivePreviewContext("");
+    const hasEdited = currentDoc.segments.some((s) => s.status === "edited");
+    setEditorPreviewContext({
+      mediaFileName: currentDoc.mediaFileName || baseCtx.mediaFileName || "",
+      engine: currentDoc.sourceEngine || baseCtx.engine || "local",
+      correctionEnabled: baseCtx.correctionEnabled || hasEdited,
+      correctionMode: baseCtx.correctionMode,
+    });
+  } else {
+    setEditorPreviewContext(null);
+  }
+
+  const bindAfterRender = () => {
+    bindEditorEvents(onNavigate);
+    if (currentDoc) {
+      bindOutputSettingsPanel({
+        idPrefix: "editor_",
+        invokeTauri: invokeFn ?? undefined,
+        onExportClick: exportEditorWithOutputSettings,
+      });
+    }
+  };
+
   const pageContainer = document.getElementById("page-editor");
   if (pageContainer) {
     const editorEl = pageContainer.querySelector(".editor-container, .editor-empty-state");
@@ -883,13 +1825,13 @@ export function renderEditor(onNavigate?: (page: any) => Promise<unknown>): void
     } else {
       pageContainer.innerHTML = renderEditorPage();
     }
-    bindEditorEvents(onNavigate);
+    bindAfterRender();
     return;
   }
   const editorEl = document.querySelector(".editor-container, .editor-empty-state");
   if (editorEl) {
     editorEl.outerHTML = renderEditorPage();
-    bindEditorEvents(onNavigate);
+    bindAfterRender();
   }
 }
 

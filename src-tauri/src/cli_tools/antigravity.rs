@@ -228,7 +228,7 @@ pub fn default_antigravity_cli_exe_path() -> Option<PathBuf> {
         .map(|p| p.join("agy").join("bin").join("agy.exe"))
 }
 
-pub(super) fn validate_antigravity_cli_exe_path(agy_path: Option<&Path>) -> Result<PathBuf, String> {
+pub fn validate_antigravity_cli_exe_path(agy_path: Option<&Path>) -> Result<PathBuf, String> {
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
 

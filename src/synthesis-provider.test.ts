@@ -172,4 +172,53 @@ describe("Synthesis Provider & Prompt Contracts (Phase 3B)", () => {
     expect(result[0].segmentId).toBe("seg-1");
     expect(result[0].correctedText).toBe("児童精神医学");
   });
+
+  it("providerId が cli:antigravity や api:openai の場合は call_correction_llm を呼び出す", async () => {
+    for (const providerId of ["cli:antigravity", "api:openai"]) {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        content: JSON.stringify({
+          proposals: [
+            {
+              segmentId: "seg-1",
+              originalText: "児童精神薬",
+              correctedText: "児童精神医学",
+              evidence: [{ type: "context", description: "統合補正" }],
+              explanation: "専門用語",
+            },
+          ],
+        }),
+      });
+
+      const provider = new OllamaSynthesisProvider({
+        providerId,
+        model: "test-model",
+        reasoningEffort: "medium",
+        invokeTauri: mockInvoke as any,
+      });
+
+      const result = await provider.synthesize({
+        anchorEngineId: "kotoba",
+        targets: [
+          {
+            segmentId: "seg-1",
+            text: "児童精神薬",
+            start: 0,
+            end: 2,
+            engineId: "kotoba",
+            candidates: [],
+          },
+        ],
+        mode: "standard",
+      });
+
+      expect(mockInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({
+          providerId,
+          model: "test-model",
+          reasoningEffort: "medium",
+        }),
+      });
+      expect(result[0].correctedText).toBe("児童精神医学");
+    }
+  });
 });

@@ -2,7 +2,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   setEditorDocument,
+  setEditorDocumentWithProposals,
   getEditorDocument,
+  getEditorCompareContext,
   getSavedBaselineDoc,
   getEditorFilePath,
   isEditorDirty,
@@ -18,6 +20,7 @@ import {
   bindEditorEvents,
   getEditorDocumentSessionId,
   setCorrectionProviderForTest,
+  setContextCheckRunnerForTest,
   runLlmCorrection,
   cancelActiveCorrectionRunAndResetUi,
   renderEditor,
@@ -473,13 +476,12 @@ describe("Canonical Editor", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
     // 1. Doc A 上で補正を開始
-    const p1 = runLlmCorrection();
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
+    const p1 = cardBtn.click();
+    expect(cardBtn.disabled).toBe(true);
+    expect(document.querySelector(".btn-segment-llm-cancel")).not.toBeNull();
 
     // 2. 補正実行中に Doc B を開く
     const docB = createSampleDocument(1);
@@ -502,10 +504,9 @@ describe("Canonical Editor", () => {
 
     // 3. UI が Doc B に切り替わり、補正UIもアイドル化していること
     expect(document.querySelector(".editor-filename")?.textContent).toBe("docB.wav");
-    const reloadedLlmBtn = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const reloadedCancelBtn = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-    expect(reloadedLlmBtn.disabled).toBe(false);
-    expect(reloadedCancelBtn.style.display).toBe("none");
+    const reloadedCardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
+    expect(reloadedCardBtn.disabled).toBe(false);
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
 
     // 4. 旧プロバイダーが後から解決しても Doc B は一切影響を受けない
     resolveProvider([
@@ -904,10 +905,11 @@ describe("Phase 1 LLM Correction UI Integration", () => {
 
     expect(document.querySelectorAll(".proposal-card").length).toBe(0);
 
-    const llmBtn = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    expect(llmBtn).not.toBeNull();
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
+    expect(cardBtn).not.toBeNull();
 
-    llmBtn.click();
+    cardBtn.click();
+    await Promise.resolve();
     await Promise.resolve();
 
     expect(mockProvider.correct).toHaveBeenCalled();
@@ -965,10 +967,8 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    // Step 1: 正本エディターで「LLM補正」を押す
-    const llmBtn = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    llmBtn.click();
-    await Promise.resolve();
+    // Step 1: 正本エディターでプログラマティックに全体補正を実行
+    await runLlmCorrection();
 
     // Step 2: 提案カードが表示される
     const proposalCards = document.querySelectorAll(".proposal-card");
@@ -1108,14 +1108,15 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const correctionPromise = runLlmCorrection();
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
+    cardBtn.click();
 
-    const cancelBtn = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-    expect(cancelBtn.style.display).toBe("inline-flex");
+    const cancelBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-cancel")!;
+    expect(cancelBtn).not.toBeNull();
 
     // キャンセルボタンをクリック
     cancelBtn.click();
-    expect(cancelBtn.style.display).toBe("none");
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
 
     // その後プロバイダーが結果を返しても破棄される
     resolveProvider([
@@ -1129,7 +1130,8 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       },
     ]);
 
-    await correctionPromise;
+    await Promise.resolve();
+    await Promise.resolve();
     expect(getActiveProposals().size).toBe(0);
 
     setCorrectionProviderForTest(null);
@@ -1308,23 +1310,23 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
     // 1. Run A を開始
-    const promiseA = runLlmCorrection();
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
+    cardBtn.click();
+    expect(cardBtn.disabled).toBe(true);
+    const cancelBtnA = document.querySelector<HTMLButtonElement>(".btn-segment-llm-cancel")!;
+    expect(cancelBtnA).not.toBeNull();
 
     // 2. キャンセルをクリック
-    btnCancel.click();
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnCancel.style.display).toBe("none");
+    cancelBtnA.click();
+    expect(cardBtn.disabled).toBe(false);
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
 
     // 3. すぐに Run B を開始
-    const promiseB = runLlmCorrection();
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
+    cardBtn.click();
+    expect(cardBtn.disabled).toBe(true);
+    expect(document.querySelector(".btn-segment-llm-cancel")).not.toBeNull();
 
     // 4. Run A が遅れて完了（resolve）
     resolveRunA([
@@ -1337,11 +1339,12 @@ describe("Phase 1 LLM Correction UI Integration", () => {
         explanation: "A",
       },
     ]);
-    await promiseA;
+    await Promise.resolve();
+    await Promise.resolve();
 
     // Run A の finally が実行された後も、実行中である Run B の UI（disabled, cancel表示）が維持されていること！
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
+    expect(cardBtn.disabled).toBe(true);
+    expect(document.querySelector(".btn-segment-llm-cancel")).not.toBeNull();
 
     // 5. Run B が正常完了
     resolveRunB([
@@ -1354,11 +1357,12 @@ describe("Phase 1 LLM Correction UI Integration", () => {
         explanation: "B",
       },
     ]);
-    await promiseB;
+    await vi.waitFor(() => {
+      expect(cardBtn.disabled).toBe(false);
+    });
 
     // Run B 完了後は正常にアイドル状態へリセット
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnCancel.style.display).toBe("none");
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
     expect(getActiveProposals().get(doc.segments[0].id)![0].id).toBe("prop-run-B");
 
     setCorrectionProviderForTest(null);
@@ -1400,13 +1404,10 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
     // 1. 初回呼び出し開始（設定読み込み待ち）
     const p1 = runLlmCorrection();
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
     expect(callCount).toBe(1);
 
     // 2. 設定読み込み待ち中に二重呼び出し
@@ -1426,8 +1427,7 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     await p1;
     await p2;
 
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnCancel.style.display).toBe("none");
+    expect(cardBtn.disabled).toBe(false);
   });
 
   it("Case Y: 設定読み込み待ち中のドキュメント切替: load_api_settings 待機中に別Docへ切り替わった場合、応答は破棄され新Docを汚染しない", async () => {
@@ -1520,20 +1520,19 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
     // 1. 補正開始
-    const p1 = runLlmCorrection();
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
+    cardBtn.click();
+    expect(cardBtn.disabled).toBe(true);
+    expect(document.querySelector(".btn-segment-llm-cancel")).not.toBeNull();
 
     // 2. 実行中に setEditorDocument で別ファイルを開く
     setEditorDocument(docB, "C:\\docB.asrc.json");
 
     // UI が即座にリセットされていること
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnCancel.style.display).toBe("none");
+    expect(cardBtn.disabled).toBe(false);
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
 
     // 3. 旧プロバイダーが後から解決しても何もしない
     resolveProvider([
@@ -1546,7 +1545,8 @@ describe("Phase 1 LLM Correction UI Integration", () => {
         explanation: "stale",
       },
     ]);
-    await p1;
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(getActiveProposals().size).toBe(0);
     setCorrectionProviderForTest(null);
@@ -1572,23 +1572,23 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
     // 1. 補正開始
-    const p1 = runLlmCorrection();
-    expect(btnLlm.disabled).toBe(true);
-    expect(btnCancel.style.display).toBe("inline-flex");
+    cardBtn.click();
+    expect(cardBtn.disabled).toBe(true);
+    expect(document.querySelector(".btn-segment-llm-cancel")).not.toBeNull();
 
     // 2. 変更を破棄
     discardEditorChanges();
 
     // UI が即座にアイドルへリセットされていること
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnCancel.style.display).toBe("none");
+    expect(cardBtn.disabled).toBe(false);
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
 
     resolveProvider([]);
-    await p1;
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(getActiveProposals().size).toBe(0);
     setCorrectionProviderForTest(null);
@@ -1666,12 +1666,12 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-
     // 1. 補正開始
-    const p1 = runLlmCorrection();
+    const cardBtn = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
+    cardBtn.click();
 
     // 2. キャンセル実行
+    const btnCancel = document.querySelector<HTMLButtonElement>(".btn-segment-llm-cancel")!;
     btnCancel.click();
 
     // 3. プロバイダーが遅れて完了
@@ -1685,7 +1685,8 @@ describe("Phase 1 LLM Correction UI Integration", () => {
         explanation: "new",
       },
     ]);
-    await p1;
+    await Promise.resolve();
+    await Promise.resolve();
 
     // キャンセルされたため、既存提案がそのまま残っていること
     expect(getActiveProposals().size).toBe(1);
@@ -1696,20 +1697,18 @@ describe("Phase 1 LLM Correction UI Integration", () => {
     setCorrectionProviderForTest(null);
   });
 
-  it("cancelActiveCorrectionRunAndResetUi: 呼び出し時に実行IDを0にし、UI要素をアイドル状態に復元する", () => {
+  it("cancelActiveCorrectionRunAndResetUi: 呼び出し時に実行IDを0にし、カードボタンをアイドル状態に復元する", () => {
     document.body.innerHTML = `
-      <button id="btnEditorLlmCorrection" disabled>補正中...</button>
-      <button id="btnEditorCancelCorrection" style="display: inline-flex;">キャンセル</button>
+      <button class="btn-segment-llm-correct btn-segment-llm-stronger" data-direction="stronger" disabled>補正中...</button>
+      <button class="btn-segment-llm-cancel">キャンセル</button>
     `;
 
     cancelActiveCorrectionRunAndResetUi();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnLlm.innerHTML).toContain("LLM補正");
-    expect(btnCancel.style.display).toBe("none");
+    const btnCard = document.querySelector<HTMLButtonElement>(".btn-segment-llm-correct")!;
+    expect(btnCard.disabled).toBe(false);
+    expect(btnCard.textContent).toBe("強め補正");
+    expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
   });
 
   // ---- Cases ND-1 to ND-5: No-Diarization (speaker === null) Rendering & Events ----
@@ -2282,15 +2281,15 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       document.body.innerHTML = renderEditorPage();
       bindEditorEvents();
 
-      const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-      btnLlm.click();
+      const btnCard = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
+      btnCard.click();
       await vi.waitFor(() => {
         expect(getActiveProposals().get(doc.segments[0].id)![0].id).toBe("prop-new");
       });
 
       // UIがリセットされ再実行可能
-      expect(btnLlm.disabled).toBe(false);
-      expect(btnLlm.textContent).toContain("LLM補正");
+      expect(btnCard.disabled).toBe(false);
+      expect(btnCard.textContent).toBe("強め補正");
     });
 
     it("Test G, H, I: キャンセル時に既存Proposalが完全維持され、UIが即座に復帰し再実行可能になる", async () => {
@@ -2320,20 +2319,20 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       document.body.innerHTML = renderEditorPage();
       bindEditorEvents();
 
-      const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-      const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+      const btnCard = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
       // 補正開始
-      btnLlm.click();
-      expect(btnLlm.disabled).toBe(true);
-      expect(btnCancel.style.display).toBe("inline-flex");
+      btnCard.click();
+      expect(btnCard.disabled).toBe(true);
+      const btnCancel = document.querySelector<HTMLButtonElement>(".btn-segment-llm-cancel")!;
+      expect(btnCancel).not.toBeNull();
 
       // キャンセル実行
       btnCancel.click();
 
       // UIが即座に復帰
-      expect(btnLlm.disabled).toBe(false);
-      expect(btnCancel.style.display).toBe("none");
+      expect(btnCard.disabled).toBe(false);
+      expect(document.querySelector(".btn-segment-llm-cancel")).toBeNull();
 
       // 既存提案が100%維持
       expect(getActiveProposals().get(doc.segments[0].id)![0].id).toBe("prop-preserved");
@@ -2379,11 +2378,11 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       document.body.innerHTML = renderEditorPage();
       bindEditorEvents();
 
-      const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-      btnLlm.click();
+      const btnCard = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
+      btnCard.click();
 
       await vi.waitFor(() => {
-        expect(btnLlm.disabled).toBe(false);
+        expect(btnCard.disabled).toBe(false);
       });
 
       // 既存提案が維持されている
@@ -2417,18 +2416,18 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       document.body.innerHTML = renderEditorPage();
       bindEditorEvents();
 
-      const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-      const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
+      const btnCard = document.querySelector<HTMLButtonElement>(".btn-segment-llm-stronger")!;
 
       // Run A 開始
-      btnLlm.click();
+      btnCard.click();
       expect(callCount).toBe(1);
 
       // Run A キャンセル
+      const btnCancel = document.querySelector<HTMLButtonElement>(".btn-segment-llm-cancel")!;
       btnCancel.click();
 
       // Run B 開始
-      btnLlm.click();
+      btnCard.click();
       expect(callCount).toBe(2);
 
       // Run A の遅延応答が到着
@@ -2461,8 +2460,8 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       });
     });
 
-    it("非 ollama（api / cli / api:deepseek / cli:codex）が選択されている場合はリクエスト送信・正本変更を行わず案内ダイアログを出して停止する", async () => {
-      for (const providerId of ["api", "cli", "api:deepseek", "cli:codex"]) {
+    it("未対応Provider（api / cli / cli:dsh / unknown:foo）が選択されている場合はリクエスト送信・正本変更を行わず案内ダイアログを出して停止する", async () => {
+      for (const providerId of ["api", "cli", "cli:dsh", "unknown:foo"]) {
         const doc = createSampleDocument(1);
         const originalText = doc.segments[0].text;
         setEditorDocument(doc, "C:\\test.asrc.json");
@@ -2502,6 +2501,635 @@ describe("Phase 1 LLM Correction UI Integration", () => {
           setEditorInvoke(null);
         }
       }
+    });
+
+    it.each(["cli:antigravity", "cli:codex", "api:openai", "api:anthropic"] as const)(
+      "正本編集の手動補正が %s 設定時に call_correction_llm 経由で提案を取得する",
+      async (providerId) => {
+        const doc = createSampleDocument(1);
+        const seg = doc.segments[0];
+        setEditorDocument(doc, "C:\\test.asrc.json");
+        setActiveProposalsForTest(new Map());
+        setCorrectionProviderForTest(null);
+
+        const storageKey = providerId.startsWith("api:") ? providerId.slice(4) : providerId;
+        const mockInvoke = vi.fn(async (cmd: string) => {
+          if (cmd === "load_api_settings") {
+            return {
+              providers: {
+                [storageKey]: { options: { reasoning_effort: "high" } },
+              },
+              correction_provider: providerId,
+              correction_model: "test-model",
+            };
+          }
+          if (cmd === "read_correction_context_files") {
+            return {
+              dictionary_content: null,
+              background_content: null,
+            };
+          }
+          if (cmd === "call_correction_llm") {
+            return {
+              content: JSON.stringify({
+                proposals: [
+                  {
+                    segmentId: seg.id,
+                    originalText: seg.text,
+                    correctedText: "これはセグメント 1 の手動補正済みテキストです。",
+                    evidence: [{ type: "context" }],
+                    explanation: "test",
+                  },
+                ],
+              }),
+            };
+          }
+          throw new Error(`Unexpected command call: ${cmd}`);
+        });
+        setEditorInvoke(mockInvoke as any);
+        document.body.innerHTML = renderEditorPage();
+        bindEditorEvents();
+
+        try {
+          await runLlmCorrection();
+          expect(mockInvoke).toHaveBeenCalledWith("call_correction_llm", {
+            input: expect.objectContaining({
+              providerId,
+              model: "test-model",
+              reasoningEffort: "high",
+            }),
+          });
+          expect(getActiveProposals().get(seg.id)?.[0]?.correctedText).toBe(
+            "これはセグメント 1 の手動補正済みテキストです。",
+          );
+        } finally {
+          setEditorInvoke(null);
+        }
+      },
+    );
+
+    it("すべて採用 / すべて却下ボタンで一括反映・一括破棄でき、Stale候補がある場合はスキップ件数通知とバー残存表示が行われる", async () => {
+      const doc = createSampleDocument(2);
+      const seg0 = doc.segments[0];
+      const seg1 = doc.segments[1];
+      setEditorDocument(doc, "C:\\dialogue01_part02.asrc.json");
+
+      const validProp0: CorrectionProposal = {
+        id: "p0-valid",
+        segmentId: seg0.id,
+        originalText: seg0.text,
+        correctedText: "これはセグメント 1 の一括補正後テキストです。",
+        evidence: [{ type: "context" }],
+        explanation: "test0",
+      };
+      const altProp0: CorrectionProposal = {
+        id: "p0-alt",
+        segmentId: seg0.id,
+        originalText: seg0.text,
+        correctedText: "これはセグメント 1 の別案テキストです。",
+        evidence: [{ type: "context" }],
+        explanation: "test0-alt",
+      };
+      const validProp1: CorrectionProposal = {
+        id: "p1-valid",
+        segmentId: seg1.id,
+        originalText: seg1.text,
+        correctedText: "これはセグメント 2 の一括補正後テキストです。",
+        evidence: [{ type: "context" }],
+        explanation: "test1",
+      };
+
+      setActiveProposalsForTest(
+        new Map([
+          [seg0.id, [validProp0, altProp0]],
+          [seg1.id, [validProp1]],
+        ]),
+      );
+
+      document.body.innerHTML = renderEditorPage();
+      bindEditorEvents();
+
+      const bar = document.getElementById("editorBulkProposalsBar") as HTMLElement;
+      const countEl = document.getElementById("editorBulkProposalsCount") as HTMLElement;
+      expect(bar.style.display).not.toBe("none");
+      expect(countEl.textContent).toContain("3件");
+
+      (document.getElementById("btnEditorAcceptAllProposals") as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(getEditorDocument()!.segments[0].text).toBe("これはセグメント 1 の一括補正後テキストです。");
+      expect(getEditorDocument()!.segments[1].text).toBe("これはセグメント 2 の一括補正後テキストです。");
+      expect(getActiveProposals().size).toBe(0);
+      expect(isEditorDirty()).toBe(true);
+      expect(bar.style.display).toBe("none");
+
+      // Stale 候補混在時はスキップしてバーを残し通知する
+      const staleProp0: CorrectionProposal = {
+        id: "p0-stale",
+        segmentId: seg0.id,
+        originalText: "一致しない古い原文テキスト",
+        correctedText: "これは反映されないはず",
+        evidence: [{ type: "context" }],
+        explanation: "stale",
+      };
+      setActiveProposalsForTest(new Map([[seg0.id, [staleProp0]]]));
+      document.body.innerHTML = renderEditorPage();
+      bindEditorEvents();
+
+      const dialogSpy = vi.spyOn(statusModule, "showAppDialog").mockResolvedValue();
+      (document.getElementById("btnEditorAcceptAllProposals") as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(dialogSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "一括採用の結果",
+          type: "info",
+        }),
+      );
+      expect(getActiveProposals().size).toBe(1);
+      expect((document.getElementById("editorBulkProposalsBar") as HTMLElement).style.display).not.toBe("none");
+
+      // すべて却下で即時に全候補とバーが消える
+      (document.getElementById("btnEditorRejectAllProposals") as HTMLButtonElement).click();
+      expect(getActiveProposals().size).toBe(0);
+      expect((document.getElementById("editorBulkProposalsBar") as HTMLElement).style.display).toBe("none");
+
+      const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+        readFileSync: (path: string, encoding: string) => string;
+      };
+      const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+      expect(cssText).toMatch(/\.editor-container\s*\{[\s\S]*?flex:\s*0\s+0\s+auto;[\s\S]*?padding:\s*24px\s+24px\s+64px;/);
+      expect(cssText).toMatch(/\.editor-header-right\s+\.btn\s*\{[\s\S]*?min-width:\s*0[\s\S]*?white-space:\s*nowrap/);
+      expect(cssText).toMatch(/\.proposal-actions\s+\.btn-sm\s*\{[\s\S]*?white-space:\s*nowrap/);
+    });
+
+    it("ヘッダーに一括LLM補正ボタンがなく、各カードに強め補正・控えめ補正の2択ボタンがあり、対象セグメントのみ部分更新し他セグメントの提案を保持する", async () => {
+      const doc = createSampleDocument(2);
+      const seg0 = doc.segments[0];
+      const seg1 = doc.segments[1];
+      setEditorDocument(doc, "C:\\test.asrc.json");
+
+      const existingSeg1Prop: CorrectionProposal = {
+        id: "seg1-existing",
+        segmentId: seg1.id,
+        originalText: seg1.text,
+        correctedText: "これはセグメント 2 の既存候補です。",
+        evidence: [{ type: "context" }],
+        explanation: "existing",
+      };
+      setActiveProposalsForTest(new Map([[seg1.id, [existingSeg1Prop]]]));
+      setCorrectionProviderForTest(null);
+
+      const sentPayloads: any[] = [];
+      const mockInvoke = vi.fn(async (cmd: string, args?: any) => {
+        if (cmd === "load_api_settings") {
+          return {
+            providers: {},
+            correction_provider: "cli:codex",
+            correction_model: "gpt-6-luna",
+            correction_mode: "standard",
+          };
+        }
+        if (cmd === "read_correction_context_files") {
+          return { dictionary_content: null, background_content: null };
+        }
+        if (cmd === "call_correction_llm") {
+          sentPayloads.push(args.input);
+          const isStronger = sentPayloads.length === 1;
+          return {
+            content: JSON.stringify({
+              proposals: [
+                {
+                  segmentId: seg0.id,
+                  originalText: seg0.text,
+                  correctedText: isStronger
+                    ? "これはセグメント 1 の強め補正後テキストです。"
+                    : "これはセグメント 1 の控えめ補正後テキストです。",
+                  evidence: [{ type: "context" }],
+                  explanation: isStronger ? "stronger" : "gentler",
+                },
+              ],
+            }),
+          };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      });
+      setEditorInvoke(mockInvoke as any);
+
+      document.body.innerHTML = renderEditorPage();
+      bindEditorEvents();
+
+      try {
+        expect(document.getElementById("btnEditorLlmCorrection")).toBeNull();
+        expect(document.getElementById("btnEditorCancelCorrection")).toBeNull();
+
+        const strongerBtn = document.querySelector<HTMLButtonElement>(
+          `.btn-segment-llm-stronger[data-segment-id="${seg0.id}"]`,
+        )!;
+        const gentlerBtn = document.querySelector<HTMLButtonElement>(
+          `.btn-segment-llm-gentler[data-segment-id="${seg0.id}"]`,
+        )!;
+        expect(strongerBtn).not.toBeNull();
+        expect(gentlerBtn).not.toBeNull();
+
+        // 1. 強め補正 (standard -> moderate)
+        strongerBtn.click();
+        await vi.waitFor(() => {
+          expect(getActiveProposals().get(seg0.id)?.[0]?.explanation).toBe("stronger");
+        });
+        expect(sentPayloads[0].messages[0].content).toContain("moderate");
+        expect(sentPayloads[0].messages[0].content).toContain("強め補正");
+        // seg1 の既存提案は破壊されない
+        expect(getActiveProposals().get(seg1.id)?.[0]?.id).toBe("seg1-existing");
+        expect(document.getElementById("editorBulkProposalsCount")?.textContent).toContain("2件");
+
+        // 2. 控えめ補正 (standard -> conservative)
+        gentlerBtn.click();
+        await vi.waitFor(() => {
+          expect(getActiveProposals().get(seg0.id)?.[0]?.explanation).toBe("gentler");
+        });
+        expect(sentPayloads[1].messages[0].content).toContain("conservative");
+        expect(sentPayloads[1].messages[0].content).toContain("控えめ補正");
+        expect(getActiveProposals().get(seg1.id)?.[0]?.id).toBe("seg1-existing");
+      } finally {
+        setEditorInvoke(null);
+      }
+    });
+  });
+
+  describe("Feature 19: 3-column compare editor", () => {
+    it("renders 3 columns (engine1, engine2, merged), unaligned section, and whole-text block, and resets to 1 column when compareContext is omitted", () => {
+      document.body.innerHTML = '<div id="page-editor"></div>';
+      bindEditorEvents();
+      const doc = createSampleDocument(1);
+      doc.segments[0].text = "統合テキスト";
+      const container = document.getElementById("page-editor")!;
+
+      setEditorDocument(doc, null, null, {
+        engine1Label: "エンジン1 (Kotoba Whisper)",
+        engine2Label: "エンジン2 (ReazonSpeech)",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        rowsBySegmentId: {
+          "seg-000001": { engine1Text: "エンジン1テキスト", engine2Text: "エンジン2テキスト" },
+        },
+        unalignedPartnerSegments: [
+          { engineIndex: 2, start: 5, end: 7, text: "未一致テキスト" },
+        ],
+        engine2WholeText: "全体参照テキスト",
+      });
+      renderEditor();
+
+      expect(container.querySelector(".editor-container.editor-compare-3col")).not.toBeNull();
+      expect(document.getElementById("editorCompareHeader")?.textContent).toContain("エンジン1 (Kotoba Whisper)");
+      expect(document.getElementById("editorCompareHeader")?.textContent).toContain("エンジン2 (ReazonSpeech)");
+      expect(document.getElementById("editorCompareHeader")?.textContent).toContain("統合");
+      expect(document.getElementById("editorCompareWholeText")?.textContent).toContain("全体参照テキスト");
+      expect(document.getElementById("editorCompareUnaligned")?.textContent).toContain("未一致テキスト");
+
+      const card = container.querySelector('.segment-card[data-segment-id="seg-000001"]')!;
+      expect(card.querySelector('[data-col="engine1"] .segment-compare-source')?.textContent).toBe("エンジン1テキスト");
+      expect(card.querySelector('[data-col="engine2"] .segment-compare-source')?.textContent).toBe("エンジン2テキスト");
+      const textarea = card.querySelector<HTMLTextAreaElement>('[data-col="merged"] textarea[data-field="text"]')!;
+      expect(textarea.value).toBe("統合テキスト");
+
+      textarea.value = "手動編集後の統合テキスト";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(getEditorDocument()?.segments[0].text).toBe("手動編集後の統合テキスト");
+      expect(isEditorDirty()).toBe(true);
+
+      // Reset to 1-column when loading without compareContext
+      setEditorDocument(doc, null);
+      renderEditor();
+      expect(getEditorCompareContext()).toBeNull();
+      expect(container.querySelector(".editor-container.editor-compare-3col")).toBeNull();
+      expect(document.getElementById("editorCompareHeader")).toBeNull();
+      expect(container.querySelector(".segment-compare-3col-grid")).toBeNull();
+
+      // Clean up
+      setEditorDocument(null);
+      expect(getEditorCompareContext()).toBeNull();
+    });
+
+    it("renders color-coded diff proposals (diff-del / diff-ins) and bulk bar inside 3-column merged column and applies on accept", () => {
+      document.body.innerHTML = '<div id="page-editor"></div>';
+      bindEditorEvents();
+      const doc = createSampleDocument(1);
+      doc.segments[0].text = "私敗人のよう";
+      doc.segments[0].originalText = "私敗人のよう";
+
+      const proposalsMap = new Map<string, CorrectionProposal[]>([
+        [
+          "seg-000001",
+          [
+            {
+              id: "compare-prop-seg-000001",
+              segmentId: "seg-000001",
+              originalText: "私敗人のよう",
+              correctedText: "私、廃人のよう",
+              evidence: [{ type: "context", description: "2エンジン比較LLM補正" }],
+              explanation: "2エンジン比較と前後文脈に基づくLLM補正候補",
+            },
+          ],
+        ],
+      ]);
+
+      setEditorDocumentWithProposals(doc, proposalsMap, null, {
+        engine1Label: "エンジン1 (Kotoba Whisper)",
+        engine2Label: "エンジン2 (ReazonSpeech)",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        rowsBySegmentId: {
+          "seg-000001": { engine1Text: "私敗人のよう", engine2Text: "私俳人のよう" },
+        },
+      });
+      renderEditor();
+
+      const mergedCol = document.querySelector('.segment-card[data-segment-id="seg-000001"] [data-col="merged"]')!;
+      expect(mergedCol.querySelector("del.diff-del")?.textContent).toContain("敗");
+      expect(mergedCol.querySelector("ins.diff-ins")?.textContent).toContain("廃");
+      expect(document.getElementById("editorBulkProposalsBar")).not.toBeNull();
+
+      const acceptBtn = mergedCol.querySelector<HTMLButtonElement>(".btn-apply-proposal")!;
+      acceptBtn.click();
+      expect(getEditorDocument()?.segments[0].text).toBe("私、廃人のよう");
+
+      setEditorDocument(null);
+    });
+
+    it("Feature 22: shows adopt-timestamp button when engine2 timestamps differ and updates start/end and dirty state on click", () => {
+      document.body.innerHTML = '<div id="page-editor"></div>';
+      bindEditorEvents();
+      const doc = createSampleDocument(1);
+      doc.segments[0].start = 1.0;
+      doc.segments[0].end = 4.0;
+
+      setEditorDocument(doc, "C:\\saved.asrc.json", null, {
+        engine1Label: "エンジン1 (Kotoba Whisper)",
+        engine2Label: "エンジン2 (ReazonSpeech)",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        rowsBySegmentId: {
+          "seg-000001": {
+            engine1Text: "発話1",
+            engine2Text: "発話2",
+            engine1Start: 1.0,
+            engine1End: 4.0,
+            engine2Start: 1.2,
+            engine2End: 4.5,
+          },
+        },
+      });
+      renderEditor();
+
+      expect(isEditorDirty()).toBe(false);
+      const adoptBtn = document.querySelector<HTMLButtonElement>(
+        '.segment-card[data-segment-id="seg-000001"] [data-col="engine2"] .btn-adopt-compare-timestamp'
+      )!;
+      expect(adoptBtn).not.toBeNull();
+      adoptBtn.click();
+
+      expect(getEditorDocument()?.segments[0].start).toBe(1.2);
+      expect(getEditorDocument()?.segments[0].end).toBe(4.5);
+      expect(isEditorDirty()).toBe(true);
+      expect(
+        document.querySelector(
+          '.segment-card[data-segment-id="seg-000001"] [data-col="engine2"] .btn-adopt-compare-timestamp'
+        )
+      ).toBeNull();
+
+      setEditorDocument(null);
+    });
+
+    it("Feature 23: renders correction history (diff-del / diff-ins) for pre-applied text and reverts to originalText on click", () => {
+      document.body.innerHTML = '<div id="page-editor"></div>';
+      bindEditorEvents();
+      const doc = createSampleDocument(1);
+      doc.segments[0].originalText = "私敗人のよう";
+      doc.segments[0].text = "私、廃人のよう";
+      doc.segments[0].status = "edited";
+
+      setEditorDocument(doc, null, null, {
+        engine1Label: "エンジン1 (Kotoba Whisper)",
+        engine2Label: "エンジン2 (ReazonSpeech)",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        rowsBySegmentId: {
+          "seg-000001": { engine1Text: "私敗人のよう", engine2Text: "私俳人のよう" },
+        },
+      });
+      renderEditor();
+
+      const mergedCol = document.querySelector('.segment-card[data-segment-id="seg-000001"] [data-col="merged"]')!;
+      const textarea = mergedCol.querySelector<HTMLTextAreaElement>('textarea[data-field="text"]')!;
+      expect(textarea.value).toBe("私、廃人のよう");
+
+      const historyBox = mergedCol.querySelector(".correction-history-box")!;
+      expect(historyBox).not.toBeNull();
+      expect(historyBox.textContent).toContain("補正履歴");
+      expect(historyBox.querySelector("del.diff-del")?.textContent).toContain("敗");
+      expect(historyBox.querySelector("ins.diff-ins")?.textContent).toContain("廃");
+      expect(mergedCol.querySelector(".proposal-card")).toBeNull();
+
+      const revertBtn = historyBox.querySelector<HTMLButtonElement>(".btn-revert-to-original")!;
+      revertBtn.click();
+
+      expect(getEditorDocument()?.segments[0].text).toBe("私敗人のよう");
+      expect(getEditorDocument()?.segments[0].status).toBe("raw");
+      expect(document.querySelector('.segment-card[data-segment-id="seg-000001"] .correction-history-box')).toBeNull();
+
+      setEditorDocument(null);
+    });
+
+    it("Feature 24: renders Output Settings panel in editor and exports selected formats atomically with overwrite check", async () => {
+      const { resetOutputSettingsStateForTest, setOutputSettingsState } = await import("./output-settings-panel");
+      resetOutputSettingsStateForTest();
+      setOutputSettingsState({
+        outputPath: "C:\\Exports",
+        customBaseName: "edited_out",
+        formats: ["txt", "srt"],
+      });
+
+      document.body.innerHTML = '<div id="page-editor"></div>';
+      const doc = createSampleDocument(1);
+      doc.segments[0].text = "編集済み本文";
+
+      const invokeMock = vi.fn(async (cmd: string): Promise<unknown> => {
+        if (cmd === "resolve_output_directory") return "C:\\Exports";
+        if (cmd === "check_existing_output_files") return [];
+        if (cmd === "save_text_file") return null;
+        if (cmd === "commit_staged_output_files") return null;
+        return null;
+      });
+      setEditorInvoke(invokeMock as any);
+      const dialogSpy = vi.spyOn(statusModule, "showAppDialog").mockResolvedValue(undefined);
+
+      setEditorDocument(doc, null);
+      renderEditor();
+
+      const exportBtn = document.getElementById("editor_exportFormattedBtn") as HTMLButtonElement | null;
+      expect(exportBtn).not.toBeNull();
+      exportBtn!.click();
+
+      await vi.waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith(
+          "commit_staged_output_files",
+          expect.objectContaining({
+            allowOverwrite: false,
+            stagedFiles: expect.arrayContaining([
+              expect.objectContaining({ finalPath: "C:\\Exports\\edited_out.txt" }),
+              expect.objectContaining({ finalPath: "C:\\Exports\\edited_out.srt" }),
+            ]),
+          }),
+        );
+      });
+
+      // Overwrite declined -> aborts before save_text_file / commit_staged_output_files
+      invokeMock.mockClear();
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "resolve_output_directory") return "C:\\Exports";
+        if (cmd === "check_existing_output_files") return ["edited_out.txt"];
+        return null;
+      });
+      const confirmSpy = vi.spyOn(statusModule, "showAppConfirm").mockResolvedValue(false);
+      exportBtn!.click();
+      await vi.waitFor(() => {
+        expect(confirmSpy).toHaveBeenCalled();
+      });
+      expect(invokeMock).not.toHaveBeenCalledWith("save_text_file", expect.anything());
+      expect(invokeMock).not.toHaveBeenCalledWith("commit_staged_output_files", expect.anything());
+
+      dialogSpy.mockRestore();
+      confirmSpy.mockRestore();
+      setEditorInvoke(null);
+      setEditorDocument(null);
+      resetOutputSettingsStateForTest();
+    });
+  });
+
+  describe("Feature 26: Compare Hints in Segment Correction & Context Consistency Check", () => {
+    it("runSegmentLlmCorrection passes compareHints built from currentCompareContext", async () => {
+      const doc = createSampleDocument(3);
+      doc.segments[0].text = "あってもあれか";
+      doc.segments[1].text = "また会う。";
+      doc.segments[1].originalText = "またおう";
+      doc.segments[2].text = "あれだよね？";
+
+      setEditorDocumentWithProposals(doc, new Map(), null, {
+        engine1Label: "Kotoba Whisper v2.0",
+        engine2Label: "ReazonSpeech v2.0",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        rowsBySegmentId: {
+          [doc.segments[0].id]: { engine1Text: "あってもあれか", engine2Text: "あっでも俺か。" },
+          [doc.segments[1].id]: { engine1Text: "またおう", engine2Text: "まだ。" },
+          [doc.segments[2].id]: { engine1Text: "あれだよね?", engine2Text: "あれだよね。" },
+        },
+      });
+
+      const correctMock = vi.fn().mockResolvedValue([
+        {
+          id: "prop-ctx-fix",
+          segmentId: doc.segments[1].id,
+          originalText: "また会う。",
+          correctedText: "まだ。",
+          evidence: [{ type: "context" as const }],
+          explanation: "前後文脈とエンジン2候補に一致",
+        },
+      ]);
+      setCorrectionProviderForTest({ correct: correctMock });
+
+      document.body.innerHTML = renderEditorPage();
+      bindEditorEvents();
+
+      const btn = document.querySelectorAll<HTMLButtonElement>(".btn-segment-llm-stronger")[1];
+      btn.click();
+
+      await vi.waitFor(() => {
+        expect(correctMock).toHaveBeenCalledTimes(1);
+      });
+
+      const req = correctMock.mock.calls[0][0];
+      expect(req.compareHints?.[doc.segments[1].id]).toEqual({
+        engine1Label: "Kotoba Whisper v2.0",
+        engine1Text: "またおう",
+        engine2Label: "ReazonSpeech v2.0",
+        engine2Text: "まだ。",
+      });
+      expect(getActiveProposals().get(doc.segments[1].id)?.[0]?.correctedText).toBe("まだ。");
+
+      setCorrectionProviderForTest(null);
+      setEditorDocument(null);
+    });
+
+    it("#btnEditorContextCheck runs context check, adds adoptable proposals, preserves manual proposals, and skips stale edits", async () => {
+      const doc = createSampleDocument(2);
+      doc.segments[0].text = "また会う。";
+      doc.segments[1].text = "変更前の文";
+
+      const manualProp: CorrectionProposal = {
+        id: "manual-1",
+        segmentId: doc.segments[0].id,
+        originalText: "また会う。",
+        correctedText: "別の手動候補",
+        evidence: [{ type: "dictionary" }],
+        explanation: "辞書",
+      };
+      setEditorDocumentWithProposals(doc, new Map([[doc.segments[0].id, [manualProp]]]), null);
+
+      setContextCheckRunnerForTest(async () => {
+        // Simulate user editing segment 2 in-flight -> should be skipped as stale
+        getEditorDocument()!.segments[1].text = "ユーザーが編集済み";
+        return [
+          {
+            segmentId: doc.segments[0].id,
+            suggestedText: "まだ。",
+            reason: "会話の流れに反するため修正",
+          },
+          {
+            segmentId: doc.segments[1].id,
+            suggestedText: "古い提案",
+            reason: "stale",
+          },
+        ];
+      });
+
+      document.body.innerHTML = renderEditorPage();
+      bindEditorEvents();
+
+      const checkBtn = document.getElementById("btnEditorContextCheck") as HTMLButtonElement;
+      expect(checkBtn).toBeTruthy();
+      checkBtn.click();
+
+      await vi.waitFor(() => {
+        const list = getActiveProposals().get(doc.segments[0].id) || [];
+        expect(list.some((p) => p.evidence.some((e) => e.sourceId === "context-check"))).toBe(true);
+      });
+
+      const seg0Props = getActiveProposals().get(doc.segments[0].id)!;
+      expect(seg0Props).toHaveLength(2);
+      expect(seg0Props[0].id).toBe("manual-1");
+      expect(seg0Props[1].correctedText).toBe("まだ。");
+      expect(seg0Props[1].explanation).toBe("会話の流れに反するため修正");
+      // Stale segment 1 issue was skipped
+      expect(getActiveProposals().get(doc.segments[1].id)).toBeUndefined();
+
+      // 0 issues case preserves existing proposals and shows info dialog
+      const dialogSpy = vi.spyOn(statusModule, "showAppDialog").mockResolvedValue();
+      setContextCheckRunnerForTest(async () => []);
+      checkBtn.click();
+      await vi.waitFor(() => {
+        expect(dialogSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "文脈チェック完了",
+          }),
+        );
+      });
+      expect(getActiveProposals().get(doc.segments[0].id)).toHaveLength(2);
+
+      dialogSpy.mockRestore();
+      setContextCheckRunnerForTest(null);
+      setEditorDocument(null);
     });
   });
 });

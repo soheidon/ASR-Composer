@@ -47,6 +47,7 @@
         "headerImage": "icons/nsis-header.bmp",
         "uninstallerHeaderImage": "icons/nsis-header.bmp",
         "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installerHooks": "nsis/hooks.nsh",
         "languages": ["Japanese"]
       }
     }

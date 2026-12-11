@@ -8,6 +8,7 @@ import {
   isAsrRunning,
   getActiveExecutionType,
   handleAudioFileSelection,
+  resolveMediaDuration,
   getSelectedAudioDurationSec,
   getMultiAsrStaging,
   setMultiAsrStaging,
@@ -830,9 +831,13 @@ describe("multi-asr-ui", () => {
         },
       } as StagedMultiAsrResult;
       const html = renderStagingCardHtml(staging);
-      expect(html).toContain("基準エンジン: ASRエンジン 1");
-      expect(html).toContain("ASRエンジン 1 (基準)");
-      expect(html).toContain("Google単語タイムスタンプ");
+      expect(html).toContain("Multi-ASR 結果比較");
+      expect(html).toContain('id="btnOpenMultiAsrInEditor"');
+      expect(html).not.toContain("multi-asr-compare-grid");
+      const handoff = prepareHandoffData(staging);
+      expect(handoff?.compareContext?.anchorEngineIndex).toBe(1);
+      expect(handoff?.compareContext?.engine1Label).toBe("エンジン1 (ReazonSpeech)");
+      expect(handoff?.compareContext?.engine1WholeText).toBe("local result");
     });
 
     it("Test UI-CMP-2: Compare export payload and failed-anchor rendering do not promote 2nd engine", async () => {
@@ -1171,6 +1176,432 @@ describe("multi-asr-ui", () => {
       });
 
       expect(capturedMode).toBe(expectedMode);
+    });
+
+    it.each(["cli:antigravity", "cli:codex", "api:openai", "api:anthropic"] as const)(
+      "compareモードで %s 設定時に call_correction_llm が呼び出される",
+      async (providerId) => {
+        const doc1 = createMockDocument("C:/test.wav", "test.wav", [
+          { id: "s1", start: 0, end: 2, text: "きょうは晴れ" },
+        ]);
+        const doc2 = createMockDocument("C:/test.wav", "test.wav", [
+          { id: "s2", start: 0, end: 2, text: "今日は晴れ" },
+        ]);
+        const engines = [
+          {
+            engineId: "local:kotoba-whisper",
+            displayName: "Kotoba Whisper",
+            timingGranularity: "segment" as const,
+            runTranscription: vi.fn().mockResolvedValue(doc1),
+          },
+          {
+            engineId: "local:reazonspeech",
+            displayName: "ReazonSpeech v2.0",
+            timingGranularity: "segment" as const,
+            runTranscription: vi.fn().mockResolvedValue(doc2),
+          },
+        ];
+
+        const storageKey = providerId.startsWith("api:") ? providerId.slice(4) : providerId;
+        const mockInvoke = vi.fn().mockImplementation(async (cmd: string) => {
+          if (cmd === "load_api_settings") {
+            return {
+              providers: {
+                [storageKey]: { options: { reasoning_effort: "medium" } },
+              },
+              correction_provider: providerId,
+              correction_model: "test-model",
+              correction_mode: "standard",
+              correction_use_dictionary: false,
+              correction_use_background: false,
+            };
+          }
+          if (cmd === "get_context_files") {
+            return [];
+          }
+          if (cmd === "call_correction_llm") {
+            return {
+              content: JSON.stringify({
+                corrections: [{ segmentId: "s1", correctedText: "今日は晴れ" }],
+              }),
+            };
+          }
+          return null;
+        });
+
+        setSelectedAudioDurationSecForTest(10);
+        await startMultiAsrFromUi({
+          targetFilePath: "C:/test.wav",
+          duration: 10,
+          executionMode: "compare",
+          engines,
+          invokeFn: mockInvoke,
+          useDictionary: false,
+          useBackground: false,
+        });
+
+        expect(mockInvoke).toHaveBeenCalledWith("call_correction_llm", {
+          input: expect.objectContaining({
+            providerId,
+            model: "test-model",
+            reasoningEffort: "medium",
+          }),
+        });
+      },
+    );
+  });
+
+  describe("Feature 17: Rust WAV duration & startMultiAsrFromUi retry", () => {
+    it("resolveMediaDuration resolves via get_audio_duration_secs when invokeFn is provided", async () => {
+      const mockInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "get_audio_duration_secs") return 42.5;
+        return null;
+      });
+      const dur = await resolveMediaDuration(
+        "C:/test/sample.wav",
+        () => true,
+        undefined,
+        mockInvoke as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
+      );
+      expect(dur).toBe(42.5);
+      expect(mockInvoke).toHaveBeenCalledWith("get_audio_duration_secs", {
+        filePath: "C:/test/sample.wav",
+      });
+    });
+
+    it("startMultiAsrFromUi retries handleAudioFileSelection with invokeFn when duration is null and succeeds", async () => {
+      setSelectedAudioDurationSecForTest(null);
+      const mockInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "get_audio_duration_secs") return 15;
+        return null;
+      });
+
+      const runMock = vi.fn(async () =>
+        createMockDocument("C:/test/retry.wav", "retry.wav", [
+          { id: "seg-1", start: 0, end: 5, text: "テスト結果" },
+        ])
+      );
+      const engines = [
+        {
+          engineId: "kotoba-whisper",
+          displayName: "Kotoba Whisper",
+          runTranscription: runMock,
+        },
+        {
+          engineId: "reazonspeech",
+          displayName: "ReazonSpeech",
+          runTranscription: runMock,
+        },
+      ];
+
+      await startMultiAsrFromUi({
+        targetFilePath: "C:/test/retry.wav",
+        executionMode: "compare",
+        engines,
+        invokeFn: mockInvoke as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+        showDialogFn: vi.fn(async () => {}),
+        useDictionary: false,
+        useBackground: false,
+      });
+
+      expect(mockInvoke).toHaveBeenCalledWith("get_audio_duration_secs", {
+        filePath: "C:/test/retry.wav",
+      });
+      expect(getSelectedAudioDurationSec()).toBe(15);
+      expect(runMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("startMultiAsrFromUi shows error dialog when retry via get_audio_duration_secs and audio fallback both fail", async () => {
+      setSelectedAudioDurationSecForTest(null);
+      setAudioFactoryForTest(() => {
+        const listeners: Record<string, Array<() => void>> = {};
+        return {
+          duration: NaN,
+          addEventListener: (ev: string, fn: () => void) => {
+            (listeners[ev] ||= []).push(fn);
+          },
+          removeEventListener: vi.fn(),
+          set src(_v: string) {
+            queueMicrotask(() => {
+              (listeners["error"] || []).forEach((fn) => fn());
+            });
+          },
+        } as unknown as HTMLAudioElement;
+      });
+
+      const showDialogMock = vi.fn(async () => {});
+      const mockInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "get_audio_duration_secs") {
+          throw new Error("無効なWAVファイルです");
+        }
+        return null;
+      });
+
+      await startMultiAsrFromUi({
+        targetFilePath: "C:/test/broken.wav",
+        executionMode: "compare",
+        invokeFn: mockInvoke as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+        showDialogFn: showDialogMock,
+      });
+
+      expect(mockInvoke).toHaveBeenCalledWith("get_audio_duration_secs", {
+        filePath: "C:/test/broken.wav",
+      });
+      expect(showDialogMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "エラー",
+          type: "error",
+        })
+      );
+      expect(getSelectedAudioDurationSec()).toBeNull();
+    });
+  });
+
+  describe("Feature 18: 2-engine compare card scroll & button wrapping CSS", () => {
+    it("styles.css bounds compare-segments-list height with vertical scroll and wraps multi-asr card-actions", () => {
+      const builtinFs = (
+        globalThis as unknown as {
+          process: {
+            getBuiltinModule: (id: string) => {
+              readFileSync: (path: string, encoding: string) => string;
+            };
+          };
+        }
+      ).process.getBuiltinModule("node:fs");
+      const css = builtinFs.readFileSync("src/styles.css", "utf8");
+
+      expect(css).toMatch(/\.compare-segments-list\s*\{[^}]*max-height:\s*220px;[^}]*overflow-y:\s*auto;/s);
+      expect(css).toMatch(/\.multi-asr-compare-column\s+\.compare-segments-list\s*\{[^}]*max-height:\s*160px;/s);
+      expect(css).toMatch(/\.multi-asr-card\s+\.card-actions\s*\{[^}]*flex-wrap:\s*wrap;/s);
+    });
+  });
+
+  describe("Feature 19: simplified compare card & 3-column compareContext handoff", () => {
+    it("renders simplified title + action buttons only for normal compare_ready LLM-corrected completion", () => {
+      const doc1 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "生テキスト1" },
+      ]);
+      const doc2 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s2", start: 0, end: 2, text: "生テキスト2" },
+      ]);
+      const finalDoc = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "補正済み統合テキスト" },
+      ]);
+
+      const staging: StagedMultiAsrResult = {
+        runId: "run-f19-simple",
+        generation: 1,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        result: {
+          status: "compare_ready",
+          engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          correctionStatus: "success",
+          finalDocument: finalDoc,
+          engineRecords: [
+            { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", status: "success", timingGranularity: "segment" },
+            { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", status: "success", timingGranularity: "segment" },
+          ],
+          session: {
+            sessionId: "sess-f19",
+            mediaPath: "C:/test.wav",
+            mediaFileName: "test.wav",
+            expectedDurationSec: 10,
+            anchorEngineId: "local:kotoba-whisper",
+            results: {
+              "local:kotoba-whisper": { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", durationSec: 10, completedAt: "2026-12-11T00:00:00.000Z", timingGranularity: "segment", document: doc1 },
+              "local:reazonspeech": { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", durationSec: 10, completedAt: "2026-12-11T00:00:00.000Z", timingGranularity: "segment", document: doc2 },
+            },
+            createdAt: "2026-12-11T00:00:00.000Z",
+          },
+        },
+      };
+
+      const html = renderStagingCardHtml(staging);
+      expect(html).toContain("Multi-ASR 2エンジン比較LLM補正完了");
+      expect(html).toContain('id="btnOpenMultiAsrInEditor"');
+      expect(html).toContain("正本編集を開く");
+      expect(html).toContain('id="btnCopyMultiAsrCompareJson"');
+      expect(html).not.toContain("card-subtitle");
+      expect(html).not.toContain("card-description");
+      expect(html).not.toContain("compareFinalResultSection");
+      expect(html).not.toContain("multi-asr-compare-grid");
+    });
+
+    it("prepareHandoffData and executeEditorHandoff pass compareContext with aligned rows and unalignedPartnerSegments", async () => {
+      vi.spyOn(editorModule, "isEditorDirty").mockReturnValue(false);
+      const doc1 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "エンジン1発話" },
+      ]);
+      const doc2 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "p1", start: 0, end: 2, text: "エンジン2発話" },
+        { id: "p2", start: 8, end: 10, text: "未一致発話" },
+      ]);
+      const finalDoc = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "統合発話" },
+      ]);
+
+      const staging: StagedMultiAsrResult = {
+        runId: "run-f19-handoff",
+        generation: 1,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        result: {
+          status: "compare_ready",
+          engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          correctionStatus: "success",
+          finalDocument: finalDoc,
+          compareInput: {
+            anchorEngineId: "local:kotoba-whisper",
+            partnerEngineId: "local:reazonspeech",
+            items: [
+              {
+                segmentId: "s1",
+                start: 0,
+                end: 2,
+                speaker: null,
+                anchorEngineId: "local:kotoba-whisper",
+                anchorText: "エンジン1発話",
+                partnerCandidates: [
+                  { engineId: "local:reazonspeech", segmentId: "p1", start: 0, end: 2, text: "エンジン2発話" },
+                ],
+              },
+            ],
+            unalignedPartnerSegments: [
+              { engineId: "local:reazonspeech", segmentId: "p2", start: 8, end: 10, text: "未一致発話" },
+            ],
+          },
+          engineRecords: [
+            { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", status: "success", timingGranularity: "segment" },
+            { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", status: "success", timingGranularity: "segment" },
+          ],
+          session: {
+            sessionId: "sess-f19-2",
+            mediaPath: "C:/test.wav",
+            mediaFileName: "test.wav",
+            expectedDurationSec: 10,
+            anchorEngineId: "local:kotoba-whisper",
+            results: {
+              "local:kotoba-whisper": { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", durationSec: 10, completedAt: "2026-12-11T00:00:00.000Z", timingGranularity: "segment", document: doc1 },
+              "local:reazonspeech": { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", durationSec: 10, completedAt: "2026-12-11T00:00:00.000Z", timingGranularity: "segment", document: doc2 },
+            },
+            createdAt: "2026-12-11T00:00:00.000Z",
+          },
+        },
+      };
+
+      const prepared = prepareHandoffData(staging);
+      expect(prepared?.document).toBe(finalDoc);
+      expect(prepared?.proposalsMap).toBeNull();
+      expect(prepared?.compareContext).toEqual({
+        engine1Label: "エンジン1 (Kotoba Whisper v2.0)",
+        engine2Label: "エンジン2 (ReazonSpeech v2.0)",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        rowsBySegmentId: {
+          s1: {
+            engine1Text: "エンジン1発話",
+            engine2Text: "エンジン2発話",
+            engine1Start: 0,
+            engine1End: 2,
+            engine2Start: 0,
+            engine2End: 2,
+          },
+        },
+        unalignedPartnerSegments: [
+          { engineIndex: 2, start: 8, end: 10, text: "未一致発話" },
+        ],
+        engine1WholeText: undefined,
+        engine2WholeText: undefined,
+      });
+
+      const setDocWithProps = vi.fn();
+      const setDoc = vi.fn();
+      const renderEd = vi.fn();
+      const navigateTo = vi.fn().mockResolvedValue("completed");
+      await executeEditorHandoff(staging, navigateTo, setDocWithProps, setDoc, renderEd);
+      expect(setDoc).toHaveBeenCalledWith(finalDoc, null, null, prepared?.compareContext);
+      expect(setDocWithProps).not.toHaveBeenCalled();
+    });
+
+    it("createMultiAsrEnginesByOrder defers timingGranularity to dynamic derivation for local engines, and buildEditorCompareContext overlaps unalignedPartnerSegments when partnerCandidates is empty", () => {
+      const engines = createMultiAsrEnginesByOrder(["kotoba-whisper", "reazonspeech"], async () => null as never);
+      expect(engines[0].timingGranularity).toBeUndefined();
+      expect(engines[1].timingGranularity).toBeUndefined();
+
+      const doc1 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "私敗人のよう" },
+      ]);
+      const doc2 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "p1", start: 0, end: 2, text: "私俳人のよう" },
+        { id: "p2", start: 8, end: 10, text: "本当に未一致" },
+      ]);
+      const finalDoc = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "私、俳人のよう" },
+      ]);
+
+      const prepared = prepareHandoffData({
+        runId: "run-f19-fallback",
+        generation: 1,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        result: {
+          status: "compare_ready",
+          engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          correctionStatus: "success",
+          finalDocument: finalDoc,
+          compareInput: {
+            anchorEngineId: "local:kotoba-whisper",
+            partnerEngineId: "local:reazonspeech",
+            items: [
+              {
+                segmentId: "s1",
+                start: 0,
+                end: 2,
+                speaker: null,
+                anchorEngineId: "local:kotoba-whisper",
+                anchorText: "私敗人のよう",
+                partnerCandidates: [],
+              },
+            ],
+            unalignedPartnerSegments: [
+              { engineId: "local:reazonspeech", segmentId: "p1", start: 0, end: 2, text: "私俳人のよう" },
+              { engineId: "local:reazonspeech", segmentId: "p2", start: 8, end: 10, text: "本当に未一致" },
+            ],
+          },
+          engineRecords: [
+            { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", status: "success", timingGranularity: "segment" },
+            { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", status: "success", timingGranularity: "whole_audio" },
+          ],
+          session: {
+            sessionId: "sess-f19-fallback",
+            mediaPath: "C:/test.wav",
+            mediaFileName: "test.wav",
+            expectedDurationSec: 10,
+            anchorEngineId: "local:kotoba-whisper",
+            results: {
+              "local:kotoba-whisper": { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", durationSec: 10, completedAt: "2026-12-11T00:00:00.000Z", timingGranularity: "segment", document: doc1 },
+              "local:reazonspeech": { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", durationSec: 10, completedAt: "2026-12-11T00:00:00.000Z", timingGranularity: "whole_audio", document: doc2 },
+            },
+            createdAt: "2026-12-11T00:00:00.000Z",
+          },
+        },
+      });
+
+      expect(prepared?.compareContext?.rowsBySegmentId["s1"]).toEqual({
+        engine1Text: "私敗人のよう",
+        engine2Text: "私俳人のよう",
+        engine1Start: 0,
+        engine1End: 2,
+        engine2Start: undefined,
+        engine2End: undefined,
+      });
+      expect(prepared?.compareContext?.unalignedPartnerSegments).toEqual([
+        { engineIndex: 2, start: 8, end: 10, text: "本当に未一致" },
+      ]);
     });
   });
 });

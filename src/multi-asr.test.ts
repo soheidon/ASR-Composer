@@ -893,4 +893,49 @@ describe("Phase 3A: MultiEngineSession Alignment Execution & Safeguards", () => 
     expect(MIN_ANCHOR_COVERAGE).toBe(0.20);
     expect(MIN_CANDIDATE_COVERAGE).toBe(0.20);
   });
+
+  it("Feature 22: excludes overlapping secondary segments already matched 1:1 (IoU >= 0.8) to another anchor segment", () => {
+    const segs1 = [
+      createSegment("a17", 29.309, 31.115, "他の人たちも別に"),
+      createSegment("a18", 29.393, 34.760, "家族内では別にずっと普通の暮らしみたいな感じだから", "SPEAKER_01"),
+      createSegment("a19", 32.178, 33.359, "普通に生活"),
+    ];
+    const segs2 = [
+      createSegment("b17", 29.309, 31.115, "あまあほかないじゃないですか別に。"),
+      createSegment("b18", 29.393, 34.760, "普通の暮らしみたいな感じだから。", "SPEAKER_01"),
+      createSegment("b19", 32.178, 33.359, "普通に生活。"),
+    ];
+    const session: MultiEngineSession = {
+      sessionId: "sess-f22",
+      mediaPath: "C:\\audio\\sample.wav",
+      mediaFileName: "sample.wav",
+      expectedDurationSec: 40,
+      anchorEngineId: "e1",
+      createdAt: "2026-12-11T00:00:00Z",
+      results: {
+        e1: {
+          engineId: "e1",
+          displayName: "E1",
+          document: createDoc(segs1, "C:\\audio\\sample.wav", "sample.wav", "e1"),
+          durationSec: 40,
+          completedAt: "2026-12-11T00:00:00Z",
+          timingGranularity: "segment",
+        },
+        e2: {
+          engineId: "e2",
+          displayName: "E2",
+          document: createDoc(segs2, "C:\\audio\\sample.wav", "sample.wav", "e2"),
+          durationSec: 40,
+          completedAt: "2026-12-11T00:00:00Z",
+          timingGranularity: "segment",
+        },
+      },
+    };
+
+    const aligned = alignMultiEngineSession(session);
+    const byId = new Map(aligned.groups.map((g) => [g.anchorSegment.id, g.candidates.map((c) => c.sourceSegmentId)]));
+    expect(byId.get("a17")).toEqual(["b17"]);
+    expect(byId.get("a18")).toEqual(["b18"]);
+    expect(byId.get("a19")).toEqual(["b19"]);
+  });
 });

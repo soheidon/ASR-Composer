@@ -6,7 +6,7 @@ import {
   OLLAMA_PROPOSAL_SCHEMA,
   OLLAMA_CORRECTION_SYSTEM_PROMPT,
 } from "./ollama-provider";
-import { createCorrectionRequest } from "./correction";
+import { createCorrectionRequest, adjustCorrectionMode } from "./correction";
 import type { TranscriptDocument, TranscriptSegment } from "./transcript";
 
 function createDummySegment(id: string, text: string, overrides: Partial<TranscriptSegment> = {}): TranscriptSegment {
@@ -448,5 +448,169 @@ describe("OllamaCorrectionProvider", () => {
       segmentEnd: 31,
       percentage: 100,
     });
+  });
+
+  it("providerId が cli:antigravity や api:openai の場合は call_correction_llm を呼び出し既存バリデーションを通す", async () => {
+    for (const providerId of ["cli:antigravity", "api:openai"]) {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        content: JSON.stringify({
+          proposals: [
+            {
+              segmentId: "s1",
+              originalText: "きょうはいい天気",
+              correctedText: "今日はいい天気",
+              evidence: [{ type: "context", description: "漢字変換" }],
+              explanation: "漢字表記",
+            },
+          ],
+        }),
+      });
+
+      const provider = new OllamaCorrectionProvider({
+        providerId,
+        baseUrl: "",
+        model: "test-model",
+        reasoningEffort: "medium",
+        thinkingMode: "non_thinking",
+        invokeTauri: mockInvoke,
+      });
+
+      const proposals = await provider.correct({
+        document: createDummyDoc([createDummySegment("s1", "きょうはいい天気")]),
+        mode: "standard",
+      });
+
+      expect(mockInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({
+          providerId,
+          model: "test-model",
+          reasoningEffort: "medium",
+          thinkingMode: "non_thinking",
+        }),
+      });
+      expect(proposals).toHaveLength(1);
+      expect(proposals[0].correctedText).toBe("今日はいい天気");
+    }
+  });
+
+  it("adjustCorrectionMode が全5段階を stronger / gentler の2方向へ1段階ずつ調整・クランプする", () => {
+    expect(adjustCorrectionMode("minimal", "gentler")).toBe("minimal");
+    expect(adjustCorrectionMode("minimal", "stronger")).toBe("conservative");
+    expect(adjustCorrectionMode("conservative", "gentler")).toBe("minimal");
+    expect(adjustCorrectionMode("conservative", "stronger")).toBe("standard");
+    expect(adjustCorrectionMode("standard", "gentler")).toBe("conservative");
+    expect(adjustCorrectionMode("standard", "stronger")).toBe("moderate");
+    expect(adjustCorrectionMode("moderate", "gentler")).toBe("standard");
+    expect(adjustCorrectionMode("moderate", "stronger")).toBe("aggressive");
+    expect(adjustCorrectionMode("aggressive", "gentler")).toBe("moderate");
+    expect(adjustCorrectionMode("aggressive", "stronger")).toBe("aggressive");
+  });
+
+  it("targetSegmentIds 指定時は重複排除・実在検証し、前後各5件の文脈付きで1リクエストのみ送信し対象外提案を拒否する", async () => {
+    const segs = Array.from({ length: 14 }, (_, i) =>
+      createDummySegment(`s${i + 1}`, `発話${i + 1}`),
+    );
+    const doc = createDummyDoc(segs);
+
+    for (const direction of ["stronger", "gentler"] as const) {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        message: {
+          content: JSON.stringify({
+            proposals: [
+              {
+                segmentId: "s7",
+                originalText: "発話7",
+                correctedText: direction === "stronger" ? "発話7（強め）" : "発話7（控えめ）",
+                evidence: [{ type: "context" }],
+                explanation: "テスト",
+              },
+              {
+                segmentId: "s5",
+                originalText: "発話5",
+                correctedText: "対象外コンテキスト汚染",
+                evidence: [{ type: "context" }],
+                explanation: "不正",
+              },
+            ],
+          }),
+        },
+      });
+
+      const provider = new OllamaCorrectionProvider({
+        baseUrl: "http://localhost:11434",
+        model: "test-model",
+        invokeTauri: mockInvoke,
+      });
+
+      const proposals = await provider.correct({
+        document: doc,
+        mode: "moderate",
+        targetSegmentIds: ["s7", "s7"],
+        adjustmentDirection: direction,
+      });
+
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+      const sentMessages = mockInvoke.mock.calls[0][1].input.messages as Array<{
+        role: string;
+        content: string;
+      }>;
+      const sysPrompt = sentMessages.find((m) => m.role === "system")!.content;
+      const userPrompt = sentMessages.find((m) => m.role === "user")!.content;
+
+      expect(sysPrompt).toContain(direction === "stronger" ? "強め補正" : "控えめ補正");
+      expect(sysPrompt).toContain("同じ会話の連続した前後最大5件の発話");
+      // 前5件 (s2..s6) と 後5件 (s8..s12) が参照コンテキストに含まれ、s1/s13 は含まれない
+      expect(userPrompt).toContain("(ID: s2)");
+      expect(userPrompt).toContain("(ID: s6)");
+      expect(userPrompt).toContain("(ID: s8)");
+      expect(userPrompt).toContain("(ID: s12)");
+      expect(userPrompt).not.toContain("(ID: s1)");
+      expect(userPrompt).not.toContain("(ID: s13)");
+
+      expect(proposals).toHaveLength(1);
+      expect(proposals[0].segmentId).toBe("s7");
+    }
+  });
+
+  it("存在しない targetSegmentIds 指定時は LLM を呼び出さず空配列を返す", async () => {
+    const doc = createDummyDoc([createDummySegment("s1", "発話1")]);
+    const mockInvoke = vi.fn();
+    const provider = new OllamaCorrectionProvider({ invokeTauri: mockInvoke });
+
+    const res = await provider.correct({
+      document: doc,
+      targetSegmentIds: ["non-existent-id"],
+      adjustmentDirection: "stronger",
+    });
+
+    expect(res).toEqual([]);
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("buildChunkUserPrompt に originalText と compareHints（2エンジン候補）を併記する", () => {
+    const seg1 = createDummySegment("seg-22", "あってもあれか");
+    const seg2 = {
+      ...createDummySegment("seg-23", "また会う。"),
+      originalText: "またおう",
+    };
+    const seg3 = createDummySegment("seg-24", "あれだよね？");
+
+    const prompt = buildChunkUserPrompt(
+      [seg2],
+      [seg1],
+      [seg3],
+      undefined,
+      undefined,
+      {
+        "seg-23": {
+          engine1Label: "Kotoba Whisper v2.0",
+          engine1Text: "またおう",
+          engine2Label: "ReazonSpeech v2.0",
+          engine2Text: "まだ。",
+        },
+      },
+    );
+
+    expect(prompt).toContain("(ID: seg-23) [SPEAKER_00] また会う。 (原文: またおう | 比較: Kotoba Whisper v2.0: またおう / ReazonSpeech v2.0: まだ。)");
   });
 });

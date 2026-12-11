@@ -33,8 +33,11 @@ export interface SynthesisProvider {
 }
 
 export interface OllamaSynthesisProviderConfig {
+  providerId?: string;
   baseUrl?: string;
   model?: string;
+  reasoningEffort?: string;
+  thinkingMode?: string;
   timeoutSecs?: number;
   numPredict?: number;
   think?: boolean;
@@ -232,8 +235,11 @@ export function buildSynthesisUserPrompt(
  * Ollama をバックエンドとする Multi-ASR 統合補正プロバイダー
  */
 export class OllamaSynthesisProvider implements SynthesisProvider {
+  private providerId: string;
   private baseUrl: string;
   private model: string;
+  private reasoningEffort?: string;
+  private thinkingMode?: string;
   private timeoutSecs: number;
   private numPredict: number;
   private think: boolean;
@@ -241,8 +247,11 @@ export class OllamaSynthesisProvider implements SynthesisProvider {
   private invokeTauriFn?: InvokeFn;
 
   constructor(config: OllamaSynthesisProviderConfig = {}) {
+    this.providerId = config.providerId || "ollama";
     this.baseUrl = config.baseUrl || "http://localhost:11434";
     this.model = config.model || "qwen2.5:7b-instruct";
+    this.reasoningEffort = config.reasoningEffort;
+    this.thinkingMode = config.thinkingMode;
     this.timeoutSecs = config.timeoutSecs || 120;
     this.numPredict = config.numPredict ?? DEFAULT_NUM_PREDICT;
     this.think = config.think ?? false;
@@ -285,20 +294,34 @@ export class OllamaSynthesisProvider implements SynthesisProvider {
 
     let rawResponse: unknown;
     try {
-      rawResponse = await this.callTauri<unknown>("call_ollama_chat", {
-        input: {
-          baseUrl: this.baseUrl,
-          model: this.model,
-          messages,
-          format: OLLAMA_SYNTHESIS_SCHEMA,
-          options: {
-            temperature: this.temperature,
-            num_predict: this.numPredict,
-          },
-          think: this.think,
-          timeoutSecs: this.timeoutSecs,
-        },
-      });
+      rawResponse =
+        this.providerId === "ollama"
+          ? await this.callTauri<unknown>("call_ollama_chat", {
+              input: {
+                baseUrl: this.baseUrl,
+                model: this.model,
+                messages,
+                format: OLLAMA_SYNTHESIS_SCHEMA,
+                options: {
+                  temperature: this.temperature,
+                  num_predict: this.numPredict,
+                },
+                think: this.think,
+                timeoutSecs: this.timeoutSecs,
+              },
+            })
+          : await this.callTauri<unknown>("call_correction_llm", {
+              input: {
+                providerId: this.providerId,
+                model: this.model,
+                baseUrl: this.baseUrl || undefined,
+                reasoningEffort: this.reasoningEffort,
+                thinkingMode: this.thinkingMode,
+                messages,
+                jsonSchema: OLLAMA_SYNTHESIS_SCHEMA,
+                timeoutSecs: this.timeoutSecs,
+              },
+            });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Ollama API error: ${msg}`);
@@ -307,7 +330,9 @@ export class OllamaSynthesisProvider implements SynthesisProvider {
     let contentStr: string;
     if (typeof rawResponse === "object" && rawResponse !== null) {
       const respObj = rawResponse as Record<string, unknown>;
-      if ("message" in respObj) {
+      if ("content" in respObj && typeof respObj.content === "string") {
+        contentStr = respObj.content;
+      } else if ("message" in respObj) {
         const msg = (respObj as { message?: { content?: unknown } }).message;
         if (typeof msg?.content === "string") {
           contentStr = msg.content;
