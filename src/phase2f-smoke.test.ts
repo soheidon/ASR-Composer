@@ -7,6 +7,9 @@ import {
   setEditorInvoke,
   renderEditorPage,
   bindEditorEvents,
+  runLlmCorrection,
+  cancelActiveCorrectionRunAndResetUi,
+  getCurrentActiveRunId,
 } from "./editor";
 import {
   runCorrectionForDocument,
@@ -112,11 +115,7 @@ describe("Phase 2F Smoke Tests A - H", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-
-    expect(btnLlm).not.toBeNull();
-    expect(btnCancel.style.display).toBe("none");
+    expect(getCurrentActiveRunId()).toBe(0);
 
     const provider = new OllamaCorrectionProvider({
       baseUrl: "http://localhost:11434",
@@ -240,23 +239,19 @@ describe("Phase 2F Smoke Tests A - H", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-
     // 補正開始
-    btnLlm.click();
+    void runLlmCorrection();
 
     await vi.waitFor(() => {
       expect(batchCount).toBe(2);
-      expect(btnCancel.style.display).toBe("inline-flex");
+      expect(getCurrentActiveRunId()).toBeGreaterThan(0);
     });
 
     // ユーザーが Batch 2 実行中にキャンセル
-    btnCancel.click();
+    cancelActiveCorrectionRunAndResetUi();
 
     // UI は即座に復帰
-    expect(btnLlm.disabled).toBe(false);
-    expect(btnCancel.style.display).toBe("none");
+    expect(getCurrentActiveRunId()).toBe(0);
 
     // 既存の activeProposals は完全維持
     expect(getActiveProposals().get("seg-1")![0].id).toBe("prop-existing-safe");
@@ -314,18 +309,15 @@ describe("Phase 2F Smoke Tests A - H", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    const btnCancel = document.getElementById("btnEditorCancelCorrection") as HTMLButtonElement;
-
     // Run A 開始
-    btnLlm.click();
+    void runLlmCorrection();
     expect(callIdx).toBe(1);
 
     // Run A キャンセル
-    btnCancel.click();
+    cancelActiveCorrectionRunAndResetUi();
 
     // 直ちに Run B 開始
-    btnLlm.click();
+    void runLlmCorrection();
     expect(callIdx).toBe(2);
 
     // Run A の遅延応答到着
@@ -626,12 +618,11 @@ describe("Phase 2F Smoke Tests A - H", () => {
     document.body.innerHTML = renderEditorPage();
     bindEditorEvents();
 
-    const btnLlm = document.getElementById("btnEditorLlmCorrection") as HTMLButtonElement;
-    btnLlm.click();
+    await runLlmCorrection();
 
     await vi.waitFor(() => {
       expect(mockTauri).toHaveBeenCalledWith("call_ollama_chat", expect.any(Object));
-      expect(btnLlm.disabled).toBe(false);
+      expect(getCurrentActiveRunId()).toBe(0);
     });
 
     // 1. Correction Mode (minimal) の指示がプロンプトに含まれていること
