@@ -419,4 +419,361 @@ ADHD,注意欠如多動症,medical,`;
       expect(res.dictionary_path).toBe("D:\\custom\\dict.csv");
     });
   });
+
+  describe("v0.8.0 Phase 5: validateDictionaryCsvDetailed", () => {
+    it("returns passed for valid CSV with canonical, variants, category, note", async () => {
+      const { validateDictionaryCsvDetailed } = await import("./correction-context");
+      const res = validateDictionaryCsvDetailed(
+        "canonical,variants,category,note\n宇多津,うたづ|うたつ,地名,香川県\n"
+      );
+      expect(res.status).toBe("passed");
+      expect(res.entryCount).toBe(1);
+      expect(res.errors).toEqual([]);
+      expect(res.warnings).toEqual([]);
+      expect(res.summary).toContain("合格");
+    });
+
+    it("returns failed with specific header guidance for headerless 2-column CSV", async () => {
+      const { validateDictionaryCsvDetailed } = await import("./correction-context");
+      const res = validateDictionaryCsvDetailed("あべ,安部\nうたづ,宇多津\n");
+      expect(res.status).toBe("failed");
+      expect(res.errors.some((e) => e.includes("あべ, 安部"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("canonical"))).toBe(true);
+      expect(res.summary).toContain("不合格");
+    });
+
+    it("returns failed for empty CSV, header-only CSV, and syntax errors", async () => {
+      const { validateDictionaryCsvDetailed } = await import("./correction-context");
+
+      const emptyRes = validateDictionaryCsvDetailed("");
+      expect(emptyRes.status).toBe("failed");
+
+      const headerOnlyRes = validateDictionaryCsvDetailed("canonical,variants,category,note\n");
+      expect(headerOnlyRes.status).toBe("failed");
+      expect(headerOnlyRes.errors.some((e) => e.includes("1件以上"))).toBe(true);
+
+      const syntaxRes = validateDictionaryCsvDetailed('canonical,variants\n"unclosed,a\n');
+      expect(syntaxRes.status).toBe("failed");
+      expect(syntaxRes.errors.some((e) => e.includes("行 2"))).toBe(true);
+    });
+
+    it("returns passed with warnings for missing variants column and duplicate canonical", async () => {
+      const { validateDictionaryCsvDetailed } = await import("./correction-context");
+      const res = validateDictionaryCsvDetailed("canonical\n宇多津\n宇多津\n");
+      expect(res.status).toBe("passed");
+      expect(res.entryCount).toBe(2);
+      expect(res.warnings.some((w) => w.includes("variants"))).toBe(true);
+      expect(res.warnings.some((w) => w.includes("重複"))).toBe(true);
+    });
+
+    it("fixDictionaryCsvWithLlm calls call_ollama_chat for ollama and call_correction_llm for api/cli", async () => {
+      const { fixDictionaryCsvWithLlm } = await import("./correction-context");
+
+      // 1. Ollama
+      const ollamaInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            correction_provider: "ollama",
+            correction_model: "gemma4:26b",
+            providers: { ollama: { base_url: "http://localhost:11434", default_model: "gemma4:26b" } },
+          };
+        }
+        if (cmd === "call_ollama_chat") {
+          return {
+            message: {
+              content: JSON.stringify({
+                csv: "canonical,variants,category,note\n安部,あべ,,\n宇多津,うたづ,,\n",
+              }),
+            },
+          };
+        }
+        throw new Error(`Unexpected: ${cmd}`);
+      });
+
+      const resOllama = await fixDictionaryCsvWithLlm({
+        csvContent: "あべ,安部\nうたづ,宇多津\n",
+        errors: ["必須列 'canonical' が含まれていません。"],
+        invokeFn: ollamaInvoke as any,
+      });
+      expect(resOllama.providerId).toBe("ollama");
+      expect(resOllama.csv).toContain("canonical,variants,category,note");
+      expect(ollamaInvoke).toHaveBeenCalledWith("call_ollama_chat", {
+        input: expect.objectContaining({ model: "gemma4:26b", think: false }),
+      });
+
+      // 2. CLI (cli:codex)
+      const cliInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            correction_provider: "cli:codex",
+            correction_model: "gpt-6-luna",
+            providers: {},
+          };
+        }
+        if (cmd === "call_correction_llm") {
+          return {
+            content: JSON.stringify({
+              csv: "canonical,variants,category,note\n宇多津,うたづ,,\n",
+            }),
+          };
+        }
+        throw new Error(`Unexpected: ${cmd}`);
+      });
+
+      const resCli = await fixDictionaryCsvWithLlm({
+        csvContent: "うたづ,宇多津\n",
+        errors: ["必須列 'canonical' が含まれていません。"],
+        invokeFn: cliInvoke as any,
+      });
+      expect(resCli.providerId).toBe("cli:codex");
+      expect(cliInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({ providerId: "cli:codex", model: "gpt-6-luna" }),
+      });
+    });
+
+    it("supports providerOverride for ollama, api:*, cli:* with baseUrl fallback and rejects empty model", async () => {
+      const { fixDictionaryCsvWithLlm } = await import("./correction-context");
+      // 1. Empty / whitespace model is rejected immediately
+      await expect(
+        fixDictionaryCsvWithLlm({
+          csvContent: "あべ,安部\n",
+          errors: ["err"],
+          invokeFn: vi.fn() as any,
+          providerOverride: { providerId: "ollama", model: "   " },
+        }),
+      ).rejects.toThrow("使用");
+
+      // 2. Ollama override with omitted baseUrl falls back to load_api_settings base_url and passes think=true
+      const ollamaInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            correction_provider: "cli:codex",
+            correction_model: "gpt-6-luna",
+            providers: { ollama: { base_url: "http://127.0.0.1:11435" } },
+          };
+        }
+        if (cmd === "call_ollama_chat") {
+          return {
+            message: {
+              content: JSON.stringify({
+                csv: "canonical,variants,category,note\n安部,あべ,,\n",
+              }),
+            },
+          };
+        }
+        throw new Error(`Unexpected: ${cmd}`);
+      });
+
+      const resOllama = await fixDictionaryCsvWithLlm({
+        csvContent: "あべ,安部\n",
+        errors: ["err"],
+        invokeFn: ollamaInvoke as any,
+        providerOverride: {
+          providerId: "ollama",
+          model: "gemma4:26b",
+          thinkingMode: "thinking",
+        },
+      });
+      expect(resOllama.providerId).toBe("ollama");
+      expect(resOllama.model).toBe("gemma4:26b");
+      expect(ollamaInvoke).toHaveBeenCalledWith("call_ollama_chat", {
+        input: expect.objectContaining({
+          baseUrl: "http://127.0.0.1:11435",
+          model: "gemma4:26b",
+          think: true,
+        }),
+      });
+
+      // 3. API override with omitted baseUrl falls back to catalog/settings and passes thinkingMode/reasoningEffort
+      const apiInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            correction_provider: "ollama",
+            correction_model: "gemma4:26b",
+            providers: {},
+          };
+        }
+        if (cmd === "call_correction_llm") {
+          return {
+            content: JSON.stringify({
+              csv: "canonical,variants,category,note\n宇多津,うたづ,,\n",
+            }),
+          };
+        }
+        throw new Error(`Unexpected: ${cmd}`);
+      });
+
+      const resApi = await fixDictionaryCsvWithLlm({
+        csvContent: "うたづ,宇多津\n",
+        errors: ["err"],
+        invokeFn: apiInvoke as any,
+        providerOverride: {
+          providerId: "api:deepseek",
+          model: "deepseek-v4-pro",
+          thinkingMode: "thinking",
+          reasoningEffort: "high",
+        },
+      });
+      expect(resApi.providerId).toBe("api:deepseek");
+      expect(apiInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({
+          providerId: "api:deepseek",
+          model: "deepseek-v4-pro",
+          baseUrl: "https://api.deepseek.com",
+          thinkingMode: "thinking",
+          reasoningEffort: "high",
+        }),
+      });
+
+      // 4. CLI override routes to call_correction_llm with reasoningEffort and no baseUrl
+      const cliInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "call_correction_llm") {
+          return {
+            content: JSON.stringify({
+              csv: "canonical,variants,category,note\n宇多津,うたづ,,\n",
+            }),
+          };
+        }
+        throw new Error(`Unexpected: ${cmd}`);
+      });
+
+      const resCli = await fixDictionaryCsvWithLlm({
+        csvContent: "うたづ,宇多津\n",
+        errors: ["err"],
+        invokeFn: cliInvoke as any,
+        providerOverride: {
+          providerId: "cli:codex",
+          model: "gpt-6-luna",
+          reasoningEffort: "xhigh",
+        },
+      });
+      expect(resCli.providerId).toBe("cli:codex");
+      expect(cliInvoke).toHaveBeenCalledWith("call_correction_llm", {
+        input: expect.objectContaining({
+          providerId: "cli:codex",
+          model: "gpt-6-luna",
+          baseUrl: undefined,
+          reasoningEffort: "xhigh",
+        }),
+      });
+    });
+
+    it("serializeCsvRows formats RFC 4180 CSV and round-trips with parseCsv", async () => {
+      const { parseCsv, serializeCsvRows } = await import("./correction-context");
+      const rows = [
+        ["canonical", "variants", "category", "note"],
+        ["宇多津", "うたづ|うたつ", "地名", "香川県, 四国"],
+        ["\"引用\"語", "いんよう", "", "改行\nあり"],
+      ];
+      const csv = serializeCsvRows(rows);
+      expect(csv).toContain("\"香川県, 四国\"");
+      expect(csv).toContain("\"\"\"引用\"\"語\"");
+      expect(csv).toContain("\"改行\nあり\"");
+
+      const parsed = parseCsv(csv);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.rows).toEqual(rows);
+      }
+
+      // CR / CRLF cells are quoted by serializeCsvRows and normalized to LF by parseCsv
+      const crCsv = serializeCsvRows([["a\rb", "c\r\nd"]]);
+      expect(crCsv).toBe("\"a\rb\",\"c\r\nd\"");
+      const crParsed = parseCsv(crCsv);
+      expect(crParsed.ok).toBe(true);
+      if (crParsed.ok) {
+        expect(crParsed.rows).toEqual([["a\nb", "c\nd"]]);
+      }
+
+      expect(serializeCsvRows([])).toBe("");
+    });
+
+    it("expandDictionaryVariantsForPrompt expands yotsugana variants (づ↔ず, ぢ↔じ) and leaves unrelated kana unchanged", async () => {
+      const { expandDictionaryVariantsForPrompt } = await import("./correction");
+      expect(expandDictionaryVariantsForPrompt(["うたづ"])).toEqual(["うたづ", "うたず"]);
+      expect(expandDictionaryVariantsForPrompt(["うたづ", "うたず", "打たず"])).toEqual([
+        "うたづ",
+        "うたず",
+        "打たず",
+        "打たづ",
+      ]);
+      expect(expandDictionaryVariantsForPrompt(["ぢもと"])).toEqual(["ぢもと", "じもと"]);
+      expect(expandDictionaryVariantsForPrompt(["たかまつ", "まるがめ"])).toEqual([
+        "たかまつ",
+        "まるがめ",
+      ]);
+    });
+
+    it(".sample/glossary/glossary_utazu.csv passes validation and includes strengthened misrecognition variants", async () => {
+      const { validateDictionaryCsvDetailed, parseDictionaryCsv } = await import("./correction-context");
+      const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+        readFileSync: (path: string, encoding: string) => string;
+      };
+      const csvText = builtinFs.readFileSync(".sample/glossary/glossary_utazu.csv", "utf8");
+      const validation = validateDictionaryCsvDetailed(csvText);
+      expect(validation.status).toBe("passed");
+
+      const parsed = parseDictionaryCsv(csvText);
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      const byCanonical = new Map(parsed.entries.map((e) => [e.canonical, e]));
+      expect(byCanonical.get("宇多津")?.variants).toEqual(
+        expect.arrayContaining(["うたづ", "うたず", "打たず"]),
+      );
+      expect(byCanonical.get("宇多津臨海公園")?.variants).toEqual(
+        expect.arrayContaining(["打たず臨海公園"]),
+      );
+      expect(byCanonical.get("青ノ山")?.variants).toEqual(expect.arrayContaining(["青野山"]));
+      expect(byCanonical.get("郷照寺")?.variants).toEqual(expect.arrayContaining(["松隆寺"]));
+      expect(byCanonical.get("猪熊弦一郎")?.variants).toEqual(
+        expect.arrayContaining(["猪熊源一郎"]),
+      );
+      expect(byCanonical.get("富熊")?.variants).toEqual(expect.arrayContaining(["富隈"]));
+    });
+
+    it("enrichDictionaryCsvWithYotsuganaVariants adds づ↔ず/ぢ↔じ to CSV variants while preserving trailing newline and empty variants", async () => {
+      const { enrichDictionaryCsvWithYotsuganaVariants } = await import("./correction-context");
+
+      // With trailing newline
+      const withNl = "canonical,variants,category,note\n宇多津,うたづ|打たず,地名,\n丸亀,まるがめ,,\n空白,,,\n";
+      expect(enrichDictionaryCsvWithYotsuganaVariants(withNl)).toBe(
+        "canonical,variants,category,note\n宇多津,うたづ|うたず|打たず|打たづ,地名,\n丸亀,まるがめ,,\n空白,,,\n",
+      );
+
+      // Without trailing newline
+      const noNl = "canonical,variants\n宇多津,うたず";
+      expect(enrichDictionaryCsvWithYotsuganaVariants(noNl)).toBe("canonical,variants\n宇多津,うたず|うたづ");
+
+      // Missing variants column or syntax error -> unchanged
+      expect(enrichDictionaryCsvWithYotsuganaVariants("canonical\n宇多津\n")).toBe("canonical\n宇多津\n");
+      expect(enrichDictionaryCsvWithYotsuganaVariants('canonical,variants\n"unclosed')).toBe(
+        'canonical,variants\n"unclosed',
+      );
+    });
+
+    it("fixDictionaryCsvWithLlm automatically enriches returned CSV with yotsugana variants and instructs LLM to include homophone variants", async () => {
+      const { fixDictionaryCsvWithLlm } = await import("./correction-context");
+      const mockInvoke = vi.fn(async (cmd: string, _args?: any) => {
+        if (cmd === "call_correction_llm") {
+          return {
+            content: JSON.stringify({
+              csv: "canonical,variants,category,note\n宇多津,うたづ,,\n",
+            }),
+          };
+        }
+        throw new Error(`Unexpected: ${cmd}`);
+      });
+
+      const res = await fixDictionaryCsvWithLlm({
+        csvContent: "うたづ,宇多津\n",
+        errors: ["err"],
+        invokeFn: mockInvoke as any,
+        providerOverride: { providerId: "cli:codex", model: "gpt-6-luna" },
+      });
+
+      expect(res.csv).toBe("canonical,variants,category,note\n宇多津,うたづ|うたず,,\n");
+      const callArgs = mockInvoke.mock.calls[0][1] as any;
+      expect(callArgs.input.messages[0].content).toContain("うたづ|うたず|打たず");
+    });
+  });
 });

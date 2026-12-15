@@ -8,6 +8,8 @@ import {
   type CorrectionMode,
   type CorrectionAdjustmentDirection,
   DEFAULT_CORRECTION_MODE,
+  expandDictionaryVariantsForPrompt,
+  selectRelevantDictionaryEntries,
   type CorrectionProgressCallback,
   createCorrectionProgress,
   parseRawProposalCandidates,
@@ -15,6 +17,7 @@ import {
   promoteCandidateToProposal,
 } from "./correction";
 import type { TranscriptSegment } from "./transcript";
+import { appendAppLog } from "./app-log";
 
 export const CHUNK_SIZE = 15;
 export const CONTEXT_BEFORE = 2;
@@ -34,7 +37,6 @@ export const OLLAMA_PROPOSAL_SCHEMA = {
         type: "object",
         properties: {
           segmentId: { type: "string" },
-          originalText: { type: "string" },
           correctedText: { type: "string" },
           evidence: {
             type: "array",
@@ -52,7 +54,7 @@ export const OLLAMA_PROPOSAL_SCHEMA = {
           explanation: { type: "string" },
           confidence: { type: "number" },
         },
-        required: ["segmentId", "originalText", "correctedText", "evidence", "explanation"],
+        required: ["segmentId", "correctedText", "evidence", "explanation"],
         additionalProperties: false,
       },
     },
@@ -134,12 +136,18 @@ ${directive}${directionDirective}
 4. 話し言葉のニュアンス維持: 「〜じゃなくて」「〜なんですけど」等の口語表現を勝手に書き言葉へ変えたり、敬体/常体を全面統一しないでください。
 5. 参照コンテキストの保護: 【参照コンテキスト (Reference Context)】のセグメントは文脈理解のためだけに参照し、絶対に proposal を出力しないでください。
 6. 背景情報の扱い: 背景情報（background.txt / 話者メモ）に記載されているだけの事実を発話へ勝手に追加しないでください。
+7. 数値表記の維持: 原文中の算用数字と漢数字の表記形式（例:「2年生」「八十八か所」「78番」）を勝手に相互変換しないでください。
 
 【コンテキストの権威性 (Authority Hierarchy)】
 1. 対象セグメントの原文: 発話内容そのもの（最優先の正本）。
 2. 用語辞書 (dictionary): 正式表記を判断する強い補助根拠（ただし発話にない語の無差別挿入は禁止）。
 3. 背景情報 (background): 候補選択・専門領域理解のための弱い文脈情報。
 4. 参照コンテキスト (context): 前後文脈理解のみ（補正対象外）。
+
+【用語辞書の優先適用ルール】
+- 修正幅（minimal / conservative / standard 等）に関わらず、発話中に用語辞書の正式表記（canonical）・誤読/表記ゆれ（variants、および づ/ず・ぢ/じ の音韻ゆれ）に一致する語、または同音異字・漢字誤変換（例:「打たず」→「宇多津」、「青野山」→「青ノ山」、「猪熊源一郎」→「猪熊弦一郎」、「富隈」→「富熊」）が含まれ、前後の話題・地名・文脈と整合する場合は、元の漢字が文として自然に見えても用語辞書の正式表記へ最優先で置換してください。
+- 複合固有名詞（最長一致）と誤挿入助詞の吸収: 辞書に複合固有名詞（例:「イオンタウン宇多津」「宇多津臨海公園」等）が存在し、ASR が語の途中に不要な助詞（「を」「の」等）を誤挿入して分断している場合（例:「イオンタウンを打たずで」）は、部分置換（「イオンタウンを宇多津で」）にとどめず不要な助詞を取り除いて複合固有名詞の canonical（「イオンタウン宇多津で」）へ統合してください。
+- 既存正表記の保護と厳密転写: 原文に既に辞書の正式表記（例:「宇多津町」）が正しく含まれている箇所を別の漢字や混成表記（例:「宇打津町」）へ改変しないでください。置換時は必ず辞書の canonical を一字一句そのまま転写してください。
 
 【根拠 (evidence)】
 - dictionary: 用語辞書に合致する表記
@@ -194,13 +202,25 @@ export function buildChunkUserPrompt(
   const parts: string[] = [];
 
   if (dictionary && dictionary.length > 0) {
-    parts.push("【用語辞書（正式表記の強い補助根拠・背景情報より優先）】");
-    for (const entry of dictionary) {
-      const vars = entry.variants.length > 0 ? ` (誤読/表記ゆれ: ${entry.variants.join(", ")})` : "";
-      const note = entry.note ? ` [注記: ${entry.note}]` : "";
-      parts.push(`- 正式表記: ${entry.canonical}${vars}${note}`);
+    const chunkTexts: string[] = [];
+    for (const seg of [...contextBefore, ...targetSegments, ...contextAfter]) {
+      if (seg.text) chunkTexts.push(seg.text);
+      if (seg.originalText && seg.originalText !== seg.text) chunkTexts.push(seg.originalText);
+      const hint = compareHints?.[seg.id];
+      if (hint?.engine1Text) chunkTexts.push(hint.engine1Text);
+      if (hint?.engine2Text) chunkTexts.push(hint.engine2Text);
     }
-    parts.push("");
+    const relevantDictionary = selectRelevantDictionaryEntries(dictionary, chunkTexts);
+    if (relevantDictionary.length > 0) {
+      parts.push("【用語辞書（正式表記の強い補助根拠・背景情報より優先）】");
+      for (const entry of relevantDictionary) {
+        const expanded = expandDictionaryVariantsForPrompt(entry.variants);
+        const vars = expanded.length > 0 ? ` (誤読/表記ゆれ: ${expanded.join(", ")})` : "";
+        const note = entry.note ? ` [注記: ${entry.note}]` : "";
+        parts.push(`- 正式表記: ${entry.canonical}${vars}${note}`);
+      }
+      parts.push("");
+    }
   }
 
   if (context && context.backgroundText.trim().length > 0) {
@@ -240,7 +260,8 @@ export function buildChunkUserPrompt(
   return parts.join("\n");
 }
 
-export const DEFAULT_NUM_PREDICT = 1024;
+export const DEFAULT_NUM_PREDICT = 4096;
+export const DEFAULT_NUM_CTX = 8192;
 
 export type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -251,6 +272,7 @@ export interface OllamaCorrectionProviderConfig {
   reasoningEffort?: string;
   thinkingMode?: string;
   timeoutSecs?: number;
+  numCtx?: number;
   numPredict?: number;
   think?: boolean;
   invokeTauri?: InvokeFn;
@@ -265,6 +287,7 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
   private reasoningEffort?: string;
   private thinkingMode?: string;
   private timeoutSecs: number;
+  private numCtx: number;
   private numPredict: number;
   private think: boolean;
   private invokeTauriFn?: InvokeFn;
@@ -278,6 +301,7 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
     this.reasoningEffort = config.reasoningEffort;
     this.thinkingMode = config.thinkingMode;
     this.timeoutSecs = config.timeoutSecs || 120;
+    this.numCtx = config.numCtx ?? DEFAULT_NUM_CTX;
     this.numPredict = config.numPredict ?? DEFAULT_NUM_PREDICT;
     this.think = config.think ?? false;
     this.invokeTauriFn = config.invokeTauri;
@@ -427,6 +451,7 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
                 format: OLLAMA_PROPOSAL_SCHEMA,
                 options: {
                   temperature: 0,
+                  num_ctx: this.numCtx,
                   num_predict: this.numPredict,
                 },
                 think: this.think,
@@ -524,15 +549,39 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
         );
       }
 
-      // 候補抽出
-      const { candidates } = parseRawProposalCandidates(parsedJson);
+      // 候補抽出（originalText 省略時は対象セグメントの正規テキストで補完）
+      const targetTextById = new Map(targetSegments.map((s) => [s.id, s.text]));
+      const { candidates, discardedCount } = parseRawProposalCandidates(parsedJson, {
+        defaultOriginalTextBySegmentId: targetTextById,
+      });
+
+      appendAppLog("info", "LLM補正", "チャンク応答を受信", {
+        chunk: `${chunkIdx + 1}/${totalChunks}`,
+        providerId: this.providerId,
+        doneReason: doneReason ?? null,
+        promptEvalCount: promptEvalCount ?? null,
+        evalCount: evalCount ?? null,
+        contentLength: contentStr.length,
+        candidatesCount: candidates.length,
+        discardedCount,
+      });
 
       // セマンティックバリデーション ＆ 信頼済み提案への昇格
       for (const cand of candidates) {
         const seg = allSegmentsMap.get(cand.segmentId);
-        const val = validateProposalCandidate(cand, seg, allowedTargetIds);
+        const normalizedCand =
+          seg && allowedTargetIds.has(cand.segmentId)
+            ? { ...cand, originalText: seg.text }
+            : cand;
+        const val = validateProposalCandidate(normalizedCand, seg, allowedTargetIds);
         if (val.valid) {
-          allProposals.push(promoteCandidateToProposal(cand, this.idGenerator));
+          allProposals.push(promoteCandidateToProposal(normalizedCand, this.idGenerator));
+        } else {
+          appendAppLog("warn", "LLM補正", "提案候補を破棄しました", {
+            chunk: `${chunkIdx + 1}/${totalChunks}`,
+            segmentId: cand.segmentId,
+            errors: val.errors,
+          });
         }
       }
 

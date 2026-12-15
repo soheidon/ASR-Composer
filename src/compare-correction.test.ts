@@ -285,6 +285,153 @@ describe("compare-correction.ts", () => {
     }
   });
 
+  it("OllamaCompareCorrectionProvider が ollama 指定時に call_ollama_chat を input ラッパー付きで呼び出す", async () => {
+    const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+    const mockInvoke = vi.fn().mockResolvedValue({
+      message: {
+        content: JSON.stringify({
+          corrections: [{ segmentId: "gword-1", correctedText: "今日" }],
+        }),
+      },
+    });
+    const provider = new OllamaCompareCorrectionProvider({
+      providerId: "ollama",
+      baseUrl: "http://localhost:11434",
+      model: "gemma4:e4b",
+      invokeTauri: mockInvoke as any,
+    });
+
+    const out = await provider.correctBatch({
+      anchorEngineId: "e1",
+      partnerEngineId: "e2",
+      targets: [
+        {
+          segmentId: "gword-1",
+          start: 0,
+          end: 1,
+          speaker: "S1",
+          anchorEngineId: "e1",
+          anchorText: "きょう",
+          partnerCandidates: [],
+        },
+      ],
+      unalignedPartnerSegments: [],
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("call_ollama_chat", {
+      input: expect.objectContaining({
+        baseUrl: "http://localhost:11434",
+        model: "gemma4:e4b",
+        messages: expect.any(Array),
+        format: expect.any(Object),
+        options: {
+          temperature: 0,
+          num_ctx: 8192,
+          num_predict: 2048,
+        },
+        think: false,
+        timeoutSecs: 120,
+      }),
+    });
+    expect(out).toEqual([{ segmentId: "gword-1", correctedText: "今日" }]);
+  });
+
+  it("OllamaCompareCorrectionProvider がコンストラクタ引数で think / numCtx / numPredict / timeoutSecs を上書きできる", async () => {
+    const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+    const mockInvoke = vi.fn().mockResolvedValue({
+      message: {
+        content: JSON.stringify({
+          corrections: [{ segmentId: "gword-1", correctedText: "今日" }],
+        }),
+      },
+    });
+    const provider = new OllamaCompareCorrectionProvider({
+      providerId: "ollama",
+      baseUrl: "http://localhost:11434",
+      model: "gemma4:26b",
+      think: true,
+      numCtx: 16384,
+      numPredict: 4096,
+      timeoutSecs: 180,
+      invokeTauri: mockInvoke as any,
+    });
+
+    await provider.correctBatch({
+      anchorEngineId: "e1",
+      partnerEngineId: "e2",
+      targets: [
+        {
+          segmentId: "gword-1",
+          start: 0,
+          end: 1,
+          speaker: "S1",
+          anchorEngineId: "e1",
+          anchorText: "きょう",
+          partnerCandidates: [],
+        },
+      ],
+      unalignedPartnerSegments: [],
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("call_ollama_chat", {
+      input: expect.objectContaining({
+        options: {
+          temperature: 0,
+          num_ctx: 16384,
+          num_predict: 4096,
+        },
+        think: true,
+        timeoutSecs: 180,
+      }),
+    });
+  });
+
+  it("done_reason === 'length' による空応答・JSON途中切断時に上限到達エラーを返す", async () => {
+    const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+    const baseReq = {
+      anchorEngineId: "e1",
+      partnerEngineId: "e2",
+      targets: [
+        {
+          segmentId: "gword-1",
+          start: 0,
+          end: 1,
+          speaker: "S1",
+          anchorEngineId: "e1",
+          anchorText: "きょう",
+          partnerCandidates: [],
+        },
+      ],
+      unalignedPartnerSegments: [],
+    };
+
+    const emptyLengthInvoke = vi.fn().mockResolvedValue({
+      message: { content: "" },
+      done_reason: "length",
+      eval_count: 579,
+    });
+    const p1 = new OllamaCompareCorrectionProvider({
+      providerId: "ollama",
+      baseUrl: "http://localhost:11434",
+      model: "gemma4:26b",
+      invokeTauri: emptyLengthInvoke as any,
+    });
+    await expect(p1.correctBatch(baseReq)).rejects.toThrow("done_reason: length, eval_count: 579");
+
+    const truncatedJsonInvoke = vi.fn().mockResolvedValue({
+      message: { content: "- incomplete" },
+      done_reason: "length",
+      eval_count: 579,
+    });
+    const p2 = new OllamaCompareCorrectionProvider({
+      providerId: "ollama",
+      baseUrl: "http://localhost:11434",
+      model: "gemma4:26b",
+      invokeTauri: truncatedJsonInvoke as any,
+    });
+    await expect(p2.correctBatch(baseReq)).rejects.toThrow("done_reason: length, eval_count: 579");
+  });
+
   describe("Feature 20: mode directive, homophone context guidance, and batch contextBefore/contextAfter", () => {
     it("includes buildCorrectionModeDirective and homophone context correction instruction in system prompt", async () => {
       let capturedMessages: Array<{ role: string; content: string }> = [];
@@ -419,6 +566,217 @@ describe("compare-correction.ts", () => {
       expect(batchRequests[2].contextBefore.map((x: any) => x.segmentId)).toEqual(["s6", "s7", "s8", "s9", "s10"]);
       expect(batchRequests[2].contextAfter).toHaveLength(0);
       expect(batchRequests[2].partnerWholeTextWithoutTiming).toBe("相手全体テキスト");
+    });
+  });
+
+  describe("v0.8.0 Phase 3: app-log DOM非依存動作と比較LLM補正ログ出力", () => {
+    it("app-log works safely without document (typeof document === 'undefined')", async () => {
+      const { appendAppLog, clearAppLog, getAppLogText } = await import("./app-log");
+      vi.stubGlobal("document", undefined);
+      try {
+        clearAppLog();
+        appendAppLog("info", "比較LLM補正", "非DOMテスト", { count: 1 });
+        expect(getAppLogText()).toContain("[INFO] [比較LLM補正] 非DOMテスト");
+        clearAppLog();
+        expect(getAppLogText()).toBe("");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("logs batch request, response metadata, and missing segmentId diagnostics to app-log", async () => {
+      const { clearAppLog, getAppLogText } = await import("./app-log");
+      const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+      clearAppLog();
+
+      const mockInvoke = vi.fn().mockResolvedValue({
+        message: {
+          content: JSON.stringify({
+            corrections: [{ segmentId: "seg-1", correctedText: "補正済み1" }],
+          }),
+        },
+        done_reason: "stop",
+        prompt_eval_count: 3500,
+        eval_count: 120,
+      });
+
+      const provider = new OllamaCompareCorrectionProvider({
+        providerId: "ollama",
+        baseUrl: "http://localhost:11434",
+        model: "gemma4:26b",
+        invokeTauri: mockInvoke as any,
+      });
+
+      await expect(
+        provider.correctBatch({
+          anchorEngineId: "e1",
+          partnerEngineId: "e2",
+          targets: [
+            { segmentId: "seg-1", start: 0, end: 1, speaker: null, anchorEngineId: "e1", anchorText: "a", partnerCandidates: [] },
+            { segmentId: "seg-2", start: 1, end: 2, speaker: null, anchorEngineId: "e1", anchorText: "b", partnerCandidates: [] },
+          ],
+          unalignedPartnerSegments: [],
+        })
+      ).rejects.toThrow('必須の segmentId が欠落しています: "seg-2"');
+
+      const logText = getAppLogText();
+      expect(logText).toContain("[INFO] [比較LLM補正] バッチリクエスト送信");
+      expect(logText).toContain("[INFO] [比較LLM補正] バッチ応答を受信");
+      expect(logText).toContain('"prompt_eval_count":3500');
+      expect(logText).toContain('"eval_count":120');
+      expect(logText).toContain('[ERROR] [比較LLM補正] LLM比較補正の出力に必須の segmentId が欠落しています: "seg-2"');
+      expect(logText).toContain('"missingIds":["seg-2"]');
+    });
+
+    it("formats Tauri structured IPC error objects instead of [object Object] and logs them", async () => {
+      const { clearAppLog, getAppLogText } = await import("./app-log");
+      const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+      clearAppLog();
+
+      const mockInvoke = vi.fn().mockRejectedValue({
+        kind: "timeout",
+        message: "DeepSeek API timed out after 45s",
+      });
+
+      const provider = new OllamaCompareCorrectionProvider({
+        providerId: "api:deepseek",
+        baseUrl: "",
+        model: "deepseek-v4-pro",
+        invokeTauri: mockInvoke as any,
+      });
+
+      await expect(
+        provider.correctBatch({
+          anchorEngineId: "e1",
+          partnerEngineId: "e2",
+          targets: [
+            { segmentId: "seg-1", start: 0, end: 1, speaker: null, anchorEngineId: "e1", anchorText: "a", partnerCandidates: [] },
+          ],
+          unalignedPartnerSegments: [],
+        })
+      ).rejects.toThrow("[timeout] DeepSeek API timed out after 45s");
+
+      const logText = getAppLogText();
+      expect(logText).toContain("[ERROR] [比較LLM補正] LLM呼び出しエラー");
+      expect(logText).toContain("[timeout] DeepSeek API timed out after 45s");
+      expect(logText).not.toContain("[object Object]");
+    });
+
+    it("includes dictionary priority rule and expanded yotsugana variants in compare prompt payload", async () => {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        content: JSON.stringify({
+          corrections: [{ segmentId: "seg-1", correctedText: "宇多津に住んでいます" }],
+        }),
+      });
+
+      const provider = new OllamaCompareCorrectionProvider({
+        providerId: "ollama",
+        baseUrl: "http://127.0.0.1:11434",
+        model: "gemma4:26b",
+        invokeTauri: mockInvoke as any,
+      });
+
+      await provider.correctBatch({
+        anchorEngineId: "e1",
+        partnerEngineId: "e2",
+        dictionary: [{ id: "d1", canonical: "宇多津", variants: ["うたづ"] }],
+        targets: [
+          {
+            segmentId: "seg-1",
+            start: 0,
+            end: 1,
+            speaker: null,
+            anchorEngineId: "e1",
+            anchorText: "うたずに住んでいます",
+            partnerCandidates: [],
+          },
+        ],
+        unalignedPartnerSegments: [],
+      });
+
+      const callArgs = mockInvoke.mock.calls[0][1];
+      const messages = callArgs.input.messages as Array<{ role: string; content: string }>;
+      expect(messages[0].content).toContain("用語辞書の優先適用");
+      const userPayload = JSON.parse(messages[1].content);
+      expect(userPayload.dictionary[0].variants).toEqual(["うたづ", "うたず"]);
+    });
+
+    it("includes longest compound & canonical protection rules and filters large dictionary using partnerCandidates and batch context", async () => {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        content: JSON.stringify({
+          corrections: [{ segmentId: "seg-1", correctedText: "イオンタウン宇多津で待ち合わせ" }],
+        }),
+      });
+
+      const provider = new OllamaCompareCorrectionProvider({
+        providerId: "ollama",
+        baseUrl: "http://127.0.0.1:11434",
+        model: "gemma4:26b",
+        invokeTauri: mockInvoke as any,
+      });
+
+      const largeDict = Array.from({ length: 120 }, (_, i) => ({
+        id: `noise-${i}`,
+        canonical: `無関係項目${i}`,
+        variants: [`むかんけい${i}`],
+      }));
+      largeDict.push({
+        id: "target-compound",
+        canonical: "イオンタウン宇多津",
+        variants: ["いおんたうんうたづ"],
+      });
+      largeDict.push({
+        id: "target-context",
+        canonical: "宇多津臨海公園",
+        variants: ["うたづりんかいこうえん"],
+      });
+
+      await provider.correctBatch({
+        anchorEngineId: "e1",
+        partnerEngineId: "e2",
+        dictionary: largeDict,
+        contextBefore: [
+          {
+            segmentId: "seg-0",
+            start: 0,
+            end: 1,
+            speaker: null,
+            anchorEngineId: "e1",
+            anchorText: "打たず臨海公園の近くで",
+            partnerCandidates: [],
+          },
+        ],
+        targets: [
+          {
+            segmentId: "seg-1",
+            start: 1,
+            end: 2,
+            speaker: null,
+            anchorEngineId: "e1",
+            anchorText: "待ち合わせ",
+            partnerCandidates: [
+              {
+                engineId: "e2",
+                segmentId: "p-1",
+                start: 1,
+                end: 2,
+                text: "イオンタウンを打たずで待ち合わせ",
+              },
+            ],
+          },
+        ],
+        unalignedPartnerSegments: [],
+      });
+
+      const callArgs = mockInvoke.mock.calls[0][1];
+      const messages = callArgs.input.messages as Array<{ role: string; content: string }>;
+      expect(messages[0].content).toContain("複合固有名詞（最長一致）と誤挿入助詞の吸収");
+      expect(messages[0].content).toContain("既存正表記の保護");
+      const userPayload = JSON.parse(messages[1].content);
+      const ids = userPayload.dictionary.map((d: any) => d.id);
+      expect(ids).toContain("target-compound");
+      expect(ids).toContain("target-context");
+      expect(ids).not.toContain("noise-119");
     });
   });
 });

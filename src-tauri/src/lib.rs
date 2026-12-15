@@ -773,6 +773,212 @@ fn read_context_files_from_dir(
     )
 }
 
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_no_symlink_ancestors(path: &std::path::Path) -> Result<(), String> {
+    let mut current = Some(path);
+    while let Some(p) = current {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(format!(
+                        "シンボリックリンク／リパースポイントを含むパスへは書き込めません: {}",
+                        p.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "パスのメタデータ確認に失敗しました ({}): {}",
+                    p.display(),
+                    e
+                ));
+            }
+        }
+        current = p.parent();
+    }
+    Ok(())
+}
+
+pub(crate) fn save_context_content_to_path(
+    expected_path: &str,
+    target_path: &std::path::Path,
+    allowed_extensions: &[&str],
+    content: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let expected_norm = expected_path.trim().replace('/', "\\");
+    let target_norm = target_path.to_string_lossy().replace('/', "\\");
+    if expected_norm.is_empty() {
+        return Err("保存対象のファイルパスが指定されていません。".to_string());
+    }
+    #[cfg(windows)]
+    let paths_match = expected_norm.eq_ignore_ascii_case(&target_norm);
+    #[cfg(not(windows))]
+    let paths_match = expected_norm == target_norm;
+    if !paths_match {
+        return Err(
+            "保存対象のファイルパスが変更されています。再読込してから保存してください。".to_string(),
+        );
+    }
+
+    if target_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("不正な相対パス指定（..）を含むため保存できません。".to_string());
+    }
+
+    let ext_ok = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            allowed_extensions
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+        .unwrap_or(false);
+    if !ext_ok {
+        let allowed_str = allowed_extensions
+            .iter()
+            .map(|e| format!(".{e}"))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        return Err(format!(
+            "保存対象ファイルの拡張子は {} である必要があります。",
+            allowed_str
+        ));
+    }
+
+    ensure_no_symlink_ancestors(target_path)?;
+
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("保存先フォルダの作成に失敗しました: {e}"))?;
+            ensure_no_symlink_ancestors(parent)?;
+        }
+    }
+    let pre_open_parent_canonical = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(|e| format!("保存先ディレクトリの正規化に失敗しました: {e}"))?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts
+        .open(target_path)
+        .map_err(|e| format!("ファイルのオープンに失敗しました: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("ファイルのメタデータ取得に失敗しました: {e}"))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "シンボリックリンク／リパースポイントへは書き込めません: {}",
+            target_path.display()
+        ));
+    }
+    // 書き込み前に祖先ディレクトリが差し替えられていないか再検証
+    if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_no_symlink_ancestors(parent)?;
+        if let Some(expected_canon) = pre_open_parent_canonical {
+            let post_canon = std::fs::canonicalize(parent)
+                .map_err(|e| format!("保存先ディレクトリの再検証に失敗しました: {e}"))?;
+            if post_canon != expected_canon {
+                return Err("保存先ディレクトリが操作中に変更されたため書き込みを中止しました。".to_string());
+            }
+        }
+    }
+
+    file.set_len(0)
+        .map_err(|e| format!("ファイルの初期化に失敗しました: {e}"))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("ファイルへの書き込みに失敗しました: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("ファイルの同期に失敗しました: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn save_dictionary_content_to_path(
+    expected_path: &str,
+    target_path: &std::path::Path,
+    content: &str,
+) -> Result<(), String> {
+    save_context_content_to_path(expected_path, target_path, &["csv"], content)
+}
+
+#[tauri::command]
+fn save_correction_background_content(
+    app: tauri::AppHandle,
+    expected_path: String,
+    content: String,
+) -> Result<CorrectionContextPaths, String> {
+    let dir = get_correction_context_dir(&app)?;
+    let settings = load_settings(&app);
+    let (dict_path, _, bg_path, _) =
+        resolve_effective_context_paths_from_settings(&dir, &settings);
+
+    save_context_content_to_path(&expected_path, &bg_path, &["txt", "md"], &content)?;
+
+    Ok(CorrectionContextPaths {
+        dir: dir.to_string_lossy().to_string(),
+        dictionary_path: dict_path.to_string_lossy().to_string(),
+        background_path: bg_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn save_correction_dictionary_content(
+    app: tauri::AppHandle,
+    expected_path: String,
+    content: String,
+) -> Result<CorrectionContextPaths, String> {
+    let dir = get_correction_context_dir(&app)?;
+    let settings = load_settings(&app);
+    let (dict_path, _, bg_path, _) =
+        resolve_effective_context_paths_from_settings(&dir, &settings);
+
+    save_dictionary_content_to_path(&expected_path, &dict_path, &content)?;
+
+    Ok(CorrectionContextPaths {
+        dir: dir.to_string_lossy().to_string(),
+        dictionary_path: dict_path.to_string_lossy().to_string(),
+        background_path: bg_path.to_string_lossy().to_string(),
+    })
+}
+
 #[tauri::command]
 fn read_correction_context_files(
     app: tauri::AppHandle,
@@ -6515,6 +6721,8 @@ pub fn run() {
             open_correction_folder,
             open_correction_file,
             read_correction_context_files,
+            save_correction_dictionary_content,
+            save_correction_background_content,
             get_node_prerequisites_status,
             open_node_download_page,
             check_node_winget_status,
@@ -10871,6 +11079,152 @@ mod tests {
         ensure_initial_context_file(&test_file, "header1,header2\n").expect("second call");
         let content2 = fs::read_to_string(&test_file).expect("read after second call");
         assert_eq!(content2, "custom,data,line1\ncustom,data,line2\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_dictionary_content_to_path_success_mismatch_and_symlink_rejection() {
+        let dir = std::env::temp_dir().join(format!("asr_test_save_dict_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let target = dir.join("dictionary.csv");
+        let target_str = target.to_string_lossy().to_string();
+
+        // 1. 正常保存と上書き
+        save_dictionary_content_to_path(&target_str, &target, "canonical,variants\n宇多津,うたづ\n")
+            .expect("initial save");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read"),
+            "canonical,variants\n宇多津,うたづ\n"
+        );
+        save_dictionary_content_to_path(&target_str, &target, "canonical,variants\n丸亀,まるがめ\n")
+            .expect("overwrite save");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read"),
+            "canonical,variants\n丸亀,まるがめ\n"
+        );
+
+        // 2. expected_path 不一致は拒否
+        let other = dir.join("other.csv").to_string_lossy().to_string();
+        let mismatch_err = save_dictionary_content_to_path(&other, &target, "canonical\nA\n")
+            .expect_err("mismatch must fail");
+        assert!(mismatch_err.contains("変更されています"));
+
+        // 3. 親ディレクトリがジャンクション（リパースポイント）の場合は拒否
+        #[cfg(windows)]
+        {
+            let real_dir = dir.join("real_sub");
+            fs::create_dir_all(&real_dir).expect("create real_sub");
+            let junction_dir = dir.join("junction_sub");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &real_dir.to_string_lossy(),
+                ])
+                .status()
+                .expect("mklink /J");
+            if status.success() {
+                let via_junction = junction_dir.join("dictionary.csv");
+                let j_str = via_junction.to_string_lossy().to_string();
+                let j_err = save_dictionary_content_to_path(&j_str, &via_junction, "canonical\nA\n")
+                    .expect_err("junction parent must be rejected");
+                assert!(j_err.contains("シンボリックリンク"));
+            }
+
+            // 4. 対象ファイル自体がシンボリックリンクの場合は拒否（権限がある場合）
+            let link_target = dir.join("link_target.csv");
+            fs::write(&link_target, "canonical\nX\n").expect("write link_target");
+            let sym_file = dir.join("sym.csv");
+            if std::os::windows::fs::symlink_file(&link_target, &sym_file).is_ok() {
+                let s_str = sym_file.to_string_lossy().to_string();
+                let s_err = save_dictionary_content_to_path(&s_str, &sym_file, "canonical\nY\n")
+                    .expect_err("symlink file must be rejected");
+                assert!(s_err.contains("シンボリックリンク"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_context_content_to_path_background_extensions_traversal_and_links() {
+        let dir = std::env::temp_dir().join(format!("asr_test_save_bg_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        // 1. .txt と .md は保存成功
+        let txt_path = dir.join("background.txt");
+        let txt_str = txt_path.to_string_lossy().to_string();
+        save_context_content_to_path(&txt_str, &txt_path, &["txt", "md"], "背景情報1")
+            .expect("save .txt");
+        assert_eq!(fs::read_to_string(&txt_path).expect("read"), "背景情報1");
+
+        let md_path = dir.join("background.md");
+        let md_str = md_path.to_string_lossy().to_string();
+        save_context_content_to_path(&md_str, &md_path, &["txt", "md"], "# 背景情報")
+            .expect("save .md");
+        assert_eq!(fs::read_to_string(&md_path).expect("read"), "# 背景情報");
+
+        // 2. 許可外拡張子 (.exe, .csv) は拒否
+        let exe_path = dir.join("evil.exe");
+        let exe_str = exe_path.to_string_lossy().to_string();
+        let ext_err = save_context_content_to_path(&exe_str, &exe_path, &["txt", "md"], "x")
+            .expect_err("disallowed ext must fail");
+        assert!(ext_err.contains("拡張子"));
+
+        // 3. save_dictionary_content_to_path の .csv 専用契約が維持されること
+        let txt_as_dict_err = save_dictionary_content_to_path(&txt_str, &txt_path, "canonical\nA\n")
+            .expect_err("dictionary helper must still reject .txt");
+        assert!(txt_as_dict_err.contains(".csv"));
+
+        // 4. ParentDir (..) 成分を含むパスは拒否
+        let dotdot = dir.join("sub").join("..").join("background.txt");
+        let dotdot_str = dotdot.to_string_lossy().to_string();
+        let dd_err = save_context_content_to_path(&dotdot_str, &dotdot, &["txt", "md"], "x")
+            .expect_err("parent dir .. must fail");
+        assert!(dd_err.contains(".."));
+
+        // 5. expected_path 不一致は拒否
+        let mismatch_err = save_context_content_to_path(&md_str, &txt_path, &["txt", "md"], "x")
+            .expect_err("mismatch must fail");
+        assert!(mismatch_err.contains("変更されています"));
+
+        // 6. 親ディレクトリジャンクションおよび対象ファイルシンボリックリンクの拒否
+        #[cfg(windows)]
+        {
+            let real_dir = dir.join("real_bg");
+            fs::create_dir_all(&real_dir).expect("create real_bg");
+            let junction_dir = dir.join("junction_bg");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &real_dir.to_string_lossy(),
+                ])
+                .status()
+                .expect("mklink /J");
+            if status.success() {
+                let via_j = junction_dir.join("background.txt");
+                let j_str = via_j.to_string_lossy().to_string();
+                let j_err = save_context_content_to_path(&j_str, &via_j, &["txt", "md"], "x")
+                    .expect_err("junction parent must fail");
+                assert!(j_err.contains("シンボリックリンク"));
+            }
+
+            let link_target = dir.join("target_bg.txt");
+            fs::write(&link_target, "orig").expect("write target");
+            let sym_file = dir.join("sym_bg.txt");
+            if std::os::windows::fs::symlink_file(&link_target, &sym_file).is_ok() {
+                let s_str = sym_file.to_string_lossy().to_string();
+                let s_err = save_context_content_to_path(&s_str, &sym_file, &["txt", "md"], "x")
+                    .expect_err("symlink file must fail");
+                assert!(s_err.contains("シンボリックリンク"));
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

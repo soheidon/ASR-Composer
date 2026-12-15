@@ -1,5 +1,25 @@
 import "./styles.css";
+import { appendAppLog, clearAppLog, getAppLogText, syncAppLogUi } from "./app-log";
+export { appendAppLog, clearAppLog, getAppLogText };
 import { setStatusBadge, classifyFetchError, populateModelSelect, showAppDialog, showAppConfirm } from "./status";
+import {
+  encodeCorrectionCompositeValue,
+  getCorrectionThinkingAndEffortConfig,
+  mountCorrectionLlmSelector,
+  parseCompositeCorrectionSelection,
+  populateCorrectionModelSelect as populateCorrectionModelSelectBase,
+  renderCorrectionLlmSelectorHtml,
+  toCorrectionUiSelection,
+  type CorrectionLlmSelectorController,
+  type CorrectionUiSelection,
+} from "./correction-llm-selector";
+export {
+  encodeCorrectionCompositeValue,
+  getCorrectionThinkingAndEffortConfig,
+  parseCompositeCorrectionSelection,
+  toCorrectionUiSelection,
+  type CorrectionUiSelection,
+};
 import {
   buildExpectedOutputFileNames,
   buildOutputBaseName,
@@ -31,7 +51,6 @@ import {
 } from "./features/gateway-api-settings";
 import { getModelDisplayName } from "./config/modelDisplayNames";
 import {
-  MODEL_CAPABILITIES,
   getCodexReviewerModels,
   getDeepSeekReviewerModels,
   getAntigravityCliModels,
@@ -85,6 +104,10 @@ import {
   isEditorDirty,
 } from "./editor";
 import {
+  createDictTableEditor,
+  type DictTableEditorController,
+} from "./dict-table-editor";
+import {
   convertGoogleRawResponseToTranscriptDocument,
   type GoogleSttRawResponse,
 } from "./google-stt";
@@ -96,6 +119,7 @@ import {
   saveCorrectionSettings,
 } from "./correction-settings";
 import {
+  applyProposal,
   runCorrectionForDocument,
   formatCorrectionProgress,
   type CorrectionProposal,
@@ -103,16 +127,22 @@ import {
 } from "./correction";
 import { OllamaCorrectionProvider } from "./ollama-provider";
 import {
+  enrichDictionaryCsvWithYotsuganaVariants,
   loadCorrectionContext,
   openCorrectionFile,
   getCorrectionContextPaths,
+  parseCsv,
   setCorrectionContextPath,
+  validateDictionaryCsvDetailed,
+  fixDictionaryCsvWithLlm,
+  type DictionaryValidationReport,
 } from "./correction-context";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { CliToolsSettingsPanel, type CliToolsSettingsPanelProps } from "./features/cli-tools";
 import {
   acquireExecutionLock,
+  isAsrRunning,
   releaseExecutionLock,
   handleAudioFileSelection,
   getSelectedAudioDurationSec,
@@ -120,7 +150,9 @@ import {
   syncMultiAsrUiFromState,
   executeEditorHandoff,
   startMultiAsrFromUi,
+  retryMultiAsrCompareCorrectionFromUi,
   buildCompareExportPayload,
+  getMultiAsrResultText,
   MULTI_ASR_ENGINE_CATALOG,
 } from "./multi-asr-ui";
 import type { MultiAsrExecutionMode } from "./multi-asr-orchestrator";
@@ -164,82 +196,6 @@ export function setTauriInvokeForTest(fn: InvokeFn | null): void {
 export interface ParsedCorrectionSelection {
   provider: string;
   model: string;
-}
-
-export interface CorrectionUiSelection {
-  providerCategory: "ollama" | "api" | "cli";
-  modelValue: string;
-}
-
-export function encodeCorrectionCompositeValue(subProvider: string, modelId: string): string {
-  return JSON.stringify([subProvider, modelId]);
-}
-
-export function parseCompositeCorrectionSelection(
-  providerCategory: string,
-  modelValue: string,
-): ParsedCorrectionSelection {
-  const category = providerCategory === "api" || providerCategory === "cli" ? providerCategory : "ollama";
-  const raw = (modelValue || "").trim();
-  if (category === "ollama") {
-    return { provider: "ollama", model: raw };
-  }
-  if (!raw) {
-    return { provider: category, model: "" };
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 2 &&
-      typeof parsed[0] === "string" &&
-      typeof parsed[1] === "string"
-    ) {
-      const subProvider = parsed[0].trim();
-      const modelId = parsed[1].trim();
-      const expectedPrefix = category === "api" ? "api:" : "cli:";
-      if (subProvider.startsWith(expectedPrefix) && subProvider.length > expectedPrefix.length) {
-        return { provider: subProvider, model: modelId };
-      }
-    }
-  } catch {
-    // Fall through to fail-closed category-only selection
-  }
-  return { provider: category, model: "" };
-}
-
-export function toCorrectionUiSelection(
-  savedProvider: string | undefined,
-  savedModel: string | undefined,
-): CorrectionUiSelection {
-  const provider = (savedProvider || "").trim();
-  const model = (savedModel || "").trim();
-  if (provider === "api") {
-    return { providerCategory: "api", modelValue: "" };
-  }
-  if (provider.startsWith("api:") && provider.length > 4) {
-    return {
-      providerCategory: "api",
-      modelValue: encodeCorrectionCompositeValue(provider, model),
-    };
-  }
-  if (provider === "cli") {
-    return { providerCategory: "cli", modelValue: "" };
-  }
-  if (provider.startsWith("cli:") && provider.length > 4) {
-    return {
-      providerCategory: "cli",
-      modelValue: encodeCorrectionCompositeValue(provider, model),
-    };
-  }
-  return { providerCategory: "ollama", modelValue: model };
-}
-
-function buildCorrectionProviderSelectOptionsHtml(): string {
-  return `
-                <option value="ollama">Ollama</option>
-                <option value="api">API</option>
-                <option value="cli">CLI</option>`;
 }
 
 const transcribePage = `
@@ -297,24 +253,39 @@ const transcribePage = `
         <section class="section-card" id="multiAsrResultSection" style="display:none"></section>
 
         <section class="section-card" id="resultSection" style="display:none">
-          <h3 class="section-header">
-            <span class="section-title">文字起こし結果</span>
-            <span id="correctionStatusBadge" style="margin-left: 12px; font-size: 13px; font-weight: normal; color: var(--color-primary, #2563eb); display: none;"></span>
-            <button class="btn btn-secondary btn-sm" id="btnCancelAutoCorrection" type="button" style="display: none; margin-left: 8px; font-size: 12px; padding: 2px 8px; height: 26px;">
-              <span class="material-symbols-outlined" style="font-size: 16px;">cancel</span>
-              キャンセル
-            </button>
-          </h3>
-          <textarea class="result-textarea" id="resultText" readonly rows="6"></textarea>
-          <div class="result-actions">
-            <button class="btn-ghost" id="copyResultBtn">コピー</button>
-            <button class="btn-ghost" id="saveResultBtn">保存</button>
-            <button class="btn-primary" id="openEditorBtn" style="display:none">
-              <span class="material-symbols-outlined">edit_note</span>
-              正本編集を開く
-            </button>
+          <div class="multi-asr-card card-success" id="singleAsrResultCard">
+            <h3 class="section-header card-header">
+              <span class="material-symbols-outlined icon-success" id="singleAsrResultIcon">check_circle</span>
+              <span class="card-header-titles">
+                <span class="section-title card-title" id="singleAsrResultTitle">文字起こし完了</span>
+              </span>
+              <span id="correctionStatusBadge" style="margin-left: 12px; font-size: 13px; font-weight: normal; color: var(--color-primary, #2563eb); display: none;"></span>
+              <button class="btn btn-secondary btn-sm" id="btnCancelAutoCorrection" type="button" style="display: none; margin-left: 8px; font-size: 12px; padding: 2px 8px; height: 26px;">
+                <span class="material-symbols-outlined" style="font-size: 16px;">cancel</span>
+                キャンセル
+              </button>
+            </h3>
+            <textarea class="result-textarea" id="resultText" readonly rows="6" style="display: none;"></textarea>
+            <div class="result-actions card-actions">
+              <button class="btn btn-primary" id="btnRetrySingleAsrCorrection" type="button" style="display:none">
+                <span class="material-symbols-outlined">auto_fix_high</span>
+                <span>LLM補正を再実行</span>
+              </button>
+              <button class="btn btn-primary" id="openEditorBtn" type="button" style="display:none">
+                <span class="material-symbols-outlined">edit_note</span>
+                <span>正本編集を開く</span>
+              </button>
+              <button class="btn btn-secondary" id="copyResultBtn" type="button">
+                <span class="material-symbols-outlined">content_copy</span>
+                <span>コピー</span>
+              </button>
+              <button class="btn btn-secondary" id="saveResultBtn" type="button">
+                <span class="material-symbols-outlined">save</span>
+                <span>保存</span>
+              </button>
+            </div>
+            <div class="saved-files-info" id="savedFilesInfo" style="display:none"></div>
           </div>
-          <div class="saved-files-info" id="savedFilesInfo" style="display:none"></div>
         </section>
       </div>
 
@@ -437,45 +408,7 @@ const transcribePage = `
             <input type="checkbox" id="correctionEnabledCheckbox" />
             <span>LLM補正</span>
           </label>
-          <div id="correctionControlsRow" style="display: flex; align-items: center; flex-wrap: wrap; flex: 1; min-width: 0; gap: 8px;">
-            <label class="field-label-inline" style="margin-left: 0; white-space: nowrap;">Provider</label>
-            <div class="engine-select-wrap engine-select-wrap-mode" style="flex: 0 0 110px;">
-              <select class="engine-select" id="correctionProviderSelect">
-                ${buildCorrectionProviderSelectOptionsHtml()}
-              </select>
-              <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
-            </div>
-            <label class="field-label-inline" style="margin-left: 8px; white-space: nowrap;">モデル</label>
-            <div class="engine-select-wrap" id="correctionModelWrap" style="flex: 0 1 250px; min-width: 180px; max-width: 260px;">
-              <button
-                type="button"
-                class="engine-select model-dropdown-trigger"
-                id="correctionModelTrigger"
-                aria-haspopup="listbox"
-                aria-expanded="false"
-              >（モデル一覧を取得中...）</button>
-              <select class="engine-select" id="correctionModelSelect" style="display: none;">
-                <option value="">（モデル一覧を取得中...）</option>
-              </select>
-              <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
-            </div>
-            <div id="correctionReasoningWrap" style="display: none; align-items: center; flex-wrap: wrap; gap: 12px;">
-              <div id="correctionThinkingSubWrap" style="display: none; align-items: center; gap: 6px;">
-                <label class="field-label-inline" style="margin-left: 0; white-space: nowrap;">思考モード</label>
-                <div class="engine-select-wrap engine-select-wrap-mode" style="flex: 0 0 120px;">
-                  <select class="engine-select" id="correctionReasoningSelect" title="思考モードを選択"></select>
-                  <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
-                </div>
-              </div>
-              <div id="correctionEffortSubWrap" style="display: none; align-items: center; gap: 6px;">
-                <label class="field-label-inline" style="margin-left: 0; white-space: nowrap;">エフォート</label>
-                <div class="engine-select-wrap engine-select-wrap-mode" id="correctionEffortWrap" style="flex: 0 0 124px;">
-                  <select class="engine-select" id="correctionEffortSelect" title="推論強度（エフォート）を選択"></select>
-                  <span class="material-symbols-outlined engine-select-arrow">arrow_drop_down</span>
-                </div>
-              </div>
-            </div>
-          </div>
+          ${renderCorrectionLlmSelectorHtml("correction", { customModelDropdown: true, controlsClassName: "" })}
         </div>
         <div class="engine-row" id="correctionModeReasoningRow" style="margin-top: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 12px;">
           <div id="correctionModeSubWrap" style="display: flex; align-items: center; gap: 10px;">
@@ -562,7 +495,7 @@ const transcribePage = `
             <button class="btn-icon" id="btnOpenDictionaryFolder" type="button" title="ファイルを選択: 辞書ファイル（CSV）を選択します">
               <span class="material-symbols-outlined">folder_open</span>
             </button>
-            <button class="btn-icon" id="btnOpenDictionaryFile" type="button" title="ファイルを開く: 辞書ファイル（dictionary.csv）をOS既定のアプリで開きます">
+            <button class="btn-icon" id="btnOpenDictionaryFile" type="button" title="設定画面（辞書）で編集します">
               <span class="material-symbols-outlined">description</span>
             </button>
           </div>
@@ -575,7 +508,7 @@ const transcribePage = `
             <button class="btn-icon" id="btnOpenBackgroundFolder" type="button" title="ファイルを選択: 背景情報ファイルを選択します">
               <span class="material-symbols-outlined">folder_open</span>
             </button>
-            <button class="btn-icon" id="btnOpenBackgroundFile" type="button" title="ファイルを開く: 背景情報ファイル（background.txt）をOS既定のテキストエディタで開きます">
+            <button class="btn-icon" id="btnOpenBackgroundFile" type="button" title="設定画面（背景情報）で編集します">
               <span class="material-symbols-outlined">description</span>
             </button>
           </div>
@@ -830,8 +763,59 @@ const settingsDictionaryPage = `
         <h2 class="settings-content-title">辞書</h2>
       </div>
       <div class="settings-content-body">
-        <div class="settings-content-inner">
-          <p>辞書設定は今後追加予定です。</p>
+        <div class="settings-content-inner dict-settings-container">
+          <div class="dict-spec-card">
+            <h3 class="dict-card-title">辞書 CSV 形式仕様</h3>
+            <p class="dict-spec-desc">
+              1行目にヘッダー行が必要です。必須列は <code>canonical</code>（正表記）です。任意列として <code>variants</code>（読み・誤表記を <code>|</code> 区切りで複数指定）、<code>category</code>、<code>note</code> を指定できます。
+            </p>
+            <pre class="dict-spec-example">canonical,variants,category,note
+宇多津,うたづ|うたつ,地名,香川県</pre>
+          </div>
+
+          <div class="dict-file-bar">
+            <label for="settingsDictPathInput" class="dict-file-label">対象辞書ファイル:</label>
+            <input type="text" id="settingsDictPathInput" class="path-input" readonly value="" placeholder="dictionary.csv" />
+            <button type="button" class="btn-secondary btn-sm" id="btnSettingsDictSelectFile">ファイルを選択</button>
+            <button type="button" class="btn-secondary btn-sm" id="btnSettingsDictOpenFile">OSで開く</button>
+            <button type="button" class="btn-ghost btn-sm" id="btnSettingsDictReload">再読込</button>
+          </div>
+
+          <div class="dict-editor-section">
+            <div class="dict-editor-header">
+              <div class="dict-editor-header-left">
+                <label for="settingsDictCsvTextarea" class="dict-file-label">CSV 内容の編集</label>
+                <div class="dict-view-tabs" role="tablist" aria-label="CSV表示切替">
+                  <button type="button" id="btnDictViewTable" class="dict-view-tab is-active" role="tab" aria-selected="true">テーブル編集</button>
+                  <button type="button" id="btnDictViewText" class="dict-view-tab" role="tab" aria-selected="false">CSVテキスト</button>
+                </div>
+              </div>
+              <span id="settingsDictSaveStatus" class="dict-save-status"></span>
+            </div>
+            <div id="settingsDictTableContainer" class="dict-table-container"></div>
+            <textarea
+              id="settingsDictCsvTextarea"
+              class="dict-csv-textarea"
+              rows="14"
+              spellcheck="false"
+              style="display: none;"
+              placeholder="canonical,variants,category,note&#10;宇多津,うたづ|うたつ,地名,香川県"
+            ></textarea>
+            <div class="dict-editor-actions">
+              <button type="button" class="btn-secondary" id="btnValidateDictCsv">辞書として使えるか判定</button>
+              <button type="button" class="btn-secondary" id="btnEnrichDictVariants">同音異表記を自動補完</button>
+              <button type="button" class="btn-ghost" id="btnInsertDictTemplate">サンプルを挿入</button>
+              <button type="button" class="btn-primary" id="btnSaveDictCsv">保存</button>
+            </div>
+          </div>
+
+          <div id="settingsDictValidationResult" class="dict-validation-panel hidden" aria-live="polite"></div>
+          <div id="settingsDictAutoFixControls" class="dict-llm-selector-controls" style="display: none;">
+            ${renderCorrectionLlmSelectorHtml("dictAutoFix", { customModelDropdown: false })}
+            <div class="dict-validation-actions">
+              <button type="button" class="btn-secondary btn-sm" id="btnAutoFixDictCsvWithLlm">選択した LLM で自動修正</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -846,8 +830,37 @@ const settingsBackgroundPage = `
         <h2 class="settings-content-title">背景情報</h2>
       </div>
       <div class="settings-content-body">
-        <div class="settings-content-inner">
-          <p>背景情報は今後追加予定です。</p>
+        <div class="settings-content-inner dict-settings-container">
+          <div class="dict-spec-card">
+            <h3 class="dict-card-title">背景情報ファイル（.txt / .md）</h3>
+            <p class="dict-spec-desc">
+              会議の議題・参加者・専門分野・文脈メモなどを自由記述で登録すると、LLM補正時の文脈判断に利用されます。
+            </p>
+          </div>
+
+          <div class="dict-file-bar">
+            <label for="settingsBgPathInput" class="dict-file-label">対象背景情報ファイル:</label>
+            <input type="text" id="settingsBgPathInput" class="path-input" readonly value="" placeholder="background.txt" />
+            <button type="button" class="btn-secondary btn-sm" id="btnSettingsBgSelectFile">ファイルを選択</button>
+            <button type="button" class="btn-secondary btn-sm" id="btnSettingsBgOpenFile">OSで開く</button>
+            <button type="button" class="btn-ghost btn-sm" id="btnSettingsBgReload">再読込</button>
+          </div>
+
+          <div class="dict-editor-section">
+            <div class="dict-editor-header">
+              <label for="settingsBgTextarea" class="dict-file-label">背景情報の編集</label>
+              <span id="settingsBgSaveStatus" class="dict-save-status"></span>
+            </div>
+            <textarea
+              id="settingsBgTextarea"
+              class="dict-csv-textarea"
+              rows="14"
+              placeholder="例: 宇多津町・丸亀市の地域紹介動画の文字起こしです。話者は2名です。"
+            ></textarea>
+            <div class="dict-editor-actions">
+              <button type="button" class="btn-primary" id="btnSaveBgText">保存</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1586,51 +1599,14 @@ export function populateCorrectionModelSelect(
   defaultLabel = "Ollamaの既定モデルを使用",
   labelFormatter?: (modelId: string) => string,
 ): void {
-  select.innerHTML = "";
-  const modelList = Array.isArray(models) ? models : [];
-  const targetModel = (currentModel && currentModel.trim().length > 0)
-    ? currentModel.trim()
-    : (savedCorrectionModel ? savedCorrectionModel.trim() : "");
-
-  // 先頭に既定モデル選択オプションを配置
-  const defaultOpt = document.createElement("option");
-  defaultOpt.value = "";
-  defaultOpt.textContent = defaultLabel;
-  if (!targetModel) {
-    defaultOpt.selected = true;
-  }
-  select.appendChild(defaultOpt);
-
-  if (modelList.length === 0) {
-    if (targetModel) {
-      const opt = document.createElement("option");
-      opt.value = targetModel;
-      opt.textContent = defaultLabel.includes("CLI") ? targetModel : `${targetModel} (一覧取得失敗・未確認)`;
-      opt.selected = true;
-      select.appendChild(opt);
-    }
-    return;
-  }
-
-  let matched = false;
-  for (const m of modelList) {
-    const opt = document.createElement("option");
-    opt.value = m;
-    opt.textContent = labelFormatter ? labelFormatter(m) : m;
-    if (targetModel && m === targetModel) {
-      opt.selected = true;
-      matched = true;
-    }
-    select.appendChild(opt);
-  }
-
-  if (targetModel && !matched) {
-    const opt = document.createElement("option");
-    opt.value = targetModel;
-    opt.textContent = `${targetModel} (未検出)`;
-    opt.selected = true;
-    select.insertBefore(opt, defaultOpt.nextSibling);
-  }
+  populateCorrectionModelSelectBase(
+    select,
+    models,
+    currentModel,
+    defaultLabel,
+    labelFormatter,
+    savedCorrectionModel,
+  );
 }
 
 function getEffectiveModelForReasoning(provider: string, selectedModel: string): string {
@@ -1643,75 +1619,6 @@ function getEffectiveModelForReasoning(provider: string, selectedModel: string):
   if (provider === "cli:dsh") return getDeepSeekReviewerModels()[0]?.id || "";
   if (provider === "cli:antigravity") return getAntigravityCliModels()[0]?.id || "";
   return "";
-}
-
-interface CorrectionThinkingEffortConfig {
-  mode: "none" | "toggleable" | "effort_only" | "forced" | "cli";
-  implicitThinkingMode: string;
-  thinkingOptions: { value: string; label: string }[];
-  effortOptions: { value: string; label: string }[];
-  defaultEffort?: string;
-}
-
-export function getCorrectionThinkingAndEffortConfig(
-  provider: string,
-  modelId: string,
-): CorrectionThinkingEffortConfig {
-  if (provider === "cli:codex" || provider === "cli:dsh" || provider === "cli:antigravity") {
-    const models = provider === "cli:codex"
-      ? getCodexReviewerModels()
-      : provider === "cli:dsh"
-        ? getDeepSeekReviewerModels()
-        : getAntigravityCliModels();
-    const m = models.find((x) => x.id === modelId) ?? models[0];
-    const fallbackEfforts = provider === "cli:codex" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
-    const efforts = m?.supportedEfforts?.length ? m.supportedEfforts : fallbackEfforts;
-    return {
-      mode: "cli",
-      implicitThinkingMode: "",
-      thinkingOptions: [],
-      effortOptions: efforts.map((e) => ({ value: e, label: e })),
-      defaultEffort: m?.defaultEffort || "",
-    };
-  }
-  if (provider.startsWith("api:") && modelId) {
-    const caps = MODEL_CAPABILITIES[modelId];
-    if (!caps) {
-      return { mode: "none", implicitThinkingMode: "", thinkingOptions: [], effortOptions: [] };
-    }
-    if (caps.thinkingModePolicy === "toggleable") {
-      return {
-        mode: "toggleable",
-        implicitThinkingMode: "",
-        thinkingOptions: [
-          { value: "normal", label: "通常 (OFF)" },
-          { value: "thinking", label: "思考 (ON)" },
-        ],
-        effortOptions: (caps.reasoningEffortOptions ?? []).map((e) => ({ value: e, label: e })),
-      };
-    }
-    if (caps.reasoningEffortOptions?.length) {
-      return {
-        mode: "effort_only",
-        implicitThinkingMode: caps.thinkingModePolicy === "thinking_only" ? "thinking" : "",
-        thinkingOptions: [],
-        effortOptions: caps.reasoningEffortOptions.map((e) => ({ value: e, label: e })),
-      };
-    }
-    if (caps.forcedThinkingOptions?.length) {
-      return {
-        mode: "forced",
-        implicitThinkingMode: "",
-        thinkingOptions: caps.forcedThinkingOptions.map((o) => {
-          if (o === "off") return { value: "normal:", label: "通常 (OFF)" };
-          if (o === "on") return { value: "thinking:", label: "思考 (ON)" };
-          return { value: `thinking:${o}`, label: `思考 (${o})` };
-        }),
-        effortOptions: [],
-      };
-    }
-  }
-  return { mode: "none", implicitThinkingMode: "", thinkingOptions: [], effortOptions: [] };
 }
 
 async function updateCorrectionReasoningSelector(): Promise<void> {
@@ -2317,6 +2224,29 @@ export function setFileOpenDialogForTest(fn: FileOpenDialogFn | null): void {
   fileOpenDialogOverrideForTest = fn;
 }
 
+type FileSaveDialogFn = (options?: {
+  defaultPath?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+}) => Promise<string | null>;
+
+let fileSaveDialogOverrideForTest: FileSaveDialogFn | null = null;
+
+export function setFileSaveDialogForTest(fn: FileSaveDialogFn | null): void {
+  fileSaveDialogOverrideForTest = fn;
+}
+
+async function saveTranscriptTextWithDialog(content: string): Promise<void> {
+  const saveFn: FileSaveDialogFn = fileSaveDialogOverrideForTest
+    ?? (await import("@tauri-apps/plugin-dialog")).save;
+  const path = await saveFn({
+    filters: [{ name: "Text", extensions: ["txt"] }],
+    defaultPath: "transcript.txt",
+  });
+  if (path) {
+    await invokeTauri("save_text_file", { path, content });
+  }
+}
+
 export async function selectCorrectionContextFile(
   fileType: "dictionary" | "background",
 ): Promise<void> {
@@ -2346,6 +2276,19 @@ export async function selectCorrectionContextFile(
   if (inputEl) {
     inputEl.value = resolvedPath;
     inputEl.title = resolvedPath;
+  }
+  if (fileType === "dictionary") {
+    const settingsPathEl = document.getElementById("settingsDictPathInput") as HTMLInputElement | null;
+    if (settingsPathEl) {
+      settingsPathEl.value = resolvedPath;
+      settingsPathEl.title = resolvedPath;
+    }
+  } else if (fileType === "background") {
+    const settingsBgPathEl = document.getElementById("settingsBgPathInput") as HTMLInputElement | null;
+    if (settingsBgPathEl) {
+      settingsBgPathEl.value = resolvedPath;
+      settingsBgPathEl.title = resolvedPath;
+    }
   }
 }
 
@@ -2558,13 +2501,7 @@ function bindCorrectionSelection(): void {
   });
 
   btnOpenDictFile?.addEventListener("click", async () => {
-    try {
-      await openCorrectionFile("dictionary", invokeTauri);
-    } catch (e) {
-      console.error("open_correction_file error:", e);
-      const { showAppDialog } = await import("./status");
-      await showAppDialog({ title: "ファイルオープン失敗", message: `辞書ファイルを開けませんでした: ${e}`, type: "error" });
-    }
+    await navigateTo("settings-dictionary");
   });
 
   btnOpenBgFolder?.addEventListener("click", async () => {
@@ -2578,13 +2515,7 @@ function bindCorrectionSelection(): void {
   });
 
   btnOpenBgFile?.addEventListener("click", async () => {
-    try {
-      await openCorrectionFile("background", invokeTauri);
-    } catch (e) {
-      console.error("open_correction_file error:", e);
-      const { showAppDialog } = await import("./status");
-      await showAppDialog({ title: "ファイルオープン失敗", message: `背景情報ファイルを開けませんでした: ${e}`, type: "error" });
-    }
+    await navigateTo("settings-background");
   });
 }
 
@@ -2954,10 +2885,536 @@ async function mountSettingsSubpage(
     void loadAndRenderHuggingFaceToken();
     bindLocalAsrDelegation(subContainer);
     return "mounted";
+  } else if (subpageKey === "settings:dictionary") {
+    bindDictionarySettings(subContainer);
+    void loadDictionarySettingsContent();
+    return "mounted";
+  } else if (subpageKey === "settings:background") {
+    bindBackgroundSettings(subContainer);
+    void loadBackgroundSettingsContent();
+    return "mounted";
   } else {
-    // general, dictionary, background
+    // general
     return "mounted";
   }
+}
+
+let dictEditorDirty = false;
+let loadedDictPath = "";
+let dictLoadGen = 0;
+let lastDictValidationReport: DictionaryValidationReport | null = null;
+
+let bgEditorDirty = false;
+let loadedBgPath = "";
+let bgLoadGen = 0;
+
+let dictAutoFixSelector: CorrectionLlmSelectorController | null = null;
+let dictAutoFixInitialized = false;
+let dictTableEditor: DictTableEditorController | null = null;
+let dictViewMode: "table" | "text" = "table";
+
+function applyDictViewModeDom(): void {
+  const tableContainer = document.getElementById("settingsDictTableContainer");
+  const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement | null;
+  const tableTab = document.getElementById("btnDictViewTable");
+  const textTab = document.getElementById("btnDictViewText");
+  const isTable = dictViewMode === "table";
+
+  if (tableContainer) tableContainer.style.display = isTable ? "" : "none";
+  if (textarea) textarea.style.display = isTable ? "none" : "";
+  if (tableTab) {
+    tableTab.classList.toggle("is-active", isTable);
+    tableTab.setAttribute("aria-selected", isTable ? "true" : "false");
+  }
+  if (textTab) {
+    textTab.classList.toggle("is-active", !isTable);
+    textTab.setAttribute("aria-selected", !isTable ? "true" : "false");
+  }
+}
+
+function syncDictTableFromTextarea(allowFallbackToText: boolean): boolean {
+  const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement | null;
+  if (!textarea || !dictTableEditor) return false;
+  const res = dictTableEditor.loadFromCsv(textarea.value);
+  if (!res.ok) {
+    if (allowFallbackToText) {
+      dictViewMode = "text";
+      applyDictViewModeDom();
+    }
+    return false;
+  }
+  applyDictViewModeDom();
+  return true;
+}
+
+function renderDictionaryValidationResult(report: DictionaryValidationReport | null): void {
+  lastDictValidationReport = report;
+  const panel = document.getElementById("settingsDictValidationResult");
+  const autoFixControls = document.getElementById("settingsDictAutoFixControls");
+  if (!panel) return;
+  if (!report) {
+    panel.classList.add("hidden");
+    panel.classList.remove("is-passed", "is-failed");
+    panel.innerHTML = "";
+    if (autoFixControls) autoFixControls.style.display = "none";
+    return;
+  }
+  const isPassed = report.status === "passed";
+  panel.classList.remove("hidden", "is-passed", "is-failed");
+  panel.classList.add(isPassed ? "is-passed" : "is-failed");
+  if (autoFixControls) {
+    autoFixControls.style.display = isPassed ? "none" : "flex";
+  }
+
+  const badgeText = isPassed ? "合格" : "不合格";
+  const badgeClass = isPassed ? "dict-badge-passed" : "dict-badge-failed";
+  const errorsHtml =
+    report.errors.length > 0
+      ? `<div class="dict-validation-section"><strong>エラー (${report.errors.length}件):</strong><ul class="dict-validation-list">${report.errors
+          .map((e) => `<li>${escapeHtml(e)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+  const warningsHtml =
+    report.warnings.length > 0
+      ? `<div class="dict-validation-section"><strong>警告 (${report.warnings.length}件):</strong><ul class="dict-validation-list">${report.warnings
+          .map((w) => `<li>${escapeHtml(w)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+
+  panel.innerHTML = `
+    <div class="dict-validation-header">
+      <span class="dict-validation-badge ${badgeClass}">${badgeText}</span>
+      <span class="dict-validation-summary">${escapeHtml(report.summary)}</span>
+    </div>
+    ${errorsHtml}
+    ${warningsHtml}
+  `;
+}
+
+export async function loadDictionarySettingsContent(): Promise<void> {
+  const pathInput = document.getElementById("settingsDictPathInput") as HTMLInputElement | null;
+  const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement | null;
+  const statusEl = document.getElementById("settingsDictSaveStatus");
+  if (!pathInput || !textarea) return;
+
+  const loadGen = ++dictLoadGen;
+  if (dictAutoFixSelector && !dictAutoFixInitialized) {
+    dictAutoFixInitialized = true;
+    try {
+      const settings = await invokeTauri<SavedAppSettings>("load_api_settings");
+      await dictAutoFixSelector.restoreFromSettings(settings);
+    } catch {
+      // Ignore settings load failure for selector defaults
+    }
+  }
+  try {
+    const paths = await getCorrectionContextPaths(invokeTauri);
+    if (loadGen !== dictLoadGen || dictEditorDirty) return;
+    const dictPath = typeof paths?.dictionary_path === "string" ? paths.dictionary_path.trim() : "";
+
+    const files = await invokeTauri<{ dictionary_content?: string | null }>(
+      "read_correction_context_files",
+      { useDictionary: true, useBackground: false },
+    );
+    if (loadGen !== dictLoadGen || dictEditorDirty) return;
+
+    loadedDictPath = dictPath;
+    pathInput.value = dictPath;
+    pathInput.title = dictPath;
+    const content = files?.dictionary_content ?? "";
+    textarea.value = content;
+    dictEditorDirty = false;
+    if (statusEl) statusEl.textContent = "";
+    syncDictTableFromTextarea(true);
+    if (content.trim().length > 0) {
+      renderDictionaryValidationResult(validateDictionaryCsvDetailed(content));
+    } else {
+      renderDictionaryValidationResult(null);
+    }
+  } catch (err) {
+    if (loadGen !== dictLoadGen) return;
+    if (statusEl) {
+      statusEl.textContent = `読み込みエラー: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+}
+
+function bindDictionarySettings(container: HTMLElement): void {
+  if (container.dataset.dictSettingsBound === "1") return;
+  container.dataset.dictSettingsBound = "1";
+  dictEditorDirty = false;
+
+  const textarea = container.querySelector<HTMLTextAreaElement>("#settingsDictCsvTextarea");
+  const selectBtn = container.querySelector<HTMLButtonElement>("#btnSettingsDictSelectFile");
+  const openBtn = container.querySelector<HTMLButtonElement>("#btnSettingsDictOpenFile");
+  const reloadBtn = container.querySelector<HTMLButtonElement>("#btnSettingsDictReload");
+  const validateBtn = container.querySelector<HTMLButtonElement>("#btnValidateDictCsv");
+  const enrichVariantsBtn = container.querySelector<HTMLButtonElement>("#btnEnrichDictVariants");
+  const templateBtn = container.querySelector<HTMLButtonElement>("#btnInsertDictTemplate");
+  const saveBtn = container.querySelector<HTMLButtonElement>("#btnSaveDictCsv");
+  const statusEl = container.querySelector<HTMLElement>("#settingsDictSaveStatus");
+  const autoFixBtn = container.querySelector<HTMLButtonElement>("#btnAutoFixDictCsvWithLlm");
+  const tableContainer = container.querySelector<HTMLElement>("#settingsDictTableContainer");
+  const viewTableBtn = container.querySelector<HTMLButtonElement>("#btnDictViewTable");
+  const viewTextBtn = container.querySelector<HTMLButtonElement>("#btnDictViewText");
+
+  dictViewMode = "table";
+  dictTableEditor = tableContainer && textarea
+    ? createDictTableEditor({
+        container: tableContainer,
+        onChange: (nextCsv) => {
+          textarea.value = nextCsv;
+          dictEditorDirty = true;
+          if (statusEl) statusEl.textContent = "未保存の変更があります";
+        },
+      })
+    : null;
+  if (dictTableEditor && textarea) {
+    dictTableEditor.loadFromCsv(textarea.value);
+  }
+  applyDictViewModeDom();
+
+  viewTableBtn?.addEventListener("click", () => {
+    if (!textarea || !dictTableEditor) return;
+    const res = dictTableEditor.loadFromCsv(textarea.value);
+    if (!res.ok) {
+      dictViewMode = "text";
+      applyDictViewModeDom();
+      if (statusEl) {
+        statusEl.textContent =
+          "CSV構文エラーがあるためテーブル表示に切り替えられません。テキスト編集またはLLM自動修正で構文を修正してください。";
+      }
+      return;
+    }
+    dictViewMode = "table";
+    applyDictViewModeDom();
+  });
+
+  viewTextBtn?.addEventListener("click", () => {
+    dictViewMode = "text";
+    applyDictViewModeDom();
+  });
+
+  dictAutoFixInitialized = false;
+  dictAutoFixSelector = mountCorrectionLlmSelector({
+    prefix: "dictAutoFix",
+    invokeFn: invokeTauri,
+    rootEl: container,
+  });
+  dictAutoFixSelector.bind();
+
+  autoFixBtn?.addEventListener("click", async () => {
+    if (!textarea || autoFixBtn.disabled) return;
+
+    const selection = dictAutoFixSelector?.getSelection() ?? null;
+    if (!selection) {
+      if (statusEl) statusEl.textContent = "自動修正エラー: 使用するLLMモデルを選択してください";
+      return;
+    }
+
+    const originalCsv = textarea.value;
+    const errors = lastDictValidationReport?.errors ?? [];
+    autoFixBtn.disabled = true;
+    const prevLabel = autoFixBtn.textContent;
+    autoFixBtn.textContent = "LLMで自動修正中...";
+    if (statusEl) statusEl.textContent = "LLMで辞書CSVを修正中...";
+
+    try {
+      const fixed = await fixDictionaryCsvWithLlm({
+        csvContent: originalCsv,
+        errors,
+        invokeFn: invokeTauri,
+        providerOverride: selection,
+      });
+      if (textarea.value !== originalCsv) {
+        if (statusEl) statusEl.textContent = "LLM修正中に手動編集されたため自動反映をスキップしました";
+        return;
+      }
+      textarea.value = fixed.csv;
+      dictEditorDirty = true;
+      syncDictTableFromTextarea(true);
+      if (statusEl) {
+        statusEl.textContent = `${fixed.providerId} (${fixed.model}) で修正案を反映しました（未保存）`;
+      }
+      renderDictionaryValidationResult(validateDictionaryCsvDetailed(fixed.csv));
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `自動修正エラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } finally {
+      autoFixBtn.disabled = false;
+      if (prevLabel) autoFixBtn.textContent = prevLabel;
+    }
+  });
+
+  textarea?.addEventListener("input", () => {
+    dictEditorDirty = true;
+    syncDictTableFromTextarea(true);
+    if (statusEl) statusEl.textContent = "未保存の変更があります";
+  });
+
+  selectBtn?.addEventListener("click", async () => {
+    if (dictEditorDirty) {
+      const ok = await showAppConfirm({
+        title: "未保存の変更",
+        message: "編集中の辞書内容が保存されていません。破棄して別の辞書ファイルを選択しますか？",
+      });
+      if (!ok) return;
+    }
+    try {
+      await selectCorrectionContextFile("dictionary");
+      dictEditorDirty = false;
+      await loadDictionarySettingsContent();
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `選択エラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  });
+
+  openBtn?.addEventListener("click", async () => {
+    try {
+      await openCorrectionFile("dictionary", invokeTauri);
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `オープンエラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  });
+
+  reloadBtn?.addEventListener("click", async () => {
+    if (dictEditorDirty) {
+      const ok = await showAppConfirm({
+        title: "未保存の変更",
+        message: "編集中の辞書内容が保存されていません。破棄してファイルから再読込しますか？",
+      });
+      if (!ok) return;
+    }
+    dictEditorDirty = false;
+    await loadDictionarySettingsContent();
+  });
+
+  validateBtn?.addEventListener("click", () => {
+    if (!textarea) return;
+    const report = validateDictionaryCsvDetailed(textarea.value);
+    renderDictionaryValidationResult(report);
+  });
+
+  enrichVariantsBtn?.addEventListener("click", () => {
+    if (!textarea) return;
+    const current = textarea.value;
+    const parsed = parseCsv(current);
+    const headerLower =
+      parsed.ok && parsed.rows.length > 0 ? parsed.rows[0].map((c) => c.trim().toLowerCase()) : [];
+    if (!parsed.ok || !headerLower.includes("canonical") || !headerLower.includes("variants")) {
+      if (statusEl) {
+        statusEl.textContent = "CSV構文エラーまたは canonical / variants 列がないため同音異表記を補完できません";
+      }
+      return;
+    }
+
+    const enriched = enrichDictionaryCsvWithYotsuganaVariants(current);
+    if (enriched !== current) {
+      textarea.value = enriched;
+      dictEditorDirty = true;
+      syncDictTableFromTextarea(true);
+      renderDictionaryValidationResult(validateDictionaryCsvDetailed(enriched));
+      if (statusEl) statusEl.textContent = "同音異表記（づ/ず・ぢ/じ）を variants 列へ補完しました（未保存）";
+    } else if (statusEl) {
+      statusEl.textContent = "追加できる新しい同音異表記はありませんでした";
+    }
+  });
+
+  templateBtn?.addEventListener("click", () => {
+    if (!textarea) return;
+    const current = textarea.value;
+    if (!current.trim()) {
+      textarea.value = "canonical,variants,category,note\n宇多津,うたづ|うたつ,地名,香川県\n";
+    } else {
+      const firstLine = current.split(/\r?\n/)[0]?.toLowerCase() ?? "";
+      if (!firstLine.includes("canonical")) {
+        textarea.value = `canonical,variants,category,note\n${current}`;
+      } else {
+        const suffix = current.endsWith("\n") ? "" : "\n";
+        textarea.value = `${current}${suffix}新語,しんご,カテゴリ,備考\n`;
+      }
+    }
+    dictEditorDirty = true;
+    syncDictTableFromTextarea(true);
+    if (statusEl) statusEl.textContent = "未保存の変更があります";
+    renderDictionaryValidationResult(validateDictionaryCsvDetailed(textarea.value));
+  });
+
+  saveBtn?.addEventListener("click", async () => {
+    if (!textarea) return;
+    const report = validateDictionaryCsvDetailed(textarea.value);
+    renderDictionaryValidationResult(report);
+    if (report.status === "failed") {
+      if (statusEl) {
+        statusEl.textContent = "不合格のため保存できません。判定結果のエラーを修正してください。";
+      }
+      return;
+    }
+    const pathInput = container.querySelector<HTMLInputElement>("#settingsDictPathInput");
+    const expectedPath = (loadedDictPath || pathInput?.value || "").trim();
+    const savedContent = textarea.value;
+    try {
+      const updated = await invokeTauri<{ dictionary_path?: string }>(
+        "save_correction_dictionary_content",
+        {
+          expectedPath,
+          content: savedContent,
+        },
+      );
+      const savedPath = (updated?.dictionary_path || expectedPath).trim();
+      loadedDictPath = savedPath;
+      if (pathInput) {
+        pathInput.value = savedPath;
+        pathInput.title = savedPath;
+      }
+      const transcribeInput = document.getElementById("correctionDictFileInput") as HTMLInputElement | null;
+      if (transcribeInput && savedPath) {
+        transcribeInput.value = savedPath;
+        transcribeInput.title = savedPath;
+      }
+      if (textarea.value === savedContent) {
+        dictEditorDirty = false;
+        if (statusEl) statusEl.textContent = "保存しました";
+      } else {
+        dictEditorDirty = true;
+        if (statusEl) statusEl.textContent = "未保存の変更があります";
+      }
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `保存エラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  });
+}
+
+export async function loadBackgroundSettingsContent(): Promise<void> {
+  const pathInput = document.getElementById("settingsBgPathInput") as HTMLInputElement | null;
+  const textarea = document.getElementById("settingsBgTextarea") as HTMLTextAreaElement | null;
+  const statusEl = document.getElementById("settingsBgSaveStatus");
+  if (!pathInput || !textarea) return;
+
+  const loadGen = ++bgLoadGen;
+  try {
+    const paths = await getCorrectionContextPaths(invokeTauri);
+    if (loadGen !== bgLoadGen || bgEditorDirty) return;
+    const bgPath = typeof paths?.background_path === "string" ? paths.background_path.trim() : "";
+
+    const files = await invokeTauri<{ background_content?: string | null }>(
+      "read_correction_context_files",
+      { useDictionary: false, useBackground: true },
+    );
+    if (loadGen !== bgLoadGen || bgEditorDirty) return;
+
+    loadedBgPath = bgPath;
+    pathInput.value = bgPath;
+    pathInput.title = bgPath;
+    textarea.value = files?.background_content ?? "";
+    bgEditorDirty = false;
+    if (statusEl) statusEl.textContent = "";
+  } catch (err) {
+    if (loadGen !== bgLoadGen) return;
+    if (statusEl) {
+      statusEl.textContent = `読み込みエラー: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+}
+
+function bindBackgroundSettings(container: HTMLElement): void {
+  const textarea = container.querySelector<HTMLTextAreaElement>("#settingsBgTextarea");
+  const selectBtn = container.querySelector<HTMLButtonElement>("#btnSettingsBgSelectFile");
+  const openBtn = container.querySelector<HTMLButtonElement>("#btnSettingsBgOpenFile");
+  const reloadBtn = container.querySelector<HTMLButtonElement>("#btnSettingsBgReload");
+  const saveBtn = container.querySelector<HTMLButtonElement>("#btnSaveBgText");
+  const statusEl = container.querySelector<HTMLElement>("#settingsBgSaveStatus");
+
+  textarea?.addEventListener("input", () => {
+    bgEditorDirty = true;
+    if (statusEl) statusEl.textContent = "未保存の変更があります";
+  });
+
+  selectBtn?.addEventListener("click", async () => {
+    if (bgEditorDirty) {
+      const ok = await showAppConfirm({
+        title: "未保存の変更",
+        message: "編集中の背景情報が保存されていません。破棄して別のファイルを選択しますか？",
+      });
+      if (!ok) return;
+    }
+    try {
+      await selectCorrectionContextFile("background");
+      bgEditorDirty = false;
+      await loadBackgroundSettingsContent();
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `選択エラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  });
+
+  openBtn?.addEventListener("click", async () => {
+    try {
+      await openCorrectionFile("background", invokeTauri);
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `オープンエラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  });
+
+  reloadBtn?.addEventListener("click", async () => {
+    if (bgEditorDirty) {
+      const ok = await showAppConfirm({
+        title: "未保存の変更",
+        message: "編集中の背景情報が保存されていません。破棄してファイルから再読込しますか？",
+      });
+      if (!ok) return;
+    }
+    bgEditorDirty = false;
+    await loadBackgroundSettingsContent();
+  });
+
+  saveBtn?.addEventListener("click", async () => {
+    if (!textarea) return;
+    const pathInput = container.querySelector<HTMLInputElement>("#settingsBgPathInput");
+    const expectedPath = (loadedBgPath || pathInput?.value || "").trim();
+    const savedContent = textarea.value;
+    try {
+      const updated = await invokeTauri<{ background_path?: string }>(
+        "save_correction_background_content",
+        {
+          expectedPath,
+          content: savedContent,
+        },
+      );
+      const savedPath = (updated?.background_path || expectedPath).trim();
+      loadedBgPath = savedPath;
+      if (pathInput) {
+        pathInput.value = savedPath;
+        pathInput.title = savedPath;
+      }
+      const transcribeInput = document.getElementById("correctionBgFileInput") as HTMLInputElement | null;
+      if (transcribeInput && savedPath) {
+        transcribeInput.value = savedPath;
+        transcribeInput.title = savedPath;
+      }
+      if (textarea.value === savedContent) {
+        bgEditorDirty = false;
+        if (statusEl) statusEl.textContent = "保存しました";
+      } else {
+        bgEditorDirty = true;
+        if (statusEl) statusEl.textContent = "未保存の変更があります";
+      }
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `保存エラー: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  });
 }
 
 export type NavigationResult = "completed" | "superseded";
@@ -2991,6 +3448,7 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
   if (!workspaceMounted || navId !== navigationGeneration) return "superseded";
 
   const subpageInfo = getSettingsSubpageKey(page);
+  const wasSubpageAlreadyMounted = subpageInfo ? pageMounts.has(subpageInfo.key) : false;
   if (subpageInfo) {
     const subpageMounted = await ensureMountedForNavigation(
       subpageInfo.key,
@@ -3003,6 +3461,12 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
   }
 
   if (navId !== navigationGeneration) return "superseded";
+
+  if (page === "settings-dictionary" && wasSubpageAlreadyMounted && !dictEditorDirty) {
+    void loadDictionarySettingsContent();
+  } else if (page === "settings-background" && wasSubpageAlreadyMounted && !bgEditorDirty) {
+    void loadBackgroundSettingsContent();
+  }
 
   if (page === "settings-cli") {
     mountCliToolsSettings();
@@ -3431,6 +3895,8 @@ function hideProgressSection(): void {
 function showResultSection(): void {
   const section = document.getElementById("resultSection");
   if (section) section.style.display = "";
+  const multiSection = document.getElementById("multiAsrResultSection");
+  if (multiSection) multiSection.style.display = "none";
 }
 
 function hideResultSection(): void {
@@ -3847,6 +4313,13 @@ function bindStartButton(): void {
     setTranscriptionRunning(true);
     showProgressSection("準備中...");
     hideResultSection();
+    const multiSection = document.getElementById("multiAsrResultSection");
+    if (multiSection) multiSection.style.display = "none";
+    appendAppLog("info", "ASR", "文字起こしを開始", {
+      engine: selectedEngine,
+      mode: selectedMode,
+      language: selectedLanguage,
+    });
 
     try {
       const result =
@@ -3870,6 +4343,10 @@ function bindStartButton(): void {
               ...(allowOverwrite !== undefined ? { allowOverwrite } : {}),
             });
       if (!cancelRequested) {
+        appendAppLog("info", "ASR", "文字起こしが完了しました", {
+          engine: selectedEngine,
+          segments: result.document?.segments.length ?? 0,
+        });
         displayTranscriptionResult(result);
         if (result.document) {
           const doc = result.document;
@@ -3890,6 +4367,7 @@ function bindStartButton(): void {
       }
     } catch (error) {
       if (!cancelRequested) {
+        appendAppLog("error", "ASR", "文字起こしに失敗しました", error);
         const rawErr = String(error);
         const conflictMarker = "OUTPUT_FILE_CONFLICT:";
         const conflictIdx = rawErr.indexOf(conflictMarker);
@@ -4251,6 +4729,42 @@ function bindMultiAsrButtons(): void {
   });
 
   resultSection?.addEventListener("click", async (e) => {
+    const retryCompareBtn = (e.target as HTMLElement).closest<HTMLElement>(
+      "#btnRetryMultiAsrCompareCorrection"
+    );
+    if (retryCompareBtn) {
+      multiAsrCancelRequested = false;
+      activeMultiAsrJobId = null;
+      void retryMultiAsrCompareCorrectionFromUi({
+        invokeFn: invokeTauri,
+        isCancelled: () => multiAsrCancelRequested,
+      });
+      return;
+    }
+
+    const copyTextBtn = (e.target as HTMLElement).closest<HTMLElement>("#btnCopyMultiAsrResultText");
+    if (copyTextBtn) {
+      const staging = getMultiAsrStaging();
+      if (staging) {
+        const text = getMultiAsrResultText(staging.result);
+        try {
+          await navigator.clipboard?.writeText(text);
+        } catch (err) {
+          console.error("Failed to copy Multi-ASR result text:", err);
+        }
+      }
+      return;
+    }
+
+    const saveTextBtn = (e.target as HTMLElement).closest<HTMLElement>("#btnSaveMultiAsrResultText");
+    if (saveTextBtn) {
+      const staging = getMultiAsrStaging();
+      if (staging) {
+        await saveTranscriptTextWithDialog(getMultiAsrResultText(staging.result));
+      }
+      return;
+    }
+
     const copyBtn = (e.target as HTMLElement).closest<HTMLElement>("#btnCopyMultiAsrCompareJson");
     if (copyBtn) {
       const staging = getMultiAsrStaging();
@@ -4311,6 +4825,10 @@ export function getActiveAutoCorrectionGenerationForTest(): number {
   return activeAutoCorrectionGeneration;
 }
 
+export function getActiveAutoCorrectionRunIdForTest(): string | null {
+  return activeAutoCorrectionRunId;
+}
+
 export function getPendingCorrectionResultForTest(): StagedCorrectionResult | null {
   return pendingCorrectionResult;
 }
@@ -4338,62 +4856,7 @@ export function getLastTranscriptionDocumentForTest(): TranscriptDocument | null
   return lastTranscriptionDocument;
 }
 
-export function appendAppLog(
-  level: "info" | "warn" | "error",
-  category: string,
-  message: string,
-  detail?: unknown,
-): void {
-  const now = new Date();
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-  const ss = String(now.getSeconds()).padStart(2, "0");
-  const detailStr =
-    detail === undefined
-      ? ""
-      : detail instanceof Error
-        ? ` | ${detail.message}`
-        : typeof detail === "string"
-          ? ` | ${detail}`
-          : (() => {
-              try {
-                return ` | ${JSON.stringify(detail)}`;
-              } catch {
-                return ` | ${String(detail)}`;
-              }
-            })();
-  const line = `[${hh}:${mm}:${ss}] [${level.toUpperCase()}] [${category}] ${message}${detailStr}`;
-  appLogEntries.push({ level, line });
-  if (appLogEntries.length > 500) {
-    appLogEntries.splice(0, appLogEntries.length - 500);
-  }
-  syncAppLogUi();
-}
-
-export function clearAppLog(): void {
-  appLogEntries.length = 0;
-  syncAppLogUi();
-}
-
-export function getAppLogText(): string {
-  return appLogEntries.map((e) => e.line).join("\n");
-}
-
-const appLogEntries: Array<{ level: "info" | "warn" | "error"; line: string }> = [];
-
-function syncAppLogUi(): void {
-  const textArea = document.getElementById("appLogText") as HTMLTextAreaElement | null;
-  if (textArea) {
-    textArea.value = appLogEntries.map((e) => e.line).join("\n");
-    textArea.scrollTop = textArea.scrollHeight;
-  }
-  const badge = document.getElementById("appLogCountBadge");
-  if (badge) {
-    const hasError = appLogEntries.some((e) => e.level === "error");
-    badge.textContent = hasError ? `${appLogEntries.length}件 (エラーあり)` : `${appLogEntries.length}件`;
-    badge.classList.toggle("has-error", hasError);
-  }
-}
+// (appendAppLog/clearAppLog/getAppLogText moved to ./app-log)
 
 export function bindResultButtonsForTest(): void {
   bindResultButtons();
@@ -4409,6 +4872,40 @@ function isCurrentAutoCorrectionRun(
     activeAutoCorrectionRunId === correctionRunId &&
     lastTranscriptionDocument === doc
   );
+}
+
+function setSingleAsrResultCardState(
+  mode: "success" | "warning",
+  title: string,
+  disableExports = false,
+  showRetry = false,
+): void {
+  const card = document.getElementById("singleAsrResultCard");
+  const icon = document.getElementById("singleAsrResultIcon");
+  const titleEl = document.getElementById("singleAsrResultTitle");
+  const copyBtn = document.getElementById("copyResultBtn") as HTMLButtonElement | null;
+  const saveBtn = document.getElementById("saveResultBtn") as HTMLButtonElement | null;
+  const retryBtn = document.getElementById("btnRetrySingleAsrCorrection") as HTMLButtonElement | null;
+
+  if (card) {
+    card.classList.remove("card-success", "card-warning", "card-error");
+    card.classList.add(mode === "warning" ? "card-warning" : "card-success");
+  }
+  if (icon) {
+    icon.classList.remove("icon-success", "icon-warning");
+    icon.classList.add(mode === "warning" ? "icon-warning" : "icon-success");
+    icon.textContent = mode === "warning" ? "info" : "check_circle";
+  }
+  if (titleEl) {
+    titleEl.textContent = title;
+  }
+  if (copyBtn) copyBtn.disabled = disableExports;
+  if (saveBtn) saveBtn.disabled = disableExports;
+  if (retryBtn) {
+    const canShow = showRetry && Boolean(lastTranscriptionDocument);
+    retryBtn.style.display = canShow ? "" : "none";
+    retryBtn.disabled = disableExports || isAsrRunning();
+  }
 }
 
 export async function runAsrAutoCorrection(
@@ -4435,6 +4932,9 @@ export async function runAsrAutoCorrection(
   if (cancelAutoBtn && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
     cancelAutoBtn.style.display = "inline-flex";
   }
+  if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+    setSingleAsrResultCardState("success", "文字起こし完了・LLM補正中...", true);
+  }
 
   try {
     const resolution = await resolveCorrectionProviderDetailed(invokeTauri);
@@ -4453,6 +4953,9 @@ export async function runAsrAutoCorrection(
       if (cancelAutoBtn && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         cancelAutoBtn.style.display = "none";
       }
+      if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+        setSingleAsrResultCardState("warning", "文字起こし完了 (LLM補正スキップ・生結果保持)", false, true);
+      }
       return;
     }
 
@@ -4464,6 +4967,9 @@ export async function runAsrAutoCorrection(
       }
       if (cancelAutoBtn && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         cancelAutoBtn.style.display = "none";
+      }
+      if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+        setSingleAsrResultCardState("warning", "文字起こし完了 (LLM補正未設定・生結果保持)", false, true);
       }
       return;
     }
@@ -4513,6 +5019,9 @@ export async function runAsrAutoCorrection(
       if (cancelAutoBtn && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         cancelAutoBtn.style.display = "none";
       }
+      if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+        setSingleAsrResultCardState("warning", "文字起こし完了 (コンテキスト読込失敗・生結果保持)", false, true);
+      }
       return;
     }
 
@@ -4542,21 +5051,46 @@ export async function runAsrAutoCorrection(
     });
 
     if (result.status === "cancelled" || !isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+      if (generation === asrGeneration && lastTranscriptionDocument === doc && result.status === "cancelled") {
+        setSingleAsrResultCardState("warning", "文字起こし完了 (LLM補正中止・生結果保持)", false, true);
+      }
       return;
     }
 
     const proposals = result.proposals;
     if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+      let appliedCount = 0;
+      for (const [, list] of Array.from(proposals.entries())) {
+        if (list.length > 0) {
+          const applied = applyProposal(list[0], doc, proposals);
+          if (applied.ok) {
+            appliedCount++;
+          }
+        }
+      }
+
+      if (doc.segments.length > 0) {
+        const textArea = document.getElementById("resultText") as HTMLTextAreaElement | null;
+        if (textArea) {
+          textArea.value = doc.segments.map((s) => s.text).join("\n");
+        }
+      }
+
       pendingCorrectionResult = {
         asrRunId: jobId,
         document: doc,
         proposals,
         correctionRunId,
       };
-      const totalProps = Array.from(proposals.values()).reduce((sum, list) => sum + list.length, 0);
-      appendAppLog("info", "LLM補正", `自動補正が完了しました (補正候補 ${totalProps}件)`);
+      appendAppLog("info", "LLM補正", `自動補正が完了しました (自動適用 ${appliedCount}件)`);
+      setSingleAsrResultCardState(
+        "success",
+        appliedCount > 0 ? "文字起こし・LLM補正完了" : "文字起こし完了 (補正箇所なし)",
+        false,
+      );
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
-        badgeEl.textContent = totalProps > 0 ? `補正候補 (${totalProps}件) を生成しました` : `補正候補はありませんでした (0件)`;
+        badgeEl.textContent =
+          appliedCount > 0 ? `LLM補正を自動適用しました (${appliedCount}件)` : `補正箇所はありませんでした (0件)`;
         badgeEl.style.display = "inline-block";
         badgeEl.style.color = "var(--color-primary, #2563eb)";
       }
@@ -4565,6 +5099,7 @@ export async function runAsrAutoCorrection(
     if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
       console.warn("自動LLM補正中にエラーが発生しました (ASR結果は保持されます):", err);
       appendAppLog("error", "LLM補正", "自動LLM補正に失敗しました", err);
+      setSingleAsrResultCardState("warning", "文字起こし完了 (LLM補正失敗・生結果保持)", false, true);
       if (badgeEl && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
         badgeEl.textContent = "LLM補正に失敗しました (手動実行可)";
         badgeEl.style.display = "inline-block";
@@ -4572,7 +5107,10 @@ export async function runAsrAutoCorrection(
       }
     }
   } finally {
-    if (cancelAutoBtn && isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
+    if (activeAutoCorrectionRunId === correctionRunId) {
+      activeAutoCorrectionRunId = null;
+    }
+    if (cancelAutoBtn && activeAutoCorrectionRunId === null) {
       cancelAutoBtn.style.display = "none";
     }
   }
@@ -4580,6 +5118,7 @@ export async function runAsrAutoCorrection(
 
 function displayTranscriptionResult(result: TranscriptionResult): void {
   showResultSection();
+  setSingleAsrResultCardState("success", "文字起こし完了", false);
   if (lastTranscriptionDocument !== result.document) {
     pendingCorrectionResult = null;
   }
@@ -4709,14 +5248,14 @@ function bindResultButtons(): void {
   document.getElementById("saveResultBtn")?.addEventListener("click", async () => {
     const textArea = document.getElementById("resultText") as HTMLTextAreaElement | null;
     if (!textArea) return;
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const path = await save({
-      filters: [{ name: "Text", extensions: ["txt"] }],
-      defaultPath: "transcript.txt",
-    });
-    if (path) {
-      await invokeTauri("save_text_file", { path, content: textArea.value });
+    await saveTranscriptTextWithDialog(textArea.value);
+  });
+
+  document.getElementById("btnRetrySingleAsrCorrection")?.addEventListener("click", () => {
+    if (!lastTranscriptionDocument || isAsrRunning() || activeAutoCorrectionRunId) {
+      return;
     }
+    void runAsrAutoCorrection(crypto.randomUUID(), lastTranscriptionDocument, asrGeneration);
   });
 
   document.getElementById("btnCancelAutoCorrection")?.addEventListener("click", () => {

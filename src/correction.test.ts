@@ -22,6 +22,8 @@ import {
   runCorrectionForDocument,
   createCorrectionProgress,
   formatCorrectionProgress,
+  selectRelevantDictionaryEntries,
+  type CorrectionDictionaryEntry,
   type CorrectionProposal,
   type CorrectionEvidence,
   type CorrectionProgress,
@@ -1053,6 +1055,40 @@ describe("Phase 2: parseRawProposalCandidates & promoteCandidateToProposal", () 
     expect(val.valid).toBe(false);
     expect(val.errors).toContain("TARGET_SEGMENT_MISMATCH");
   });
+
+  it("parseRawProposalCandidates: defaultOriginalTextBySegmentId 指定時のみ originalText 省略候補を補完し、未指定・非文字列・未登録IDは破棄する", () => {
+    const omittedCandidate = {
+      segmentId: "seg-001",
+      correctedText: "クロナゼパムを飲んでいます",
+      evidence: [{ type: "dictionary" as const, description: "医薬品辞書" }],
+      explanation: "薬品名の訂正",
+    };
+    const defaultMap = new Map<string, string>([["seg-001", "クロナゼパンを飲んでいます"]]);
+
+    // options 未指定時は従来通り破棄
+    const withoutOpt = parseRawProposalCandidates([omittedCandidate]);
+    expect(withoutOpt.candidates).toHaveLength(0);
+    expect(withoutOpt.discardedCount).toBe(1);
+
+    // defaultMap 指定時かつ登録IDなら補完される
+    const withOpt = parseRawProposalCandidates([omittedCandidate], {
+      defaultOriginalTextBySegmentId: defaultMap,
+    });
+    expect(withOpt.discardedCount).toBe(0);
+    expect(withOpt.candidates).toHaveLength(1);
+    expect(withOpt.candidates[0].originalText).toBe("クロナゼパンを飲んでいます");
+
+    // 未登録IDや originalText が非文字列(number等)の場合は破棄される
+    const invalidCases = parseRawProposalCandidates(
+      [
+        { ...omittedCandidate, segmentId: "seg-unknown" },
+        { ...omittedCandidate, originalText: 12345 },
+      ],
+      { defaultOriginalTextBySegmentId: defaultMap },
+    );
+    expect(invalidCases.candidates).toHaveLength(0);
+    expect(invalidCases.discardedCount).toBe(2);
+  });
 });
 
 describe("runCorrectionForDocument (Shared Execution Core)", () => {
@@ -1353,6 +1389,69 @@ describe("CorrectionProgress schema & formatCorrectionProgress", () => {
     expect(p.segmentStart).toBeNull();
     expect(p.segmentEnd).toBeNull();
     expect(formatCorrectionProgress(p)).toBe("完了 (100%)");
+  });
+});
+
+describe("selectRelevantDictionaryEntries", () => {
+  const makeEntry = (
+    id: string,
+    canonical: string,
+    variants: string[] = [],
+    category?: string,
+    note?: string,
+  ): CorrectionDictionaryEntry => ({ id, canonical, variants, category, note });
+
+  it("境界値: maxEntries <= 0 は []、length <= maxEntries は浅いコピー、空テキストは先頭 maxEntries 件を返す", () => {
+    const entries = [
+      makeEntry("1", "宇多津", ["うたづ"]),
+      makeEntry("2", "丸亀", ["まるがめ"]),
+      makeEntry("3", "坂出", ["さかいで"]),
+    ];
+
+    expect(selectRelevantDictionaryEntries(entries, ["宇多津"], 0)).toEqual([]);
+    expect(selectRelevantDictionaryEntries(entries, ["宇多津"], -5)).toEqual([]);
+
+    const copied = selectRelevantDictionaryEntries(entries, ["宇多津"], 10);
+    expect(copied).toEqual(entries);
+    expect(copied).not.toBe(entries);
+
+    expect(selectRelevantDictionaryEntries(entries, ["   ", "\n"], 2)).toEqual(entries.slice(0, 2));
+  });
+
+  it("300件超の辞書から完全一致 > variants一致 > bi-gram複合語 > note一致を優先抽出し、元配列を変更しない", () => {
+    const noise: CorrectionDictionaryEntry[] = Array.from({ length: 305 }, (_, i) =>
+      makeEntry(`noise-${i}`, `無関係店舗${i}`, [`むかんけいてんぽ${i}`], "店舗"),
+    );
+    const exactEntry = makeEntry("exact", "宇多津中学校", ["うたづちゅうがっこう"]);
+    const variantEntry = makeEntry("variant", "青ノ山", ["青野山"]);
+    const compoundEntry = makeEntry("compound", "イオンタウン宇多津", ["いおんたうんうたづ"]);
+    const noteEntry = makeEntry("note", "郷照寺", ["ごうしょうじ"], "寺社", "四国八十八か所霊場札所");
+
+    const dictionary = [...noise, noteEntry, compoundEntry, variantEntry, exactEntry];
+    const snapshot = dictionary.map((e) => ({ ...e, variants: [...e.variants] }));
+
+    const selected = selectRelevantDictionaryEntries(
+      dictionary,
+      ["宇多津中学校に通い、青野山やイオンタウンを打たずで待ち合わせて、霊場札所の近くを通った"],
+      4,
+    );
+
+    expect(selected.map((e) => e.id)).toEqual(["exact", "variant", "compound", "note"]);
+    expect(dictionary).toEqual(snapshot);
+  });
+
+  it("同スコア時は元配列順を維持し、全件スコア0時は先頭 maxEntries 件へフォールバックする", () => {
+    const entries = [
+      makeEntry("a", "宇多津A", []),
+      makeEntry("b", "宇多津B", []),
+      makeEntry("c", "宇多津C", []),
+      makeEntry("d", "無関係", []),
+    ];
+    const tied = selectRelevantDictionaryEntries(entries, ["宇多津A 宇多津B 宇多津C"], 2);
+    expect(tied.map((e) => e.id)).toEqual(["a", "b"]);
+
+    const zeroScores = selectRelevantDictionaryEntries(entries, ["全く一致しない文章"], 2);
+    expect(zeroScores.map((e) => e.id)).toEqual(["a", "b"]);
   });
 });
 

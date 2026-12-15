@@ -20,6 +20,7 @@ import {
   setAudioFactoryForTest,
   setSelectedAudioDurationSecForTest,
   startMultiAsrFromUi,
+  retryMultiAsrCompareCorrectionFromUi,
   createMultiAsrEnginesByOrder,
   renderStagingCardHtml,
   prepareHandoffData,
@@ -693,8 +694,8 @@ describe("multi-asr-ui", () => {
             correction_use_background: false,
           };
         }
-        if (cmd === "get_context_files") {
-          return [];
+        if (cmd === "read_correction_context_files") {
+          return { dictionary_content: null, background_content: null };
         }
         return null;
       });
@@ -1147,11 +1148,11 @@ describe("multi-asr-ui", () => {
             correction_use_background: false,
           };
         }
-        if (cmd === "get_context_files") {
-          return [];
+        if (cmd === "read_correction_context_files") {
+          return { dictionary_content: null, background_content: null };
         }
         if (cmd === "call_ollama_chat") {
-          const userMsg = args?.messages?.find((m: any) => m.role === "user")?.content ?? "";
+          const userMsg = args?.input?.messages?.find((m: any) => m.role === "user")?.content ?? "";
           capturedMode = JSON.parse(userMsg).mode;
           return {
             message: {
@@ -1370,9 +1371,11 @@ describe("multi-asr-ui", () => {
       ).process.getBuiltinModule("node:fs");
       const css = builtinFs.readFileSync("src/styles.css", "utf8");
 
+      expect(css).toMatch(/#multiAsrResultSection(?:,\s*#resultSection)?\s*\{[^}]*padding:\s*12px;/s);
       expect(css).toMatch(/\.compare-segments-list\s*\{[^}]*max-height:\s*220px;[^}]*overflow-y:\s*auto;/s);
-      expect(css).toMatch(/\.multi-asr-compare-column\s+\.compare-segments-list\s*\{[^}]*max-height:\s*160px;/s);
+      expect(css).toMatch(/\.multi-asr-compare-column\s+\.compare-segments-list\s*\{[^}]*max-height:\s*110px;/s);
       expect(css).toMatch(/\.multi-asr-card\s+\.card-actions\s*\{[^}]*flex-wrap:\s*wrap;/s);
+      expect(css).toMatch(/\.multi-asr-card\s+\.card-actions\s+\.btn\s*\{[^}]*min-width:\s*0;[^}]*padding:\s*8px 12px;/s);
     });
   });
 
@@ -1602,6 +1605,615 @@ describe("multi-asr-ui", () => {
       expect(prepared?.compareContext?.unalignedPartnerSegments).toEqual([
         { engineIndex: 2, start: 8, end: 10, text: "本当に未一致" },
       ]);
+    });
+  });
+
+  describe("v0.8.0: Multi-ASR 比較LLM補正失敗時の再実行ボタンと retryMultiAsrCompareCorrectionFromUi", () => {
+    function createFailedCompareStaging(overrides: Partial<Extract<StagedMultiAsrResult["result"], { status: "compare_ready" }>> = {}): StagedMultiAsrResult {
+      const doc1 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 2, text: "きょうはいい天気" },
+      ]);
+      const doc2 = createMockDocument("C:/test.wav", "test.wav", [
+        { id: "p1", start: 0, end: 2, text: "今日はいい天気" },
+      ]);
+      return {
+        runId: "run-failed-1",
+        generation: 1,
+        createdAt: "2026-12-13T05:00:00.000Z",
+        result: {
+          status: "compare_ready",
+          engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          partialAsrFailure: false,
+          correctionStatus: "failed",
+          correctionError: "LLM比較補正から空の応答が返されました",
+          engineRecords: [
+            { engineId: "local:kotoba-whisper", displayName: "Kotoba Whisper v2.0", status: "success", timingGranularity: "segment" },
+            { engineId: "local:reazonspeech", displayName: "ReazonSpeech v2.0", status: "success", timingGranularity: "whole_audio" },
+          ],
+          session: {
+            sessionId: "sess-retry-1",
+            mediaPath: "C:/test.wav",
+            mediaFileName: "test.wav",
+            expectedDurationSec: 10,
+            anchorEngineId: "local:kotoba-whisper",
+            results: {
+              "local:kotoba-whisper": {
+                engineId: "local:kotoba-whisper",
+                displayName: "Kotoba Whisper v2.0",
+                durationSec: 10,
+                completedAt: "2026-12-13T05:00:00.000Z",
+                timingGranularity: "segment",
+                document: doc1,
+              },
+              "local:reazonspeech": {
+                engineId: "local:reazonspeech",
+                displayName: "ReazonSpeech v2.0",
+                durationSec: 10,
+                completedAt: "2026-12-13T05:00:00.000Z",
+                timingGranularity: "whole_audio",
+                document: doc2,
+              },
+            },
+            createdAt: "2026-12-13T05:00:00.000Z",
+          },
+          ...overrides,
+        },
+      };
+    }
+
+    it("renders #btnRetryMultiAsrCompareCorrection only when compare_ready has correctionStatus=failed, !partialAsrFailure, anchorAvailable=true", () => {
+      const failedHtml = renderStagingCardHtml(createFailedCompareStaging());
+      expect(failedHtml).toContain('id="btnRetryMultiAsrCompareCorrection"');
+      expect(failedHtml).toContain("LLM比較補正を再実行");
+      expect(failedHtml).not.toContain('id="btnOpenMultiAsrInEditor"');
+
+      const successHtml = renderStagingCardHtml(
+        createFailedCompareStaging({
+          correctionStatus: "success",
+          correctionError: undefined,
+          finalDocument: createMockDocument("C:/test.wav", "test.wav", [{ id: "s1", start: 0, end: 2, text: "今日はいい天気" }]),
+        })
+      );
+      expect(successHtml).not.toContain('id="btnRetryMultiAsrCompareCorrection"');
+
+      const partialHtml = renderStagingCardHtml(
+        createFailedCompareStaging({
+          partialAsrFailure: true,
+          correctionStatus: "skipped_partial_failure",
+        })
+      );
+      expect(partialHtml).not.toContain('id="btnRetryMultiAsrCompareCorrection"');
+
+      const noAnchorHtml = renderStagingCardHtml(
+        createFailedCompareStaging({
+          anchorAvailable: false,
+        })
+      );
+      expect(noAnchorHtml).not.toContain('id="btnRetryMultiAsrCompareCorrection"');
+    });
+
+    it("retryMultiAsrCompareCorrectionFromUi re-runs only LLM compare correction and preserves raw session on success, disabling button while running", async () => {
+      document.body.innerHTML = `
+        <div id="multiAsrProgressSection" style="display:none"><span class="multi-asr-progress-text"></span><div class="multi-asr-progress-bar"></div></div>
+        <div id="multiAsrResultSection" style="display:none"></div>
+      `;
+      const initialStaging = createFailedCompareStaging();
+      setMultiAsrStaging(initialStaging);
+      syncMultiAsrUiFromState();
+
+      const btnBefore = document.getElementById("btnRetryMultiAsrCompareCorrection") as HTMLButtonElement | null;
+      expect(btnBefore).not.toBeNull();
+      expect(btnBefore?.disabled).toBe(false);
+
+      let disabledDuringRun: boolean | undefined;
+      const mockInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          disabledDuringRun = (document.getElementById("btnRetryMultiAsrCompareCorrection") as HTMLButtonElement | null)?.disabled;
+          return {
+            providers: {
+              ollama: {
+                base_url: "http://localhost:11434",
+                default_model: "gemma4:e4b",
+              },
+            },
+            correction_model: "gemma4:e4b",
+            correction_mode: "standard",
+          };
+        }
+        if (cmd === "read_correction_context_files") {
+          return { dictionary_content: null, background_content: null };
+        }
+        if (cmd === "call_ollama_chat") {
+          return {
+            message: {
+              content: JSON.stringify({
+                corrections: [{ segmentId: "s1", correctedText: "今日はいい天気" }],
+              }),
+            },
+          };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      });
+
+      await retryMultiAsrCompareCorrectionFromUi({
+        invokeFn: mockInvoke as any,
+        useDictionary: false,
+        useBackground: false,
+      });
+
+      expect(disabledDuringRun).toBe(true);
+      expect(isAsrRunning()).toBe(false);
+      // ASR commands must not be invoked
+      expect(mockInvoke).not.toHaveBeenCalledWith("transcribe_audio", expect.anything());
+
+      const updated = getMultiAsrStaging();
+      expect(updated?.result.status).toBe("compare_ready");
+      if (updated?.result.status === "compare_ready") {
+        expect(updated.result.correctionStatus).toBe("success");
+        expect(updated.result.correctionError).toBeUndefined();
+        expect(updated.result.finalDocument?.segments[0].text).toBe("今日はいい天気");
+        expect(updated.result.session).toBe(initialStaging.result.status === "compare_ready" ? initialStaging.result.session : undefined);
+      }
+
+      const resultHtml = document.getElementById("multiAsrResultSection")?.innerHTML ?? "";
+      expect(resultHtml).toContain("Multi-ASR 2エンジン比較LLM補正完了");
+      expect(resultHtml).not.toContain('id="btnRetryMultiAsrCompareCorrection"');
+    });
+
+    it("retryMultiAsrCompareCorrectionFromUi keeps raw results and re-enables retry button when LLM fails again", async () => {
+      document.body.innerHTML = `
+        <div id="multiAsrProgressSection" style="display:none"><span class="multi-asr-progress-text"></span><div class="multi-asr-progress-bar"></div></div>
+        <div id="multiAsrResultSection" style="display:none"></div>
+      `;
+      const initialStaging = createFailedCompareStaging();
+      setMultiAsrStaging(initialStaging);
+      syncMultiAsrUiFromState();
+
+      const mockInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            providers: {
+              ollama: {
+                base_url: "http://localhost:11434",
+                default_model: "gemma4:e4b",
+              },
+            },
+            correction_model: "gemma4:e4b",
+          };
+        }
+        if (cmd === "read_correction_context_files") {
+          return { dictionary_content: null, background_content: null };
+        }
+        if (cmd === "call_ollama_chat") {
+          return { message: { content: "" } };
+        }
+        return null;
+      });
+
+      await retryMultiAsrCompareCorrectionFromUi({
+        invokeFn: mockInvoke as any,
+        useDictionary: false,
+        useBackground: false,
+      });
+
+      expect(isAsrRunning()).toBe(false);
+      const updated = getMultiAsrStaging();
+      expect(updated?.result.status).toBe("compare_ready");
+      if (updated?.result.status === "compare_ready") {
+        expect(updated.result.correctionStatus).toBe("failed");
+        expect(updated.result.correctionError).toContain("空の応答");
+        expect(updated.result.session.results["local:kotoba-whisper"]?.document?.segments[0].text).toBe("きょうはいい天気");
+        expect(updated.result.session.results["local:reazonspeech"]?.document?.segments[0].text).toBe("今日はいい天気");
+      }
+
+      const btnAfter = document.getElementById("btnRetryMultiAsrCompareCorrection") as HTMLButtonElement | null;
+      expect(btnAfter).not.toBeNull();
+      expect(btnAfter?.disabled).toBe(false);
+    });
+
+    it("retryMultiAsrCompareCorrectionFromUi respects execution lock and cancellation without overwriting raw staging", async () => {
+      const initialStaging = createFailedCompareStaging();
+      setMultiAsrStaging(initialStaging);
+
+      // 1. Execution lock held -> no-op
+      expect(acquireExecutionLock("multi", "other-owner")).toBe(true);
+      const lockedInvoke = vi.fn();
+      await retryMultiAsrCompareCorrectionFromUi({ invokeFn: lockedInvoke });
+      expect(lockedInvoke).not.toHaveBeenCalled();
+      releaseExecutionLock("other-owner");
+
+      // 2. Cancelled mid-flight -> staging untouched
+      let cancelled = false;
+      const cancelInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            providers: {
+              ollama: {
+                base_url: "http://localhost:11434",
+                default_model: "gemma4:e4b",
+              },
+            },
+            correction_model: "gemma4:e4b",
+          };
+        }
+        if (cmd === "call_ollama_chat") {
+          cancelled = true;
+          return {
+            message: {
+              content: JSON.stringify({
+                corrections: [{ segmentId: "s1", correctedText: "今日はいい天気" }],
+              }),
+            },
+          };
+        }
+        return null;
+      });
+
+      await retryMultiAsrCompareCorrectionFromUi({
+        invokeFn: cancelInvoke as any,
+        useDictionary: false,
+        useBackground: false,
+        isCancelled: () => cancelled,
+      });
+
+      expect(isAsrRunning()).toBe(false);
+      expect(getMultiAsrStaging()).toEqual(initialStaging);
+    });
+
+    it("writes Multi-ASR retry logs into #appLogText and #appLogCountBadge", async () => {
+      const { clearAppLog, getAppLogText } = await import("./app-log");
+      clearAppLog();
+      document.body.innerHTML = `
+        <div id="multiAsrProgressSection" style="display:none"><span class="multi-asr-progress-text"></span><div class="multi-asr-progress-bar"></div></div>
+        <div id="multiAsrResultSection" style="display:none"></div>
+        <textarea id="appLogText"></textarea>
+        <span id="appLogCountBadge">0件</span>
+      `;
+      setMultiAsrStaging(createFailedCompareStaging());
+
+      const mockInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            providers: {
+              ollama: { base_url: "http://localhost:11434", default_model: "gemma4:e4b" },
+            },
+            correction_model: "gemma4:e4b",
+          };
+        }
+        if (cmd === "call_ollama_chat") {
+          return {
+            message: {
+              content: JSON.stringify({
+                corrections: [{ segmentId: "s1", correctedText: "今日はいい天気" }],
+              }),
+            },
+            done_reason: "stop",
+            eval_count: 42,
+          };
+        }
+        return null;
+      });
+
+      await retryMultiAsrCompareCorrectionFromUi({
+        invokeFn: mockInvoke as any,
+        useDictionary: false,
+        useBackground: false,
+      });
+
+      const textArea = document.getElementById("appLogText") as HTMLTextAreaElement;
+      const badge = document.getElementById("appLogCountBadge")!;
+      expect(getAppLogText()).toContain("[INFO] [比較LLM補正] LLM比較補正のみを再実行します");
+      expect(getAppLogText()).toContain("[INFO] [比較LLM補正] LLM比較補正の再実行が完了しました");
+      expect(textArea.value).toContain("[INFO] [比較LLM補正] バッチ検証完了");
+      expect(badge.textContent).toContain("件");
+    });
+  });
+
+  describe("v0.8.0 Phase 16: 1/2エンジン結果カード統一 & 粗粒度セグメント単調分割", () => {
+    it("renders Copy, Save, Compare JSON buttons and subtitle on 2-engine simple success card", async () => {
+      const { renderStagingCardHtml } = await import("./multi-asr-ui");
+      const doc1 = createMockDocument("C:\\test.wav", "test.wav", [
+        { id: "s1", start: 0, end: 5, text: "テスト1" },
+        { id: "s2", start: 5, end: 10, text: "テスト2" },
+      ]);
+      const doc2 = createMockDocument("C:\\test.wav", "test.wav", [
+        { id: "p1", start: 0, end: 10, text: "テスト1" },
+      ]);
+      const html = renderStagingCardHtml({
+        runId: "exec-p16",
+        generation: 1,
+        createdAt: "2026-12-16T00:00:00Z",
+        result: {
+          status: "compare_ready",
+          session: {
+            sessionId: "s-p16",
+            mediaPath: "C:\\test.wav",
+            mediaFileName: "test.wav",
+            expectedDurationSec: 10,
+            anchorEngineId: "local:kotoba-whisper",
+            createdAt: "2026-12-16T00:00:00Z",
+            results: {
+              "local:kotoba-whisper": {
+                engineId: "local:kotoba-whisper",
+                displayName: "Kotoba Whisper v2.0",
+                durationSec: 10,
+                completedAt: "2026-12-16T00:00:00Z",
+                timingGranularity: "segment",
+                document: doc1,
+              },
+              "local:reazonspeech": {
+                engineId: "local:reazonspeech",
+                displayName: "ReazonSpeech v2.0",
+                durationSec: 10,
+                completedAt: "2026-12-16T00:00:00Z",
+                timingGranularity: "segment",
+                document: doc2,
+              },
+            },
+          },
+          engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          partialAsrFailure: false,
+          engineRecords: [],
+          correctionStatus: "success",
+          finalDocument: doc1,
+        } as any,
+      });
+
+      expect(html).toContain("check_circle");
+      expect(html).toContain('id="btnOpenMultiAsrInEditor"');
+      expect(html).toContain('id="btnCopyMultiAsrResultText"');
+      expect(html).toContain('id="btnSaveMultiAsrResultText"');
+      expect(html).toContain('id="btnCopyMultiAsrCompareJson"');
+      expect(html).toContain("比較LLM補正を適用しました");
+    });
+
+    it("partitionCoarsePartnerTextForAnchors splits coarse partner text monotonically without duplication or omission", async () => {
+      const { partitionCoarsePartnerTextForAnchors } = await import("./multi-asr-ui");
+      const partnerText =
+        "うちの娘ももう中学2年生になりました。宇多津中学校に通っているんですけど最近は部活動と塾で忙しくしています。定期テストの勉強も増えてきました。";
+      const anchors = [
+        { id: "s1", start: 0, end: 3.5, text: "うちの娘ももう中学2年生になりました" },
+        { id: "s2", start: 3.5, end: 8.0, text: "宇多津中学校に通っているんですけど最近は部活動と塾で忙しくしています" },
+        { id: "s3", start: 8.0, end: 11.5, text: "定期テストの勉強も増えてきました" },
+      ];
+      const map = partitionCoarsePartnerTextForAnchors(partnerText, { start: 0, end: 11.5 }, anchors);
+      expect(map.get("s1")).toBe("うちの娘ももう中学2年生になりました。");
+      expect(map.get("s2")).toBe("宇多津中学校に通っているんですけど最近は部活動と塾で忙しくしています。");
+      expect(map.get("s3")).toBe("定期テストの勉強も増えてきました。");
+      expect(anchors.map((a) => map.get(a.id) ?? "").join("")).toBe(partnerText);
+    });
+
+    it("buildEditorCompareContext partitions 1-segment partner text across anchors on both compareInput and fallback paths", async () => {
+      const { buildEditorCompareContext } = await import("./multi-asr-ui");
+      const partnerFullText =
+        "うちの娘ももう中学2年生になりました。宇多津中学校に通っています。定期テストの勉強も増えました。";
+      const anchorDoc = {
+        ...createMockDocument("C:\\test.wav", "test.wav", []),
+        sourceEngine: "local:kotoba-whisper",
+        segments: [
+          {
+            id: "seg-1",
+            start: 0,
+            end: 3,
+            speaker: null,
+            originalSpeaker: null,
+            text: "うちの娘ももう中学2年生になりました",
+            originalText: "うちの娘ももう中学2年生になりました",
+            sourceEngine: "local:kotoba-whisper",
+            sourceSegmentId: "1",
+            sourceRunId: "r1",
+            status: "raw" as const,
+          },
+          {
+            id: "seg-2",
+            start: 3,
+            end: 6,
+            speaker: null,
+            originalSpeaker: null,
+            text: "宇多津中学校に通っています",
+            originalText: "宇多津中学校に通っています",
+            sourceEngine: "local:kotoba-whisper",
+            sourceSegmentId: "2",
+            sourceRunId: "r1",
+            status: "raw" as const,
+          },
+          {
+            id: "seg-3",
+            start: 6,
+            end: 9,
+            speaker: null,
+            originalSpeaker: null,
+            text: "定期テストの勉強も増えました",
+            originalText: "定期テストの勉強も増えました",
+            sourceEngine: "local:kotoba-whisper",
+            sourceSegmentId: "3",
+            sourceRunId: "r1",
+            status: "raw" as const,
+          },
+        ],
+      };
+      const partnerDoc = {
+        ...createMockDocument("C:\\test.wav", "test.wav", []),
+        sourceEngine: "local:reazonspeech",
+        segments: [
+          {
+            id: "p-1",
+            start: 0,
+            end: 9,
+            speaker: null,
+            originalSpeaker: null,
+            text: partnerFullText,
+            originalText: partnerFullText,
+            sourceEngine: "local:reazonspeech",
+            sourceSegmentId: "1",
+            sourceRunId: "r2",
+            status: "raw" as const,
+          },
+        ],
+      };
+
+      const baseSession = {
+        sessionId: "s-coarse",
+        mediaPath: "C:\\test.wav",
+        mediaFileName: "test.wav",
+        expectedDurationSec: 9,
+        anchorEngineId: "local:kotoba-whisper",
+        createdAt: "2026-12-16T00:00:00Z",
+        results: {
+          "local:kotoba-whisper": {
+            engineId: "local:kotoba-whisper",
+            displayName: "Kotoba Whisper v2.0",
+            durationSec: 9,
+            completedAt: "2026-12-16T00:00:00Z",
+            timingGranularity: "segment" as const,
+            document: anchorDoc,
+          },
+          "local:reazonspeech": {
+            engineId: "local:reazonspeech",
+            displayName: "ReazonSpeech v2.0",
+            durationSec: 9,
+            completedAt: "2026-12-16T00:00:00Z",
+            timingGranularity: "segment" as const,
+            document: partnerDoc,
+          },
+        },
+      };
+
+      // Path 1: res.compareInput present (unalignedPartnerSegments)
+      const ctxWithCompareInput = buildEditorCompareContext({
+        status: "compare_ready",
+        session: baseSession,
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        designatedAnchorEngineId: "local:kotoba-whisper",
+        anchorAvailable: true,
+        partialAsrFailure: false,
+        engineRecords: [],
+        compareInput: {
+          anchorEngineId: "local:kotoba-whisper",
+          partnerEngineId: "local:reazonspeech",
+          items: anchorDoc.segments.map((s: any) => ({
+            segmentId: s.id,
+            start: s.start,
+            end: s.end,
+            speaker: null,
+            anchorEngineId: "local:kotoba-whisper",
+            anchorText: s.text,
+            partnerCandidates: [],
+          })),
+          unalignedPartnerSegments: [
+            {
+              engineId: "local:reazonspeech",
+              segmentId: "p-1",
+              start: 0,
+              end: 9,
+              text: partnerFullText,
+            },
+          ],
+        },
+      } as any)!;
+
+      const joined1 = ["seg-1", "seg-2", "seg-3"]
+        .map((id) => ctxWithCompareInput.rowsBySegmentId[id].engine2Text)
+        .join("");
+      expect(joined1).toBe(partnerFullText);
+      expect(ctxWithCompareInput.rowsBySegmentId["seg-1"].engine2Text).not.toBe(partnerFullText);
+      expect(ctxWithCompareInput.unalignedPartnerSegments).toBeUndefined();
+
+      // Path 2: !res.compareInput fallback (partnerDoc.segments)
+      const ctxFallback = buildEditorCompareContext({
+        status: "compare_ready",
+        session: baseSession,
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        designatedAnchorEngineId: "local:kotoba-whisper",
+        anchorAvailable: true,
+        partialAsrFailure: false,
+        engineRecords: [],
+      } as any)!;
+
+      const joined2 = ["seg-1", "seg-2", "seg-3"]
+        .map((id) => ctxFallback.rowsBySegmentId[id].engine2Text)
+        .join("");
+      expect(joined2).toBe(partnerFullText);
+      expect(ctxFallback.rowsBySegmentId["seg-2"].engine2Text).not.toBe(partnerFullText);
+      expect(ctxFallback.unalignedPartnerSegments).toBeUndefined();
+
+      // Path 3: compareInput.items[].partnerCandidates sharing the same coarse partner segment
+      const ctxCandidates = buildEditorCompareContext({
+        status: "compare_ready",
+        session: baseSession,
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        designatedAnchorEngineId: "local:kotoba-whisper",
+        anchorAvailable: true,
+        partialAsrFailure: false,
+        engineRecords: [],
+        compareInput: {
+          anchorEngineId: "local:kotoba-whisper",
+          partnerEngineId: "local:reazonspeech",
+          items: anchorDoc.segments.map((s) => ({
+            segmentId: s.id,
+            start: s.start,
+            end: s.end,
+            speaker: null,
+            anchorEngineId: "local:kotoba-whisper",
+            anchorText: s.text,
+            partnerCandidates: [
+              {
+                engineId: "local:reazonspeech",
+                segmentId: "p-1",
+                start: 0,
+                end: 9,
+                text: partnerFullText,
+              },
+            ],
+          })),
+          unalignedPartnerSegments: [],
+        },
+      } as any)!;
+
+      const joined3 = ["seg-1", "seg-2", "seg-3"]
+        .map((id) => ctxCandidates.rowsBySegmentId[id].engine2Text)
+        .join("");
+      expect(joined3).toBe(partnerFullText);
+      expect(ctxCandidates.rowsBySegmentId["seg-1"].engine2Text).not.toBe(partnerFullText);
+    });
+  });
+
+  describe("v0.8.0 Phase 17: 統合 #startBtn 実行中表示切替", () => {
+    it("updates integrated #startBtn label and icon for multi/single/idle when #startMultiAsrBtn is absent", () => {
+      document.body.innerHTML = `
+        <button class="btn-primary" id="startBtn">
+          <span class="material-symbols-outlined">play_circle</span>
+          <span class="btn-primary-text">文字起こしを開始</span>
+        </button>
+        <button class="btn-danger" id="cancelMultiAsrBtn" style="display:none">
+          <span class="material-symbols-outlined">cancel</span>
+          <span>Multi-ASR中止</span>
+        </button>
+      `;
+      const startBtn = document.getElementById("startBtn") as HTMLButtonElement;
+
+      expect(acquireExecutionLock("multi", "job-m1")).toBe(true);
+      expect(startBtn.disabled).toBe(true);
+      expect(startBtn.textContent).toContain("Multi-ASR 実行中...");
+      expect(startBtn.innerHTML).toContain("hourglass_top");
+
+      releaseExecutionLock("job-m1");
+      expect(startBtn.disabled).toBe(false);
+      expect(startBtn.textContent).toContain("文字起こしを開始");
+      expect(startBtn.innerHTML).toContain("play_circle");
+
+      expect(acquireExecutionLock("single", "job-s1")).toBe(true);
+      expect(startBtn.disabled).toBe(true);
+      expect(startBtn.textContent).toContain("文字起こし中...");
+      expect(startBtn.innerHTML).toContain("hourglass_top");
+
+      releaseExecutionLock("job-s1");
+      expect(startBtn.disabled).toBe(false);
+      expect(startBtn.textContent).toContain("文字起こしを開始");
     });
   });
 });

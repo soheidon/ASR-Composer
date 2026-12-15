@@ -5949,6 +5949,1498 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(logBadge.textContent).toBe("0件");
     expect(logBadge.classList.contains("has-error")).toBe(false);
   });
+
+  it("renders Settings > 辞書 editor, validates CSV with specific errors/pass badge, blocks invalid save, saves valid CSV, and guards unsaved reload", async () => {
+    const savedCalls: Array<{ expectedPath: string; content: string }> = [];
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return {
+          dictionary_content: "あべ,安部\nうたづ,宇多津\n",
+          background_content: null,
+        };
+      }
+      if (cmd === "save_correction_dictionary_content") {
+        savedCalls.push({
+          expectedPath: args?.expectedPath,
+          content: args?.content,
+        });
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    await navigateTo("settings-dictionary");
+    // Wait for initial async loadDictionarySettingsContent
+    await new Promise((r) => setTimeout(r, 0));
+
+    const pathInput = document.getElementById("settingsDictPathInput") as HTMLInputElement;
+    const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement;
+    const validateBtn = document.getElementById("btnValidateDictCsv") as HTMLButtonElement;
+    const saveBtn = document.getElementById("btnSaveDictCsv") as HTMLButtonElement;
+    const reloadBtn = document.getElementById("btnSettingsDictReload") as HTMLButtonElement;
+    const resultPanel = document.getElementById("settingsDictValidationResult")!;
+    const statusEl = document.getElementById("settingsDictSaveStatus")!;
+
+    expect(pathInput.value).toBe("C:\\corr\\dictionary.csv");
+    expect(textarea.value).toBe("あべ,安部\nうたづ,宇多津\n");
+    expect(resultPanel.textContent).toContain("不合格");
+    expect(resultPanel.textContent).toContain("canonical");
+
+    // 1. 不合格のまま保存しようとするとブロックされる
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(savedCalls).toHaveLength(0);
+    expect(statusEl.textContent).toContain("不合格のため保存できません");
+
+    // 2. ヘッダーを追加して判定すると「合格」になり、保存できる
+    textarea.value = "canonical,variants,category,note\n宇多津,うたづ,,\n";
+    textarea.dispatchEvent(new Event("input"));
+    expect(statusEl.textContent).toContain("未保存");
+
+    validateBtn.click();
+    expect(resultPanel.textContent).toContain("合格");
+    expect(resultPanel.classList.contains("is-passed")).toBe(true);
+
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(savedCalls).toEqual([
+      {
+        expectedPath: "C:\\corr\\dictionary.csv",
+        content: "canonical,variants,category,note\n宇多津,うたづ,,\n",
+      },
+    ]);
+    expect(statusEl.textContent).toBe("保存しました");
+
+    // 3. 未保存編集がある状態で再読込を押すと確認ダイアログが出、キャンセル時は編集内容が保持される
+    textarea.value = "canonical,variants\n丸亀,まるがめ\n";
+    textarea.dispatchEvent(new Event("input"));
+    reloadBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const cancelConfirmBtn = document.querySelector(".app-dialog-cancel") as HTMLButtonElement | null;
+    expect(cancelConfirmBtn).not.toBeNull();
+    cancelConfirmBtn!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(textarea.value).toBe("canonical,variants\n丸亀,まるがめ\n");
+  });
+
+  it("navigates from dashboard file buttons to Settings > 辞書 and Settings > 背景情報, edits/saves background, and protects dirty/async load races", async () => {
+    const savedBgCalls: Array<{ expectedPath: string; content: string }> = [];
+    let resolveSlowBgRead: ((val: any) => void) | null = null;
+    let slowMode = false;
+
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        if (args?.useBackground && slowMode) {
+          return await new Promise((resolve) => {
+            resolveSlowBgRead = resolve;
+          });
+        }
+        return {
+          dictionary_content: "canonical,variants\n宇多津,うたづ\n",
+          background_content: "初期の背景情報",
+        };
+      }
+      if (cmd === "save_correction_background_content") {
+        if (args?.content === "TRIGGER_FAIL") {
+          throw new Error("ディスク書き込みエラー");
+        }
+        savedBgCalls.push({
+          expectedPath: args?.expectedPath,
+          content: args?.content,
+        });
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const dictIconBtn = document.getElementById("btnOpenDictionaryFile") as HTMLButtonElement;
+    const bgIconBtn = document.getElementById("btnOpenBackgroundFile") as HTMLButtonElement;
+
+    // 1. ダッシュボードの辞書アイコンクリック -> settings-dictionary へ遷移
+    dictIconBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.getElementById("subpage-settings-dictionary")?.classList.contains("hidden")).toBe(false);
+
+    // 2. ダッシュボードへ戻り、背景情報アイコンクリック -> settings-background へ遷移
+    await navigateTo("transcribe");
+    bgIconBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.getElementById("subpage-settings-background")?.classList.contains("hidden")).toBe(false);
+
+    const bgPathInput = document.getElementById("settingsBgPathInput") as HTMLInputElement;
+    const bgTextarea = document.getElementById("settingsBgTextarea") as HTMLTextAreaElement;
+    const bgSaveBtn = document.getElementById("btnSaveBgText") as HTMLButtonElement;
+    const bgReloadBtn = document.getElementById("btnSettingsBgReload") as HTMLButtonElement;
+    const bgStatus = document.getElementById("settingsBgSaveStatus")!;
+
+    expect(bgPathInput.value).toBe("C:\\corr\\background.txt");
+    expect(bgTextarea.value).toBe("初期の背景情報");
+
+    // 3. 保存失敗時はエラー表示され、dirty のまま保持
+    bgTextarea.value = "TRIGGER_FAIL";
+    bgTextarea.dispatchEvent(new Event("input"));
+    bgSaveBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgStatus.textContent).toContain("保存エラー");
+    expect(bgStatus.textContent).toContain("ディスク書き込みエラー");
+
+    // 4. 正常保存
+    bgTextarea.value = "更新後の背景情報";
+    bgTextarea.dispatchEvent(new Event("input"));
+    bgSaveBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(savedBgCalls).toEqual([
+      { expectedPath: "C:\\corr\\background.txt", content: "更新後の背景情報" },
+    ]);
+    expect(bgStatus.textContent).toBe("保存しました");
+
+    // 5. 未保存状態で他ページへ往復しても編集中内容が上書きされない
+    bgTextarea.value = "編集中メモ";
+    bgTextarea.dispatchEvent(new Event("input"));
+    await navigateTo("transcribe");
+    await navigateTo("settings-background");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgTextarea.value).toBe("編集中メモ");
+
+    // 6. 未保存状態で再読込キャンセル -> 内容保持
+    bgReloadBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const cancelBtn = document.querySelector(".app-dialog-cancel") as HTMLButtonElement | null;
+    expect(cancelBtn).not.toBeNull();
+    cancelBtn!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgTextarea.value).toBe("編集中メモ");
+
+    // 7. 非同期読込中の編集および遅延応答が世代/dirtyガードで上書きされない
+    slowMode = true;
+    // 一旦保存して dirty を解除してから再読込を開始し、応答前に編集する
+    bgSaveBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const pendingReload = bgReloadBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    bgTextarea.value = "非同期読込中のユーザー編集";
+    bgTextarea.dispatchEvent(new Event("input"));
+    (resolveSlowBgRead as ((val: any) => void) | null)?.({
+      dictionary_content: null,
+      background_content: "古いサーバー応答",
+    });
+    await pendingReload;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgTextarea.value).toBe("非同期読込中のユーザー編集");
+
+    // 8. 未保存状態で別ファイル選択の確認をキャンセルすると編集内容とパスが維持される
+    const bgSelectBtn = document.getElementById("btnSettingsBgSelectFile") as HTMLButtonElement;
+    bgSelectBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    const cancelSelectBtn = document.querySelector(".app-dialog-cancel") as HTMLButtonElement | null;
+    expect(cancelSelectBtn).not.toBeNull();
+    cancelSelectBtn!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgTextarea.value).toBe("非同期読込中のユーザー編集");
+    expect(bgPathInput.value).toBe("C:\\corr\\background.txt");
+
+    // 9. 保存実行中の追加編集は dirty を維持し、画面往復でも失われない
+    slowMode = false;
+    let resolveSlowSave: ((val: any) => void) | null = null;
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "save_correction_background_content") {
+        return await new Promise((resolve) => {
+          resolveSlowSave = resolve;
+        });
+      }
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: null, background_content: "古い読込" };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    const pendingSave = bgSaveBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    bgTextarea.value = "保存中の追加編集";
+    bgTextarea.dispatchEvent(new Event("input"));
+    (resolveSlowSave as ((val: any) => void) | null)?.({
+      dir: "C:\\corr",
+      dictionary_path: "C:\\corr\\dictionary.csv",
+      background_path: "C:\\corr\\background.txt",
+    });
+    await pendingSave;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgStatus.textContent).toBe("未保存の変更があります");
+
+    await navigateTo("transcribe");
+    await navigateTo("settings-background");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(bgTextarea.value).toBe("保存中の追加編集");
+  });
+
+  it("shows LLM auto-fix button only when dictionary validation fails and fixes CSV to passed state", async () => {
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return {
+          dictionary_content: "あべ,安部\nうたづ,宇多津\n",
+          background_content: null,
+        };
+      }
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "cli:codex",
+          correction_model: "gpt-6-luna",
+          providers: {},
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        return {
+          content: JSON.stringify({
+            csv: "canonical,variants,category,note\n安部,あべ,,\n宇多津,うたづ,,\n",
+          }),
+        };
+      }
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    await navigateTo("settings-dictionary");
+    await vi.waitFor(() => {
+      const pSel = document.getElementById("dictAutoFixProviderSelect") as HTMLSelectElement | null;
+      expect(pSel?.value).toBe("cli");
+    });
+
+    const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement;
+    const validateBtn = document.getElementById("btnValidateDictCsv") as HTMLButtonElement;
+    const resultPanel = document.getElementById("settingsDictValidationResult")!;
+    const autoFixControls = document.getElementById("settingsDictAutoFixControls") as HTMLElement;
+    const autoFixBtn = document.getElementById("btnAutoFixDictCsvWithLlm") as HTMLButtonElement;
+    const statusEl = document.getElementById("settingsDictSaveStatus")!;
+
+    textarea.value = "あべ,安部\nうたづ,宇多津\n";
+    validateBtn.click();
+
+    expect(resultPanel.textContent).toContain("不合格");
+    expect(autoFixControls.style.display).toBe("flex");
+
+    autoFixBtn.click();
+    await vi.waitFor(() => {
+      expect(textarea.value).toBe("canonical,variants,category,note\n安部,あべ,,\n宇多津,うたづ|うたず,,\n");
+    });
+
+    expect(resultPanel.textContent).toContain("合格");
+    expect(autoFixControls.style.display).toBe("none");
+    expect(statusEl.textContent).toContain("cli:codex (gpt-6-luna)");
+    expect(statusEl.textContent).toContain("未保存");
+  });
+
+  it("allows selecting Provider/Model/Effort in Settings > 辞書 failed panel, preserves selection across re-validations, and isolates from dashboard selector", async () => {
+    let resolveDelayedDashboardOllama: ((models: string[]) => void) | null = null;
+    const callLog: Array<{ cmd: string; args: any }> = [];
+
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      callLog.push({ cmd, args });
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return {
+          dictionary_content: "",
+          background_content: null,
+        };
+      }
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          providers: {
+            ollama: { base_url: "http://127.0.0.1:11434", default_model: "gemma4:26b" },
+            deepseek: { base_url: "https://api.deepseek.com/v1" },
+          },
+        };
+      }
+      if (cmd === "fetch_models" && args?.providerId === "ollama") {
+        if (resolveDelayedDashboardOllama) {
+          return new Promise<string[]>((resolve) => {
+            resolveDelayedDashboardOllama = resolve;
+          });
+        }
+        return ["gemma4:26b", "qwen3:14b"];
+      }
+      if (cmd === "call_correction_llm") {
+        return {
+          content: JSON.stringify({
+            csv: "canonical,variants,category,note\n安部,あべ,,\n",
+          }),
+        };
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    await navigateTo("settings-dictionary");
+    await vi.waitFor(() => {
+      const pSel = document.getElementById("dictAutoFixProviderSelect") as HTMLSelectElement | null;
+      expect(pSel).not.toBeNull();
+    });
+
+    const autoFixControls = document.getElementById("settingsDictAutoFixControls") as HTMLElement;
+    const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement;
+    const validateBtn = document.getElementById("btnValidateDictCsv") as HTMLButtonElement;
+    const reloadBtn = document.getElementById("btnSettingsDictReload") as HTMLButtonElement;
+    const dictProvider = document.getElementById("dictAutoFixProviderSelect") as HTMLSelectElement;
+    const dictModel = document.getElementById("dictAutoFixModelSelect") as HTMLSelectElement;
+    const dictReasoning = document.getElementById("dictAutoFixReasoningSelect") as HTMLSelectElement;
+    const dictEffort = document.getElementById("dictAutoFixEffortSelect") as HTMLSelectElement;
+    const autoFixBtn = document.getElementById("btnAutoFixDictCsvWithLlm") as HTMLButtonElement;
+
+    // 1. Initially hidden when cleared / empty
+    expect(autoFixControls.style.display).toBe("none");
+
+    // 2. Validation failure shows #settingsDictAutoFixControls
+    textarea.value = "あべ,安部\n";
+    validateBtn.click();
+    expect(autoFixControls.style.display).toBe("flex");
+
+    // 3. Switch dict selector to API -> deepseek-v4-pro -> thinking -> high
+    dictProvider.value = "api";
+    dictProvider.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      const targetVal = encodeCorrectionCompositeValue("api:deepseek", "deepseek-v4-pro");
+      expect(Array.from(dictModel.options).some((o) => o.value === targetVal)).toBe(true);
+    });
+    dictModel.value = encodeCorrectionCompositeValue("api:deepseek", "deepseek-v4-pro");
+    dictModel.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(Array.from(dictReasoning.options).some((o) => o.value === "thinking")).toBe(true);
+    });
+    dictReasoning.value = "thinking";
+    dictReasoning.dispatchEvent(new Event("change"));
+    if (Array.from(dictEffort.options).some((o) => o.value === "high")) {
+      dictEffort.value = "high";
+      dictEffort.dispatchEvent(new Event("change"));
+    }
+
+    // 4. Re-validate (still failed) -> selection must be preserved
+    textarea.value = "うたづ,宇多津\n";
+    validateBtn.click();
+    expect(autoFixControls.style.display).toBe("flex");
+    expect(dictProvider.value).toBe("api");
+    expect(dictModel.value).toBe(encodeCorrectionCompositeValue("api:deepseek", "deepseek-v4-pro"));
+
+    // 5. Re-validate (passed) hides controls, then fail again -> still preserved
+    textarea.value = "canonical,variants,category,note\n安部,あべ,,\n";
+    validateBtn.click();
+    expect(autoFixControls.style.display).toBe("none");
+    textarea.value = "あべ,安部\n";
+    validateBtn.click();
+    expect(autoFixControls.style.display).toBe("flex");
+    expect(dictProvider.value).toBe("api");
+    expect(dictModel.value).toBe(encodeCorrectionCompositeValue("api:deepseek", "deepseek-v4-pro"));
+
+    // 6. Verify dashboard selector isolation & delayed fetch_models in dashboard does not clobber dictAutoFix
+    const dashProvider = document.getElementById("correctionProviderSelect") as HTMLSelectElement;
+    const dashModel = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    expect(dashProvider).not.toBeNull();
+    let delayedResolve!: (v: string[]) => void;
+    resolveDelayedDashboardOllama = (v) => {
+      delayedResolve = (() => {}) as any;
+      void v;
+    };
+    const dashPending = new Promise<string[]>((resolve) => {
+      delayedResolve = resolve;
+    });
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      callLog.push({ cmd, args });
+      if (cmd === "fetch_models" && args?.providerId === "ollama") return dashPending;
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          providers: { ollama: { base_url: "http://127.0.0.1:11434" }, deepseek: { base_url: "https://api.deepseek.com/v1" } },
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        return {
+          content: JSON.stringify({
+            csv: "canonical,variants,category,note\n安部,あべ,,\n",
+          }),
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: "", background_content: null };
+      }
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      return undefined;
+    }) as any);
+
+    dashProvider.value = "ollama";
+    dashProvider.dispatchEvent(new Event("change"));
+    delayedResolve(["llama3.2:latest"]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(dictProvider.value).toBe("api");
+    expect(dictModel.value).toBe(encodeCorrectionCompositeValue("api:deepseek", "deepseek-v4-pro"));
+    expect(dashModel.value).not.toBe(dictModel.value);
+
+    // 7. Click #btnAutoFixDictCsvWithLlm -> calls call_correction_llm with selected API provider/model/thinking
+    autoFixBtn.click();
+    await vi.waitFor(() => {
+      expect(textarea.value).toBe("canonical,variants,category,note\n安部,あべ,,\n");
+    });
+    const llmCall = callLog.find((c) => c.cmd === "call_correction_llm");
+    expect(llmCall?.args?.input).toEqual(
+      expect.objectContaining({
+        providerId: "api:deepseek",
+        model: "deepseek-v4-pro",
+        thinkingMode: "thinking",
+      }),
+    );
+
+    // 8. Clearing via reload with empty file hides #settingsDictAutoFixControls
+    textarea.value = "";
+    validateBtn.click();
+    expect(autoFixControls.style.display).toBe("flex");
+    // Reload empty content (no unsaved changes after save/discard: reset dirty by saving or clicking reload when clean)
+    reloadBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+
+  it("defines .btn-secondary and consistent button sizing/shape rules for Settings > 辞書 & 背景情報", () => {
+    const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+
+    const secondaryMatch = cssText.match(/\.btn-secondary\s*\{([^}]*)\}/s);
+    expect(secondaryMatch).not.toBeNull();
+    expect(secondaryMatch![1]).toContain("min-height: 36px;");
+    expect(secondaryMatch![1]).toContain("border-radius: 6px;");
+    expect(secondaryMatch![1]).toContain("border: 1px solid var(--outline-variant);");
+
+    const editorActionsMatch = cssText.match(
+      /\.dict-editor-actions\s+\.btn-primary,\s*\.dict-editor-actions\s+\.btn-secondary,\s*\.dict-editor-actions\s+\.btn-ghost\s*\{([^}]*)\}/s,
+    );
+    expect(editorActionsMatch).not.toBeNull();
+    expect(editorActionsMatch![1]).toContain("min-width: 0;");
+    expect(editorActionsMatch![1]).toContain("min-height: 36px;");
+    expect(editorActionsMatch![1]).toContain("border-radius: 6px;");
+    expect(editorActionsMatch![1]).toContain("font-size: 13px;");
+
+    const smMatch = cssText.match(
+      /\.dict-file-bar\s+\.btn-sm,\s*\.dict-validation-actions\s+\.btn-sm\s*\{([^}]*)\}/s,
+    );
+    expect(smMatch).not.toBeNull();
+    expect(smMatch![1]).toContain("min-height: 32px;");
+    expect(smMatch![1]).toContain("border-radius: 6px;");
+    expect(smMatch![1]).toContain("font-size: 12px;");
+
+    // Scoped rules must appear after global .btn-primary / .btn-ghost / .btn-secondary / .btn-sm
+    expect(cssText.indexOf(".dict-editor-actions .btn-primary")).toBeGreaterThan(
+      cssText.indexOf(".btn-primary {"),
+    );
+    expect(cssText.indexOf(".dict-file-bar .btn-sm")).toBeGreaterThan(
+      cssText.indexOf(".btn-sm {"),
+    );
+  });
+
+  it("supports Excel-like cell-by-cell CSV table editing, row add/delete, keyboard navigation, XSS-safe rendering, and text mode toggle", async () => {
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return {
+          dictionary_content:
+            "canonical,variants,category,note\n宇多津,うたづ,地名,香川県\n\"<img src=x onerror=alert(1)>&\"\"test\",てすと,,\"a\"\"b\"\n",
+          background_content: null,
+        };
+      }
+      if (cmd === "load_api_settings") {
+        return { correction_provider: "ollama", correction_model: "gemma4:26b", providers: {} };
+      }
+      if (cmd === "fetch_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-dictionary");
+    await vi.waitFor(() => {
+      const cell = document.querySelector<HTMLInputElement>(
+        '#settingsDictTable input.dict-cell-input[data-row="1"][data-col="0"]',
+      );
+      expect(cell).not.toBeNull();
+    });
+
+    const tableContainer = document.getElementById("settingsDictTableContainer") as HTMLElement;
+    const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement;
+    const statusEl = document.getElementById("settingsDictSaveStatus") as HTMLElement;
+    const viewTableBtn = document.getElementById("btnDictViewTable") as HTMLButtonElement;
+    const viewTextBtn = document.getElementById("btnDictViewText") as HTMLButtonElement;
+
+    // 1. Default is table mode; XSS payload is escaped/rendered safely in input value, not as DOM <img>
+    expect(tableContainer.style.display).not.toBe("none");
+    expect(textarea.style.display).toBe("none");
+    expect(tableContainer.querySelector("img")).toBeNull();
+    const xssCell = tableContainer.querySelector<HTMLInputElement>(
+      'input.dict-cell-input[data-row="1"][data-col="0"]',
+    )!;
+    expect(xssCell.value).toBe('<img src=x onerror=alert(1)>&"test');
+
+    // 2. Edit a cell -> updates textarea.value & dirty status
+    const cell00 = tableContainer.querySelector<HTMLInputElement>(
+      'input.dict-cell-input[data-row="0"][data-col="0"]',
+    )!;
+    cell00.value = "宇多津町";
+    cell00.dispatchEvent(new Event("input"));
+    expect(textarea.value).toContain("宇多津町,うたづ,地名,香川県");
+    expect(statusEl.textContent).toContain("未保存");
+
+    // 3. Keyboard navigation: Enter / ArrowDown / ArrowUp / Tab / Shift+Tab (including row boundaries & exit)
+    cell00.focus();
+    cell00.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(
+      tableContainer.querySelector('input.dict-cell-input[data-row="1"][data-col="0"]'),
+    );
+
+    (document.activeElement as HTMLElement).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }),
+    );
+    expect(document.activeElement).toBe(
+      tableContainer.querySelector('input.dict-cell-input[data-row="0"][data-col="0"]'),
+    );
+
+    cell00.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(
+      tableContainer.querySelector('input.dict-cell-input[data-row="1"][data-col="0"]'),
+    );
+    (document.activeElement as HTMLElement).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }),
+    );
+
+    // Shift+Tab at (0,0) does not get prevented (allows native exit from table)
+    const firstShiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    cell00.dispatchEvent(firstShiftTab);
+    expect(firstShiftTab.defaultPrevented).toBe(false);
+
+    // Tab at last column of row 0 wraps to first column of row 1
+    const cell03 = tableContainer.querySelector<HTMLInputElement>(
+      'input.dict-cell-input[data-row="0"][data-col="3"]',
+    )!;
+    cell03.focus();
+    const wrapTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    cell03.dispatchEvent(wrapTab);
+    expect(wrapTab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(
+      tableContainer.querySelector('input.dict-cell-input[data-row="1"][data-col="0"]'),
+    );
+
+    // Shift+Tab at (1,0) wraps back to (0,3)
+    const backWrap = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    (document.activeElement as HTMLElement).dispatchEvent(backWrap);
+    expect(backWrap.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(cell03);
+
+    // Tab at last cell (1,3) does not get prevented (allows native exit)
+    const cell13 = tableContainer.querySelector<HTMLInputElement>(
+      'input.dict-cell-input[data-row="1"][data-col="3"]',
+    )!;
+    cell13.focus();
+    const lastTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    cell13.dispatchEvent(lastTab);
+    expect(lastTab.defaultPrevented).toBe(false);
+
+    // 4. Add row & delete row
+    const addRowBtn = document.getElementById("btnAddDictTableRow") as HTMLButtonElement;
+    addRowBtn.click();
+    expect(tableContainer.querySelectorAll("tbody tr").length).toBe(3);
+
+    const delBtn = tableContainer.querySelector<HTMLButtonElement>('.btn-dict-delete-row[data-row="1"]')!;
+    delBtn.click();
+    expect(tableContainer.querySelectorAll("tbody tr").length).toBe(2);
+    expect(textarea.value).not.toContain("onerror=alert(1)");
+
+    // 5. Switch to text mode, introduce syntax error, and verify table mode switch is blocked
+    viewTextBtn.click();
+    expect(textarea.style.display).not.toBe("none");
+    expect(tableContainer.style.display).toBe("none");
+
+    textarea.value = "canonical,variants\n\"unclosed";
+    textarea.dispatchEvent(new Event("input"));
+    viewTableBtn.click();
+    expect(textarea.style.display).not.toBe("none");
+    expect(statusEl.textContent).toContain("構文エラー");
+
+    // 6. Valid text edit -> switch back to table mode resynchronizes cells
+    textarea.value = "canonical,variants,category,note\n高松,たかまつ,地名,香川県\n";
+    textarea.dispatchEvent(new Event("input"));
+    viewTableBtn.click();
+    expect(tableContainer.style.display).not.toBe("none");
+    expect(
+      tableContainer.querySelector<HTMLInputElement>('input.dict-cell-input[data-row="0"][data-col="0"]')
+        ?.value,
+    ).toBe("高松");
+
+    // 7. Headerless 2-column CSV preserves 2 columns without padding to 4 columns
+    viewTextBtn.click();
+    // Wait: let's also check existing test for LLM auto-fix in main.test.ts?
+    // When fixDictionaryCsvWithLlm enriches `うたづ` -> `うたづ|うたず`, existing test returns `安部,あべ,,\n宇多津,うたづ,,\n`
+    // which now becomes `安部,あべ,,\n宇多津,うたづ|うたず,,\n`! Let's check & add #btnEnrichDictVariants test below.
+    textarea.value = "あべ,安部\nうたづ,宇多津";
+    textarea.dispatchEvent(new Event("input"));
+    viewTableBtn.click();
+    const headerTexts = Array.from(tableContainer.querySelectorAll("thead th")).map((th) => th.textContent);
+    expect(headerTexts).toEqual(["#", "列1", "列2", "削除"]);
+    const hCell00 = tableContainer.querySelector<HTMLInputElement>(
+      'input.dict-cell-input[data-row="0"][data-col="0"]',
+    )!;
+    hCell00.value = "あべっち";
+    hCell00.dispatchEvent(new Event("input"));
+    expect(textarea.value).toBe("あべっち,安部\nうたづ,宇多津");
+  });
+
+  it("enriches yotsugana variants in Settings > 辞書 via #btnEnrichDictVariants and updates table and textarea", async () => {
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return {
+          dictionary_content: "canonical,variants,category,note\n宇多津,うたづ,地名,\n",
+          background_content: null,
+        };
+      }
+      if (cmd === "load_api_settings") {
+        return { correction_provider: "ollama", correction_model: "gemma4:26b", providers: {} };
+      }
+      if (cmd === "fetch_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-dictionary");
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector('#settingsDictTable input.dict-cell-input[data-row="0"][data-col="1"]'),
+      ).not.toBeNull();
+    });
+
+    const enrichBtn = document.getElementById("btnEnrichDictVariants") as HTMLButtonElement;
+    const textarea = document.getElementById("settingsDictCsvTextarea") as HTMLTextAreaElement;
+    const statusEl = document.getElementById("settingsDictSaveStatus") as HTMLElement;
+
+    enrichBtn.click();
+
+    expect(textarea.value).toBe("canonical,variants,category,note\n宇多津,うたづ|うたず,地名,\n");
+    const variantsCell = document.querySelector<HTMLInputElement>(
+      '#settingsDictTable input.dict-cell-input[data-row="0"][data-col="1"]',
+    )!;
+    expect(variantsCell.value).toBe("うたづ|うたず");
+    expect(statusEl.textContent).toContain("補完しました");
+  });
+
+  it("auto-applies 1-engine LLM proposals to doc & #resultText, renders 2-engine style card layout, and handles 0-proposal / failure / early-exit / cancel states", async () => {
+    const {
+      runAsrAutoCorrection,
+      setLastTranscriptionDocumentForTest,
+      getAsrGenerationForTest,
+    } = await import("./main");
+
+    await navigateTo("transcribe");
+
+    const resultSection = document.getElementById("resultSection") as HTMLElement;
+    const card = document.getElementById("singleAsrResultCard") as HTMLElement;
+    const resultText = document.getElementById("resultText") as HTMLTextAreaElement;
+    const copyBtn = document.getElementById("copyResultBtn") as HTMLButtonElement;
+    const saveBtn = document.getElementById("saveResultBtn") as HTMLButtonElement;
+    const openEditorBtn = document.getElementById("openEditorBtn") as HTMLButtonElement;
+    const titleEl = document.getElementById("singleAsrResultTitle") as HTMLElement;
+    const cancelAutoBtn = document.getElementById("btnCancelAutoCorrection") as HTMLButtonElement;
+
+    expect(card.classList.contains("multi-asr-card")).toBe(true);
+    expect(resultText.style.display).toBe("none");
+    expect(resultSection.querySelector(".result-actions.card-actions")).not.toBeNull();
+    expect(copyBtn).not.toBeNull();
+    expect(saveBtn).not.toBeNull();
+    expect(openEditorBtn).not.toBeNull();
+
+    const makeDoc = (): TranscriptDocument => ({
+      schemaVersion: 1,
+      mediaPath: "C:\\test.wav",
+      mediaFileName: "test.wav",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      language: "ja",
+      sourceEngine: "reazonspeech",
+      sourceRunId: "run-1",
+      segments: [
+        {
+          id: "seg-000001",
+          start: 0,
+          end: 2,
+          text: "青野山の近くです",
+          originalText: "青野山の近くです",
+          status: "raw",
+          speaker: null,
+          originalSpeaker: null,
+          sourceEngine: "reazonspeech",
+          sourceSegmentId: "seg-000001",
+          sourceRunId: "run-1",
+        },
+        {
+          id: "seg-000002",
+          start: 2,
+          end: 4,
+          text: "打たず臨海公園です",
+          originalText: "打たず臨海公園です",
+          status: "raw",
+          speaker: null,
+          originalSpeaker: null,
+          sourceEngine: "reazonspeech",
+          sourceSegmentId: "seg-000002",
+          sourceRunId: "run-1",
+        },
+      ],
+    });
+
+    // 1. Success with 2 proposals -> auto-applied to doc & #resultText, handed off to editor
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "cli:codex",
+          correction_model: "gpt-6-luna",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: {},
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        return {
+          content: JSON.stringify({
+            proposals: [
+              {
+                segmentId: "seg-000001",
+                originalText: "青野山の近くです",
+                correctedText: "青ノ山の近くです",
+                confidence: 0.9,
+                explanation: "辞書一致",
+                evidence: [{ type: "dictionary" }],
+              },
+              {
+                segmentId: "seg-000002",
+                originalText: "打たず臨海公園です",
+                correctedText: "宇多津臨海公園です",
+                confidence: 0.9,
+                explanation: "辞書一致",
+                evidence: [{ type: "dictionary" }],
+              },
+            ],
+          }),
+        };
+      }
+      return undefined;
+    }) as any);
+
+    const doc1 = makeDoc();
+    resultSection.style.display = "";
+    openEditorBtn.style.display = "";
+    resultText.value = "青野山の近くです\n打たず臨海公園です";
+    setLastTranscriptionDocumentForTest(doc1);
+
+    await runAsrAutoCorrection("job-1", doc1, getAsrGenerationForTest());
+
+    expect(doc1.segments[0].text).toBe("青ノ山の近くです");
+    expect(doc1.segments[0].originalText).toBe("青野山の近くです");
+    expect(doc1.segments[1].text).toBe("宇多津臨海公園です");
+    expect(doc1.segments[1].originalText).toBe("打たず臨海公園です");
+    expect(resultText.value).toBe("青ノ山の近くです\n宇多津臨海公園です");
+    expect(card.classList.contains("card-success")).toBe(true);
+    expect(titleEl.textContent).toBe("文字起こし・LLM補正完了");
+    expect(copyBtn.disabled).toBe(false);
+    expect(saveBtn.disabled).toBe(false);
+
+    openEditorBtn.click();
+    await vi.waitFor(() => {
+      expect(getEditorDocument()?.segments[0].text).toBe("青ノ山の近くです");
+    });
+    expect(getEditorDocument()?.segments[1].text).toBe("宇多津臨海公園です");
+
+    await navigateTo("transcribe");
+
+    // 2. 0-proposal branch
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "cli:codex",
+          correction_model: "gpt-6-luna",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: {},
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        return { content: JSON.stringify({ proposals: [] }) };
+      }
+      return undefined;
+    }) as any);
+    const doc2 = makeDoc();
+    resultText.value = "青野山の近くです\n打たず臨海公園です";
+    setLastTranscriptionDocumentForTest(doc2);
+    await runAsrAutoCorrection("job-2", doc2, getAsrGenerationForTest());
+    expect(card.classList.contains("card-success")).toBe(true);
+    expect(titleEl.textContent).toBe("文字起こし完了 (補正箇所なし)");
+    expect(copyBtn.disabled).toBe(false);
+    expect(saveBtn.disabled).toBe(false);
+
+    // 3. Failure branch -> card-warning & buttons re-enabled
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "cli:codex",
+          correction_model: "gpt-6-luna",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: {},
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        throw new Error("LLM timeout");
+      }
+      return undefined;
+    }) as any);
+    const doc3 = makeDoc();
+    setLastTranscriptionDocumentForTest(doc3);
+    await runAsrAutoCorrection("job-3", doc3, getAsrGenerationForTest());
+    expect(card.classList.contains("card-warning")).toBe(true);
+    expect(titleEl.textContent).toContain("LLM補正失敗");
+    expect(copyBtn.disabled).toBe(false);
+    expect(saveBtn.disabled).toBe(false);
+
+    // 4. Provider early-exit branch -> card-warning & buttons re-enabled
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return { correction_provider: "", correction_model: "", providers: {} };
+      }
+      return undefined;
+    }) as any);
+    const doc4 = makeDoc();
+    setLastTranscriptionDocumentForTest(doc4);
+    await runAsrAutoCorrection("job-4", doc4, getAsrGenerationForTest());
+    expect(card.classList.contains("card-warning")).toBe(true);
+    expect(titleEl.textContent).toContain("LLM補正未設定");
+    expect(copyBtn.disabled).toBe(false);
+    expect(saveBtn.disabled).toBe(false);
+
+    // 5. Cancellation branch -> card-warning & buttons re-enabled
+    let resolveDelayedLlm!: (v: any) => void;
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "cli:codex",
+          correction_model: "gpt-6-luna",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: {},
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        return new Promise((resolve) => {
+          resolveDelayedLlm = resolve;
+        });
+      }
+      return undefined;
+    }) as any);
+    const doc5 = makeDoc();
+    setLastTranscriptionDocumentForTest(doc5);
+    const runPromise = runAsrAutoCorrection("job-5", doc5, getAsrGenerationForTest());
+    await vi.waitFor(() => expect(resolveDelayedLlm).toBeTypeOf("function"));
+    cancelAutoBtn.click();
+    resolveDelayedLlm({ content: JSON.stringify({ proposals: [] }) });
+    await runPromise;
+    expect(copyBtn.disabled).toBe(false);
+    expect(saveBtn.disabled).toBe(false);
+  });
+
+  it("shows #btnRetrySingleAsrCorrection on 1-engine LLM failure, ignores duplicate clicks while active, and retries to success", async () => {
+    const {
+      runAsrAutoCorrection,
+      setLastTranscriptionDocumentForTest,
+      getAsrGenerationForTest,
+    } = await import("./main");
+
+    await navigateTo("transcribe");
+
+    const retryBtn = document.getElementById("btnRetrySingleAsrCorrection") as HTMLButtonElement;
+    const card = document.getElementById("singleAsrResultCard") as HTMLElement;
+    const resultText = document.getElementById("resultText") as HTMLTextAreaElement;
+    expect(retryBtn).not.toBeNull();
+    expect(retryBtn.style.display).toBe("none");
+
+    // Clicking while no document exists does nothing
+    retryBtn.click();
+
+    const doc: TranscriptDocument = {
+      schemaVersion: 1,
+      mediaPath: "C:\\test.wav",
+      mediaFileName: "test.wav",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      language: "ja",
+      sourceEngine: "reazonspeech",
+      sourceRunId: "run-1",
+      segments: [
+        {
+          id: "seg-000001",
+          start: 0,
+          end: 2,
+          text: "青野山の近くです",
+          originalText: "青野山の近くです",
+          status: "raw",
+          speaker: null,
+          originalSpeaker: null,
+          sourceEngine: "reazonspeech",
+          sourceSegmentId: "seg-000001",
+          sourceRunId: "run-1",
+        },
+      ],
+    };
+
+    let callCount = 0;
+    let resolveSecondCall!: (v: any) => void;
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+        };
+      }
+      if (cmd === "call_ollama_chat") {
+        callCount++;
+        if (callCount === 1) {
+          throw new Error("モデル出力が上限に達して途中で切断されました (done_reason: length, eval_count: 1024)");
+        }
+        return new Promise((resolve) => {
+          resolveSecondCall = resolve;
+        });
+      }
+      return undefined;
+    }) as any);
+
+    setLastTranscriptionDocumentForTest(doc);
+    await runAsrAutoCorrection("job-fail", doc, getAsrGenerationForTest());
+
+    expect(card.classList.contains("card-warning")).toBe(true);
+    expect(retryBtn.style.display).not.toBe("none");
+
+    // Click retry -> starts run #2; second click while active is ignored
+    retryBtn.click();
+    await vi.waitFor(() => expect(resolveSecondCall).toBeTypeOf("function"));
+    retryBtn.click();
+    expect(callCount).toBe(2);
+
+    resolveSecondCall({
+      done_reason: "stop",
+      message: {
+        role: "assistant",
+        content: JSON.stringify({
+          proposals: [
+            {
+              segmentId: "seg-000001",
+              originalText: "青野山の近くです",
+              correctedText: "青ノ山の近くです",
+              confidence: 0.95,
+              explanation: "辞書一致",
+              evidence: [{ type: "dictionary" }],
+            },
+          ],
+        }),
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(doc.segments[0].text).toBe("青ノ山の近くです");
+    });
+    expect(resultText.value).toBe("青ノ山の近くです");
+    expect(card.classList.contains("card-success")).toBe(true);
+    expect(retryBtn.style.display).toBe("none");
+  });
+
+  it("hides #btnCancelAutoCorrection on every exit path and preserves newer run button when stale", async () => {
+    const {
+      runAsrAutoCorrection,
+      setLastTranscriptionDocumentForTest,
+      getAsrGenerationForTest,
+      setAsrGenerationForTest,
+      getActiveAutoCorrectionRunIdForTest,
+    } = await import("./main");
+
+    await navigateTo("transcribe");
+    const cancelAutoBtn = document.getElementById("btnCancelAutoCorrection") as HTMLButtonElement;
+
+    const makeDoc = (id = "seg-1"): TranscriptDocument => ({
+      schemaVersion: 1,
+      mediaPath: "C:\\test.wav",
+      mediaFileName: "test.wav",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      language: "ja",
+      sourceEngine: "reazonspeech",
+      sourceRunId: "run-1",
+      segments: [
+        {
+          id,
+          start: 0,
+          end: 2,
+          speaker: null,
+          originalSpeaker: null,
+          text: "うたずです",
+          originalText: "うたずです",
+          sourceEngine: "reazonspeech",
+          sourceSegmentId: id,
+          sourceRunId: "run-1",
+          status: "raw",
+        },
+      ],
+    });
+
+    // 1. 正常完了 / 例外失敗 / unsupported_provider / 未設定 / コンテキスト読込失敗 / result.status === "cancelled"
+    const exitPaths: Array<{
+      name: string;
+      invoke: (cmd: string) => Promise<any>;
+      triggerCancel?: boolean;
+    }> = [
+      {
+        name: "success",
+        invoke: async (cmd) => {
+          if (cmd === "load_api_settings") {
+            return {
+              correction_provider: "ollama",
+              correction_model: "gemma4:26b",
+              correction_mode: "standard",
+              correction_use_dictionary: false,
+              correction_use_background: false,
+              providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+            };
+          }
+          if (cmd === "call_ollama_chat") {
+            return { done_reason: "stop", message: { role: "assistant", content: JSON.stringify({ proposals: [] }) } };
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "exception",
+        invoke: async (cmd) => {
+          if (cmd === "load_api_settings") {
+            return {
+              correction_provider: "ollama",
+              correction_model: "gemma4:26b",
+              correction_mode: "standard",
+              correction_use_dictionary: false,
+              correction_use_background: false,
+              providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+            };
+          }
+          if (cmd === "call_ollama_chat") {
+            throw new Error("boom");
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "unsupported_provider",
+        invoke: async (cmd) => {
+          if (cmd === "load_api_settings") {
+            return { correction_provider: "unknown_provider", correction_model: "m1", providers: {} };
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "unconfigured",
+        invoke: async (cmd) => {
+          if (cmd === "load_api_settings") {
+            return { correction_provider: "", correction_model: "", providers: {} };
+          }
+          return undefined;
+        },
+      },
+      {
+        name: "context_load_failure",
+        invoke: async (cmd) => {
+          if (cmd === "load_api_settings") {
+            return {
+              correction_provider: "ollama",
+              correction_model: "gemma4:26b",
+              correction_mode: "standard",
+              correction_use_dictionary: true,
+              correction_use_background: false,
+              providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+            };
+          }
+          if (cmd === "read_correction_context_files") {
+            return { dictionary_content: "invalid_header\nfoo,bar\n", background_content: "" };
+          }
+          return undefined;
+        },
+      },
+    ];
+
+    // context_load_failure テスト用に correctionDictCheckbox を制御する
+    const dictCheckbox = document.getElementById("correctionDictCheckbox") as HTMLInputElement | null;
+    const prevDictChecked = dictCheckbox?.checked ?? false;
+
+    for (const pathCase of exitPaths) {
+      if (dictCheckbox) dictCheckbox.checked = pathCase.name === "context_load_failure";
+      setTauriInvokeForTest(pathCase.invoke as any);
+      const doc = makeDoc();
+      setLastTranscriptionDocumentForTest(doc);
+      await runAsrAutoCorrection(`job-${pathCase.name}`, doc, getAsrGenerationForTest());
+      expect(getActiveAutoCorrectionRunIdForTest()).toBeNull();
+      expect(cancelAutoBtn.style.display).toBe("none");
+    }
+    if (dictCheckbox) dictCheckbox.checked = prevDictChecked;
+
+    // 2. result.status === "cancelled" 経路
+    let resolveLlmForCancel!: (v: any) => void;
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+        };
+      }
+      if (cmd === "call_ollama_chat") {
+        return new Promise((resolve) => {
+          resolveLlmForCancel = resolve;
+        });
+      }
+      return undefined;
+    }) as any);
+    const docCancelled = makeDoc();
+    setLastTranscriptionDocumentForTest(docCancelled);
+    const cancelRunPromise = runAsrAutoCorrection("job-cancel", docCancelled, getAsrGenerationForTest());
+    await vi.waitFor(() => expect(resolveLlmForCancel).toBeTypeOf("function"));
+    cancelAutoBtn.click();
+    resolveLlmForCancel({ done_reason: "stop", message: { role: "assistant", content: JSON.stringify({ proposals: [] }) } });
+    await cancelRunPromise;
+    expect(getActiveAutoCorrectionRunIdForTest()).toBeNull();
+    expect(cancelAutoBtn.style.display).toBe("none");
+
+    // 3a. 非同期プロバイダー準備完了後の stale-run 早期 return (世代変更 & ドキュメント変更、後続実行なし)
+    for (const staleKind of ["generation", "document"] as const) {
+      let resolveSettings!: (v: any) => void;
+      setTauriInvokeForTest((async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return new Promise((resolve) => {
+            resolveSettings = resolve;
+          });
+        }
+        return undefined;
+      }) as any);
+      const docStale = makeDoc(`doc-provider-${staleKind}`);
+      const gen = getAsrGenerationForTest();
+      setLastTranscriptionDocumentForTest(docStale);
+      const p = runAsrAutoCorrection(`job-stale-prov-${staleKind}`, docStale, gen);
+      await vi.waitFor(() => expect(resolveSettings).toBeTypeOf("function"));
+      expect(cancelAutoBtn.style.display).toBe("inline-flex");
+      if (staleKind === "generation") {
+        setAsrGenerationForTest(gen + 1);
+      } else {
+        setLastTranscriptionDocumentForTest(makeDoc("other-doc"));
+      }
+      resolveSettings({ correction_provider: "ollama", correction_model: "gemma4:26b", providers: {} });
+      await p;
+      expect(getActiveAutoCorrectionRunIdForTest()).toBeNull();
+      expect(cancelAutoBtn.style.display).toBe("none");
+    }
+
+    // 3b. 非同期コンテキスト読込完了後の stale-run 早期 return (世代変更 & ドキュメント変更、後続実行なし)
+    if (dictCheckbox) dictCheckbox.checked = true;
+    for (const staleKind of ["generation", "document"] as const) {
+      let resolveCtx!: (v: any) => void;
+      setTauriInvokeForTest((async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            correction_provider: "ollama",
+            correction_model: "gemma4:26b",
+            correction_mode: "standard",
+            correction_use_dictionary: true,
+            correction_use_background: false,
+            providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+          };
+        }
+        if (cmd === "read_correction_context_files") {
+          return new Promise((resolve) => {
+            resolveCtx = resolve;
+          });
+        }
+        return undefined;
+      }) as any);
+      const docStale = makeDoc(`doc-ctx-${staleKind}`);
+      const gen = getAsrGenerationForTest();
+      setLastTranscriptionDocumentForTest(docStale);
+      const p = runAsrAutoCorrection(`job-stale-ctx-${staleKind}`, docStale, gen);
+      await vi.waitFor(() => expect(resolveCtx).toBeTypeOf("function"));
+      expect(cancelAutoBtn.style.display).toBe("inline-flex");
+      if (staleKind === "generation") {
+        setAsrGenerationForTest(gen + 1);
+      } else {
+        setLastTranscriptionDocumentForTest(makeDoc("other-doc-2"));
+      }
+      resolveCtx({ dictionary_content: "", background_content: "" });
+      await p;
+      expect(getActiveAutoCorrectionRunIdForTest()).toBeNull();
+      expect(cancelAutoBtn.style.display).toBe("none");
+    }
+    if (dictCheckbox) dictCheckbox.checked = prevDictChecked;
+
+    // 4. 非同期処理中に後続の新しい実行が開始して stale 化した場合 -> 後続実行のボタンは表示維持
+    let resolveFirstSettings!: (v: any) => void;
+    let resolveSecondLlm!: (v: any) => void;
+    let settingsCount = 0;
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        settingsCount++;
+        if (settingsCount === 1) {
+          return new Promise((resolve) => {
+            resolveFirstSettings = resolve;
+          });
+        }
+        return {
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: false,
+          providers: { ollama: { base_url: "http://127.0.0.1:11434" } },
+        };
+      }
+      if (cmd === "call_ollama_chat") {
+        return new Promise((resolve) => {
+          resolveSecondLlm = resolve;
+        });
+      }
+      return undefined;
+    }) as any);
+
+    const docOld = makeDoc("old");
+    const docNew = makeDoc("new");
+    const gen1 = getAsrGenerationForTest();
+    setLastTranscriptionDocumentForTest(docOld);
+    const oldPromise = runAsrAutoCorrection("job-old", docOld, gen1);
+    await vi.waitFor(() => expect(resolveFirstSettings).toBeTypeOf("function"));
+
+    const gen2 = gen1 + 1;
+    setAsrGenerationForTest(gen2);
+    setLastTranscriptionDocumentForTest(docNew);
+    const newPromise = runAsrAutoCorrection("job-new", docNew, gen2);
+    await vi.waitFor(() => expect(resolveSecondLlm).toBeTypeOf("function"));
+
+    // 古い実行が終了しても新しい実行のキャンセルボタンは維持される
+    resolveFirstSettings({ correction_provider: "ollama", correction_model: "gemma4:26b", providers: {} });
+    await oldPromise;
+    expect(getActiveAutoCorrectionRunIdForTest()).not.toBeNull();
+    expect(cancelAutoBtn.style.display).toBe("inline-flex");
+
+    resolveSecondLlm({ done_reason: "stop", message: { role: "assistant", content: JSON.stringify({ proposals: [] }) } });
+    await newPromise;
+    expect(getActiveAutoCorrectionRunIdForTest()).toBeNull();
+    expect(cancelAutoBtn.style.display).toBe("none");
+  });
+
+  it("handles #btnCopyMultiAsrResultText / #btnSaveMultiAsrResultText and hides the opposite result card on mode switch", async () => {
+    const { setMultiAsrStaging, syncMultiAsrUiFromState, resetMultiAsrUiStateForTest } = await import("./multi-asr-ui");
+    const { setFileSaveDialogForTest } = await import("./main");
+    await navigateTo("transcribe");
+    resetMultiAsrUiStateForTest();
+
+    const singleSection = document.getElementById("resultSection") as HTMLElement;
+    const multiSection = document.getElementById("multiAsrResultSection") as HTMLElement;
+
+    const writeTextMock = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    setFileSaveDialogForTest(async () => "C:\\Exports\\multi.txt");
+    const savedCalls: Array<{ cmd: string; args: any }> = [];
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      savedCalls.push({ cmd, args });
+      return null;
+    }) as any);
+
+    const finalDoc: TranscriptDocument = {
+      schemaVersion: 1,
+      mediaPath: "C:\\test.wav",
+      mediaFileName: "test.wav",
+      createdAt: "2026-12-16T00:00:00Z",
+      updatedAt: "2026-12-16T00:00:00Z",
+      language: "ja",
+      sourceEngine: "local:kotoba-whisper",
+      sourceRunId: "r1",
+      segments: [
+        {
+          id: "seg-1",
+          start: 0,
+          end: 2,
+          speaker: null,
+          originalSpeaker: null,
+          text: "宇多津町で待ち合わせ",
+          originalText: "うたずで待ち合わせ",
+          sourceEngine: "local:kotoba-whisper",
+          sourceSegmentId: "1",
+          sourceRunId: "r1",
+          status: "edited",
+        },
+      ],
+    };
+
+    // Simulate single card visible first -> switching to multi hides singleSection
+    singleSection.style.display = "";
+    setMultiAsrStaging({
+      runId: "exec-switch",
+      generation: 1,
+      createdAt: "2026-12-16T00:00:00Z",
+      result: {
+        status: "compare_ready",
+        session: {
+          sessionId: "s-1",
+          mediaPath: "C:\\test.wav",
+          mediaFileName: "test.wav",
+          expectedDurationSec: 2,
+          anchorEngineId: "local:kotoba-whisper",
+          createdAt: "2026-12-16T00:00:00Z",
+          results: {
+            "local:kotoba-whisper": {
+              engineId: "local:kotoba-whisper",
+              displayName: "Kotoba Whisper v2.0",
+              durationSec: 2,
+              completedAt: "2026-12-16T00:00:00Z",
+              timingGranularity: "segment",
+              document: finalDoc,
+            },
+          },
+        },
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        designatedAnchorEngineId: "local:kotoba-whisper",
+        anchorAvailable: true,
+        partialAsrFailure: false,
+        engineRecords: [],
+        correctionStatus: "success",
+        finalDocument: finalDoc,
+      } as any,
+    });
+    syncMultiAsrUiFromState();
+
+    expect(multiSection.style.display).toBe("");
+    expect(singleSection.style.display).toBe("none");
+
+    const copyTextBtn = document.getElementById("btnCopyMultiAsrResultText") as HTMLButtonElement;
+    const saveTextBtn = document.getElementById("btnSaveMultiAsrResultText") as HTMLButtonElement;
+    expect(copyTextBtn).not.toBeNull();
+    expect(saveTextBtn).not.toBeNull();
+
+    copyTextBtn.click();
+    await vi.waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("宇多津町で待ち合わせ"));
+
+    saveTextBtn.click();
+    await vi.waitFor(() =>
+      expect(savedCalls).toContainEqual({
+        cmd: "save_text_file",
+        args: { path: "C:\\Exports\\multi.txt", content: "宇多津町で待ち合わせ" },
+      }),
+    );
+    setFileSaveDialogForTest(null);
+    resetMultiAsrUiStateForTest();
+  });
+
+  it("defines opacity and not-allowed cursor on .btn-primary:disabled in styles.css (Phase 17)", () => {
+    const fs = (
+      globalThis as unknown as {
+        process: { getBuiltinModule: (name: string) => { readFileSync: (path: string, enc: string) => string } };
+      }
+    ).process.getBuiltinModule("node:fs");
+    const css = fs.readFileSync("src/styles.css", "utf8");
+    expect(css).toMatch(/\.btn-primary:disabled\s*\{[^}]*opacity:\s*0\.55;[^}]*cursor:\s*not-allowed;/s);
+  });
 });
 
 

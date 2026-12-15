@@ -838,12 +838,21 @@ fn should_retry_without_response_format(status: reqwest::StatusCode, body_text: 
     lower.contains("response_format") || lower.contains("json_object")
 }
 
+pub fn resolve_openai_compatible_max_tokens(thinking_mode: Option<&str>) -> u32 {
+    if thinking_mode.map(|s| s.trim()) == Some("thinking") {
+        16384
+    } else {
+        8192
+    }
+}
+
 pub async fn execute_openai_compatible_api(
     raw_provider_id: &str,
     base_url: &str,
     api_key: &str,
     model: &str,
     reasoning_effort: Option<&str>,
+    thinking_mode: Option<&str>,
     messages: &[CorrectionChatMessage],
     timeout_secs: u64,
 ) -> Result<CallCorrectionLlmResponse, FetchModelsError> {
@@ -866,12 +875,13 @@ pub async fn execute_openai_compatible_api(
         if include_response_format {
             body["response_format"] = serde_json::json!({ "type": "json_object" });
         }
+        let max_tokens = resolve_openai_compatible_max_tokens(thinking_mode);
         match openai_token_limit_field(raw_provider_id, model) {
             TokenLimitField::MaxCompletionTokens => {
-                body["max_completion_tokens"] = serde_json::json!(4096);
+                body["max_completion_tokens"] = serde_json::json!(max_tokens);
             }
             TokenLimitField::MaxTokens => {
-                body["max_tokens"] = serde_json::json!(4096);
+                body["max_tokens"] = serde_json::json!(max_tokens);
             }
         }
         if let Some(effort) = reasoning_effort.filter(|s| !s.trim().is_empty()) {
@@ -923,10 +933,21 @@ pub async fn execute_openai_compatible_api(
         return Err(err);
     };
 
-    let raw_content = json
+    let first_choice = json
         .get("choices")
         .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let finish_reason = first_choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(|v| v.as_str());
+    let has_reasoning_content = first_choice
+        .and_then(|choice| choice.get("message"))
+        .and_then(|msg| msg.get("reasoning_content"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let raw_content = first_choice
         .and_then(|choice| choice.get("message"))
         .and_then(|msg| msg.get("content"))
         .and_then(|c| c.as_str())
@@ -937,9 +958,19 @@ pub async fn execute_openai_compatible_api(
 
     let content = extract_json_content(raw_content);
     if content.is_empty() {
+        let diag = match (finish_reason, has_reasoning_content) {
+            (Some("length"), true) => {
+                " (finish_reason: length, reasoning_content あり — 思考出力でトークン上限に達した可能性があります)"
+                    .to_string()
+            }
+            (Some(fr), true) => format!(" (finish_reason: {}, reasoning_content あり)", fr),
+            (Some(fr), false) => format!(" (finish_reason: {})", fr),
+            (None, true) => " (reasoning_content あり)".to_string(),
+            (None, false) => String::new(),
+        };
         return Err(FetchModelsError {
             kind: FetchErrorKind::ConnectionError,
-            message: "APIレスポンスの choices[0].message.content が空です".to_string(),
+            message: format!("APIレスポンスの choices[0].message.content が空です{}", diag),
         });
     }
 
@@ -1060,6 +1091,7 @@ pub async fn call_correction_llm_impl(
                 &api_key,
                 &input.model,
                 input.reasoning_effort.as_deref(),
+                input.thinking_mode.as_deref(),
                 &input.messages,
                 timeout_secs,
             )
@@ -1428,6 +1460,7 @@ mod tests {
             "sk-test-secret",
             "gpt-5.4-mini",
             Some("medium"),
+            None,
             &messages,
             10,
         )
@@ -1451,6 +1484,7 @@ mod tests {
             "sk-secret-xyz",
             "gpt-4o",
             None,
+            None,
             &messages,
             10,
         )
@@ -1460,5 +1494,88 @@ mod tests {
         assert!(!err.message.contains("sk-secret-xyz"));
         assert!(rx_401.recv().await.is_some());
         assert!(rx_401.try_recv().is_err(), "401 must not retry");
+    }
+
+    #[tokio::test]
+    async fn test_openai_compatible_max_tokens_by_thinking_mode_and_empty_content_diagnostics() {
+        let ok_200 = r#"{"choices":[{"message":{"content":"{\"corrections\":[]}"}}]}"#;
+        let (base_url, mut rx) = spawn_mock_http_server(vec![
+            (200, ok_200),
+            (200, ok_200),
+            (200, ok_200),
+        ])
+        .await;
+        let messages = vec![CorrectionChatMessage {
+            role: "user".to_string(),
+            content: "hello".to_string(),
+        }];
+
+        // DeepSeek + thinking -> max_tokens = 16384
+        execute_openai_compatible_api(
+            "deepseek",
+            &base_url,
+            "sk-ds",
+            "deepseek-v4-pro",
+            Some("high"),
+            Some("thinking"),
+            &messages,
+            10,
+        )
+        .await
+        .unwrap();
+        let req_ds_thinking = rx.recv().await.unwrap();
+        assert!(req_ds_thinking.contains("\"max_tokens\":16384"));
+        assert!(!req_ds_thinking.contains("max_completion_tokens"));
+
+        // DeepSeek + None -> max_tokens = 8192
+        execute_openai_compatible_api(
+            "deepseek",
+            &base_url,
+            "sk-ds",
+            "deepseek-v4-pro",
+            None,
+            None,
+            &messages,
+            10,
+        )
+        .await
+        .unwrap();
+        let req_ds_default = rx.recv().await.unwrap();
+        assert!(req_ds_default.contains("\"max_tokens\":8192"));
+
+        // OpenAI + thinking -> max_completion_tokens = 16384
+        execute_openai_compatible_api(
+            "openai",
+            &base_url,
+            "sk-oa",
+            "gpt-5.4",
+            None,
+            Some("thinking"),
+            &messages,
+            10,
+        )
+        .await
+        .unwrap();
+        let req_oa_thinking = rx.recv().await.unwrap();
+        assert!(req_oa_thinking.contains("\"max_completion_tokens\":16384"));
+        assert!(!req_oa_thinking.contains("\"max_tokens\""));
+
+        // Empty content with finish_reason: length and reasoning_content -> diagnostic error
+        let length_empty = r#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"thinking..."}}]}"#;
+        let (base_url_len, _rx_len) = spawn_mock_http_server(vec![(200, length_empty)]).await;
+        let err = execute_openai_compatible_api(
+            "deepseek",
+            &base_url_len,
+            "sk-ds",
+            "deepseek-v4-pro",
+            Some("high"),
+            Some("thinking"),
+            &messages,
+            10,
+        )
+        .await
+        .expect_err("empty content must fail");
+        assert!(err.message.contains("finish_reason: length"));
+        assert!(err.message.contains("reasoning_content あり"));
     }
 }

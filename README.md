@@ -85,7 +85,7 @@ ASR Composerは、ローカルASR（Docker + GPU）およびクラウドASR（Go
 
 ### setup.exeによるインストール
 
-1. [リリースページ](https://github.com/soheidon/ASR-Composer/releases)から最新の `ASR.Composer_0.7.0_x64-setup.exe`（Windows NSIS インストーラー）をダウンロード
+1. [リリースページ](https://github.com/soheidon/ASR-Composer/releases)から最新の `ASR.Composer_0.8.0_x64-setup.exe`（Windows NSIS インストーラー）をダウンロード
 2. setup.exeを実行してインストール
 3. スタートメニューまたはデスクトップからASR Composerを起動
 

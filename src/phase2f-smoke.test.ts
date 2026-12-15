@@ -403,12 +403,12 @@ describe("Phase 2F Smoke Tests A - H", () => {
     await runAsrAutoCorrection("asr-job-1", doc, 1);
 
     expect(badgeEl.style.display).toBe("inline-block");
-    expect(badgeEl.textContent).toBe("補正候補 (1件) を生成しました");
+    expect(badgeEl.textContent).toBe("LLM補正を自動適用しました (1件)");
     expect(cancelBtn.style.display).toBe("none");
 
     const staged = getPendingCorrectionResultForTest();
     expect(staged).not.toBeNull();
-    expect(staged?.proposals.get("seg-1")![0].correctedText).toBe("自動補正されたテキスト セグメント 1");
+    expect(staged?.document.segments[0].text).toBe("自動補正されたテキスト セグメント 1");
   });
 
   it("Smoke Test E: Auto cancel (clicking cancel preserves ASR result & existing staging)", async () => {
@@ -540,7 +540,7 @@ describe("Phase 2F Smoke Tests A - H", () => {
 
     await runAsrAutoCorrection("asr-job-zero", doc, 1);
 
-    expect(badgeEl.textContent).toBe("補正候補はありませんでした (0件)");
+    expect(badgeEl.textContent).toBe("補正箇所はありませんでした (0件)");
     expect(badgeEl.style.display).toBe("inline-block");
 
     const staged = getPendingCorrectionResultForTest();

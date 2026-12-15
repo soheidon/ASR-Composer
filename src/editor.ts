@@ -1771,7 +1771,7 @@ export async function exportEditorWithOutputSettings(): Promise<boolean> {
     }
 
     await invokeTauri("commit_staged_output_files", {
-      stagedFiles,
+      files: stagedFiles,
       allowOverwrite,
     });
 

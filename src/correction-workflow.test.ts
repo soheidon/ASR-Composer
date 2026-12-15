@@ -167,7 +167,7 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
     expect(staged).not.toBeNull();
     expect(staged?.asrRunId).toBe("job-C");
     expect(staged?.document.mediaFileName).toBe("docC.wav");
-    expect(staged?.proposals.get("seg-docC-1")![0].correctedText).toBe("Doc C 補正済");
+    expect(staged?.document.segments[0].text).toBe("Doc C 補正済");
   });
 
   it("Case 2: openEditorBtn click で real navigateTo が superseded された場合、staging は保持され破棄されない", async () => {
@@ -494,7 +494,7 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
 
     const staged = getPendingCorrectionResultForTest();
     expect(staged).not.toBeNull();
-    expect(staged?.proposals.get("seg-test-auto-1")![0].correctedText).toBe("患者は統合失調症の疑いがある");
+    expect(staged?.document.segments[0].text).toBe("患者は統合失調症の疑いがある");
 
     // 2. Manual Editor Correction 経路でのコンテキスト読み込み検証
     setEditorInvoke(mockInvoke as any);
@@ -813,7 +813,7 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
 
     const staged = getPendingCorrectionResultForTest();
     expect(staged).not.toBeNull();
-    expect(staged?.proposals.get("seg-doc-sem-err-1")![0].correctedText).toBe("AIの研究");
+    expect(staged?.document.segments[0].text).toBe("AIの研究");
 
     const userPrompt = receivedMessages.find((m) => m.role === "user")?.content || "";
     expect(userPrompt).toContain("AI");
@@ -992,7 +992,7 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
     expect(receivedUserPrompt).toContain("医療コンテキスト情報");
     const staged = getPendingCorrectionResultForTest();
     expect(staged).not.toBeNull();
-    expect(staged?.proposals.get("seg-doc-bg-only-1")![0].correctedText).toBe("補正後文章");
+    expect(staged?.document.segments[0].text).toBe("補正後文章");
 
     // 2. Manual editor correction
     const editorDoc = createDoc("doc-editor-bg-only", "エディタ文章");
@@ -1064,7 +1064,7 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
     expect(receivedUserPrompt).toContain("AI");
     const staged = getPendingCorrectionResultForTest();
     expect(staged).not.toBeNull();
-    expect(staged?.proposals.get("seg-doc-dict-only-1")![0].correctedText).toBe("AIの研究");
+    expect(staged?.document.segments[0].text).toBe("AIの研究");
   });
 
   it("Test I: 両方OFF: Rust read commandに両方falseが渡り、空コンテキストで補正が完走する", async () => {
@@ -1276,10 +1276,9 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
 
     const result = getPendingCorrectionResultForTest();
     expect(result).not.toBeNull();
-    const seg2Proposals = result?.proposals.get("seg-000002");
-    expect(seg2Proposals).toBeDefined();
-    expect(seg2Proposals?.length).toBe(1);
-    expect(seg2Proposals?.[0].correctedText).toBe("音声認識のテストを行なっています。");
+    const seg2 = result?.document.segments.find((s) => s.id === "seg-000002");
+    expect(seg2).toBeDefined();
+    expect(seg2?.text).toBe("音声認識のテストを行なっています。");
 
     // 全セグメントのspeakerがnullのままであることを検証
     expect(multiSegmentDoc.segments.every((s) => s.speaker === null)).toBe(true);
@@ -1431,7 +1430,7 @@ describe("Correction Workflow Integration (Codex Final Review Cases 1 - 8)", () 
           reasoningEffort: "medium",
         }),
       });
-      expect(getPendingCorrectionResultForTest()?.proposals.get(doc.segments[0].id)?.[0]?.correctedText).toBe(
+      expect(getPendingCorrectionResultForTest()?.document.segments[0]?.text).toBe(
         "今日はテストです",
       );
     },

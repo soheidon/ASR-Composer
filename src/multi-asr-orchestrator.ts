@@ -20,7 +20,7 @@ import type {
   CompareCorrectionInput,
   CompareCorrectionOutputItem,
 } from "./compare-correction";
-import { runCompareCorrection } from "./compare-correction";
+import { formatCompareErrorMessage, runCompareCorrection } from "./compare-correction";
 import type {
   CorrectionDictionaryEntry,
   CorrectionContext,
@@ -588,8 +588,7 @@ export async function runMultiAsrOrchestration(
         anchorAvailable: true,
         partialAsrFailure: false,
         correctionStatus: "failed",
-        correctionError:
-          err instanceof Error ? err.message : String(err || "LLM比較補正に失敗しました"),
+        correctionError: formatCompareErrorMessage(err, "LLM比較補正に失敗しました"),
         rawGoogleResponses: rawGoogleMap,
         engineRecords,
       };

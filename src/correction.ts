@@ -26,6 +26,130 @@ export interface CorrectionDictionaryEntry {
 }
 
 /**
+ * プロンプト出力用に辞書 variants の四つ仮名ゆれ（づ↔ず、ぢ↔じ）を安全に展開する。
+ * 元の表記順を維持し、重複を除去する。
+ */
+export function expandDictionaryVariantsForPrompt(variants: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const pushUnique = (value: string): void => {
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    result.push(trimmed);
+  };
+
+  for (const raw of variants) {
+    const base = raw.trim();
+    if (!base) continue;
+    pushUnique(base);
+
+    if (/[づずぢじ]/.test(base)) {
+      const toZuJi = base.replace(/づ/g, "ず").replace(/ぢ/g, "じ");
+      const toDuDi = base.replace(/ず/g, "づ").replace(/じ/g, "ぢ");
+      pushUnique(toZuJi);
+      pushUnique(toDuDi);
+    }
+  }
+  return result;
+}
+
+const BIGRAM_SPLIT_RE = /[\s,、。・/|()（）「」『』[\]]+/;
+
+function extractBigrams(text: string): Set<string> {
+  const bigrams = new Set<string>();
+  const normalized = text.trim().toLowerCase();
+  if (normalized.length < 2) return bigrams;
+  for (const part of normalized.split(BIGRAM_SPLIT_RE)) {
+    if (part.length < 2) continue;
+    for (let i = 0; i <= part.length - 2; i++) {
+      bigrams.add(part.slice(i, i + 2));
+    }
+  }
+  return bigrams;
+}
+
+/**
+ * 対象テキスト・前後文脈に関連性の高い辞書エントリを決定論的スコアリングで上位 maxEntries 件抽出する。
+ * 元の dictionary 配列や CSV は変更しない。
+ */
+export function selectRelevantDictionaryEntries(
+  dictionary: readonly CorrectionDictionaryEntry[],
+  texts: readonly string[],
+  maxEntries = 80
+): CorrectionDictionaryEntry[] {
+  if (maxEntries <= 0) {
+    return [];
+  }
+  if (dictionary.length <= maxEntries) {
+    return dictionary.slice();
+  }
+
+  const normalizedText = texts.join("\n").toLowerCase();
+  if (!normalizedText.trim()) {
+    return dictionary.slice(0, maxEntries);
+  }
+
+  const scored: Array<{ entry: CorrectionDictionaryEntry; index: number; score: number }> = [];
+
+  for (let index = 0; index < dictionary.length; index++) {
+    const entry = dictionary[index];
+    let score = 0;
+
+    const canonical = entry.canonical.trim().toLowerCase();
+    if (canonical.length >= 1 && normalizedText.includes(canonical)) {
+      score += 100;
+    }
+
+    const expandedVariants = expandDictionaryVariantsForPrompt(entry.variants);
+    let matchedVariant = false;
+    const termBigrams = extractBigrams(canonical);
+
+    for (const rawVariant of expandedVariants) {
+      const variant = rawVariant.trim().toLowerCase();
+      if (!matchedVariant && variant.length >= 2 && normalizedText.includes(variant)) {
+        score += 80;
+        matchedVariant = true;
+      }
+      for (const bg of extractBigrams(variant)) {
+        termBigrams.add(bg);
+      }
+    }
+
+    let termBigramHits = 0;
+    for (const bg of termBigrams) {
+      if (normalizedText.includes(bg)) {
+        termBigramHits++;
+      }
+    }
+    score += Math.min(60, termBigramHits * 10);
+
+    const metaBigrams = new Set<string>([
+      ...extractBigrams(entry.note ?? ""),
+      ...extractBigrams(entry.category ?? ""),
+    ]);
+    let metaBigramHits = 0;
+    for (const bg of metaBigrams) {
+      if (normalizedText.includes(bg)) {
+        metaBigramHits++;
+      }
+    }
+    score += Math.min(30, metaBigramHits * 5);
+
+    if (score > 0) {
+      scored.push({ entry, index, score });
+    }
+  }
+
+  if (scored.length === 0) {
+    return dictionary.slice(0, maxEntries);
+  }
+
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
+  return scored.slice(0, maxEntries).map((item) => item.entry);
+}
+
+/**
  * 背景情報コンテキスト（Phase 2/3 Provider境界型）
  */
 export interface CorrectionContext {
@@ -250,10 +374,17 @@ export function parseCorrectionEvidence(value: unknown): CorrectionEvidence | nu
   };
 }
 
+export interface ParseRawProposalOptions {
+  defaultOriginalTextBySegmentId?: ReadonlyMap<string, string>;
+}
+
 /**
  * unknown 値をランタイムで検査し、安全な ParsedProposalCandidate オブジェクト（IDなし）であるか検証する
  */
-export function parseRawProposalCandidate(value: unknown): ParsedProposalCandidate | null {
+export function parseRawProposalCandidate(
+  value: unknown,
+  options?: ParseRawProposalOptions
+): ParsedProposalCandidate | null {
   if (typeof value !== "object" || value === null) {
     return null;
   }
@@ -261,10 +392,21 @@ export function parseRawProposalCandidate(value: unknown): ParsedProposalCandida
 
   if (
     typeof obj.segmentId !== "string" ||
-    typeof obj.originalText !== "string" ||
     typeof obj.correctedText !== "string" ||
     typeof obj.explanation !== "string"
   ) {
+    return null;
+  }
+
+  let originalText: string;
+  if (typeof obj.originalText === "string") {
+    originalText = obj.originalText;
+  } else if (
+    obj.originalText === undefined &&
+    options?.defaultOriginalTextBySegmentId?.has(obj.segmentId)
+  ) {
+    originalText = options.defaultOriginalTextBySegmentId.get(obj.segmentId)!;
+  } else {
     return null;
   }
 
@@ -291,7 +433,7 @@ export function parseRawProposalCandidate(value: unknown): ParsedProposalCandida
 
   return {
     segmentId: obj.segmentId,
-    originalText: obj.originalText,
+    originalText,
     correctedText: obj.correctedText,
     evidence: parsedEvidences,
     explanation: obj.explanation,
@@ -302,7 +444,10 @@ export function parseRawProposalCandidate(value: unknown): ParsedProposalCandida
 /**
  * unknown 値（配列または { proposals: [...] }）を検査し、有効な候補リスト（IDなし）を抽出する
  */
-export function parseRawProposalCandidates(value: unknown): {
+export function parseRawProposalCandidates(
+  value: unknown,
+  options?: ParseRawProposalOptions
+): {
   candidates: ParsedProposalCandidate[];
   discardedCount: number;
 } {
@@ -319,7 +464,7 @@ export function parseRawProposalCandidates(value: unknown): {
   let discardedCount = 0;
 
   for (const item of list) {
-    const parsed = parseRawProposalCandidate(item);
+    const parsed = parseRawProposalCandidate(item, options);
     if (parsed) {
       candidates.push(parsed);
     } else {

@@ -157,7 +157,7 @@ describe("OllamaCorrectionProvider", () => {
     expect(capturedArgs.input.baseUrl).toBe("http://localhost:11434");
     expect(capturedArgs.input.model).toBe("test-model:latest");
     expect(capturedArgs.input.format).toEqual(OLLAMA_PROPOSAL_SCHEMA);
-    expect(capturedArgs.input.options).toEqual({ temperature: 0, num_predict: 1024 });
+    expect(capturedArgs.input.options).toEqual({ temperature: 0, num_ctx: 8192, num_predict: 4096 });
     expect(capturedArgs.input.think).toBe(false);
     expect(capturedArgs.input.messages[0].role).toBe("system");
     expect(capturedArgs.input.messages[0].content).toBe(OLLAMA_CORRECTION_SYSTEM_PROMPT);
@@ -185,6 +185,7 @@ describe("OllamaCorrectionProvider", () => {
 
     const provider = new OllamaCorrectionProvider({
       invokeTauri: mockInvoke as any,
+      numCtx: 16384,
       numPredict: 512,
       think: false,
     });
@@ -193,6 +194,7 @@ describe("OllamaCorrectionProvider", () => {
     await provider.correct(createCorrectionRequest(doc));
 
     expect(capturedArgs.input.think).toBe(false);
+    expect(capturedArgs.input.options.num_ctx).toBe(16384);
     expect(capturedArgs.input.options.num_predict).toBe(512);
   });
 
@@ -612,5 +614,139 @@ describe("OllamaCorrectionProvider", () => {
     );
 
     expect(prompt).toContain("(ID: seg-23) [SPEAKER_00] また会う。 (原文: またおう | 比較: Kotoba Whisper v2.0: またおう / ReazonSpeech v2.0: まだ。)");
+  });
+
+  it("buildSystemPrompt と buildChunkUserPrompt が用語辞書優先ルールと四つ仮名展開を含む", async () => {
+    const { buildSystemPrompt } = await import("./ollama-provider");
+    const sys = buildSystemPrompt("minimal");
+    expect(sys).toContain("【用語辞書の優先適用ルール】");
+    expect(sys).toContain("づ/ず・ぢ/じ");
+
+    const userPrompt = buildChunkUserPrompt(
+      [createDummySegment("seg-1", "打たずに住んでいます")],
+      [],
+      [],
+      [{ id: "d1", canonical: "宇多津", variants: ["うたづ"] }],
+    );
+    expect(userPrompt).toContain("正式表記: 宇多津 (誤読/表記ゆれ: うたづ, うたず)");
+  });
+
+  it("複合固有名詞最長一致・不要助詞吸収・既存正表記保護ルールを含み、前後文脈も使って関連辞書を絞り込む", async () => {
+    const { buildSystemPrompt } = await import("./ollama-provider");
+    const sys = buildSystemPrompt("standard");
+    expect(sys).toContain("複合固有名詞（最長一致）と誤挿入助詞の吸収");
+    expect(sys).toContain("既存正表記の保護と厳密転写");
+
+    const largeDict = Array.from({ length: 120 }, (_, i) => ({
+      id: `noise-${i}`,
+      canonical: `無関係項目${i}`,
+      variants: [`むかんけい${i}`],
+    }));
+    largeDict.push({
+      id: "target-compound",
+      canonical: "イオンタウン宇多津",
+      variants: ["いおんたうんうたづ"],
+    });
+
+    const userPrompt = buildChunkUserPrompt(
+      [createDummySegment("seg-2", "待ち合わせの予定です")],
+      [createDummySegment("seg-1", "休日にはイオンタウンを打たずで")],
+      [createDummySegment("seg-3", "坂出の方へ行きます")],
+      largeDict,
+    );
+    expect(userPrompt).toContain("正式表記: イオンタウン宇多津");
+    expect(userPrompt).not.toContain("無関係項目119");
+  });
+
+  it("OLLAMA_PROPOSAL_SCHEMA から originalText が除外され、数値表記維持ルールと書き写しズレ耐性・診断ログ出力が機能する", async () => {
+    const { buildSystemPrompt } = await import("./ollama-provider");
+    const { clearAppLog, getAppLogText } = await import("./app-log");
+
+    expect((OLLAMA_PROPOSAL_SCHEMA.properties.proposals.items.properties as Record<string, unknown>).originalText).toBeUndefined();
+    expect(OLLAMA_PROPOSAL_SCHEMA.properties.proposals.items.required).not.toContain("originalText");
+
+    const sys = buildSystemPrompt("standard");
+    expect(sys).toContain("数値表記の維持");
+
+    clearAppLog();
+    const seg1 = createDummySegment("seg-1", "打たずに住んでいます");
+    const seg2 = createDummySegment("seg-2", "四国八十八か所の78番札所です");
+    const segCtx = createDummySegment("seg-ctx", "参照コンテキストです");
+
+    const mockInvoke = vi.fn().mockResolvedValue({
+      done_reason: "stop",
+      prompt_eval_count: 400,
+      eval_count: 150,
+      message: {
+        role: "assistant",
+        content: JSON.stringify({
+          proposals: [
+            // 1. originalText 省略 -> 正規 seg1.text で補完されて採用
+            {
+              segmentId: "seg-1",
+              correctedText: "宇多津に住んでいます",
+              evidence: [{ type: "dictionary" }],
+              explanation: "辞書一致",
+            },
+            // 2. originalText 1文字書き写しズレ + 漢数字->算用数字変換(NUMERIC_CHANGE) -> 破棄ログ確認
+            {
+              segmentId: "seg-2",
+              originalText: "四国八十八か所の78番札所でず",
+              correctedText: "四国88箇所の78番札所です",
+              evidence: [{ type: "dictionary" }],
+              explanation: "漢数字変換",
+            },
+            // 3. 対象外セグメント -> TARGET_SEGMENT_MISMATCH として破棄ログ確認
+            {
+              segmentId: "seg-ctx",
+              originalText: "参照コンテキストです",
+              correctedText: "改変コンテキスト",
+              evidence: [{ type: "context" }],
+              explanation: "対象外",
+            },
+          ],
+        }),
+      },
+    });
+
+    const provider = new OllamaCorrectionProvider({ invokeTauri: mockInvoke as any });
+    const proposals = await provider.correct({
+      document: createDummyDoc([seg1, seg2, segCtx]),
+      targetSegmentIds: ["seg-1", "seg-2"],
+    });
+
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].segmentId).toBe("seg-1");
+    expect(proposals[0].originalText).toBe("打たずに住んでいます");
+    expect(proposals[0].correctedText).toBe("宇多津に住んでいます");
+
+    // originalText に1文字ズレがあっても correctedText が有効なら採用されることも確認
+    const mockInvokeTypoOk = vi.fn().mockResolvedValue({
+      done_reason: "stop",
+      message: {
+        role: "assistant",
+        content: JSON.stringify({
+          proposals: [
+            {
+              segmentId: "seg-1",
+              originalText: "打たずに住んでいまし", // 1文字ズレ
+              correctedText: "宇多津に住んでいます",
+              evidence: [{ type: "dictionary" }],
+              explanation: "辞書一致",
+            },
+          ],
+        }),
+      },
+    });
+    const provider2 = new OllamaCorrectionProvider({ invokeTauri: mockInvokeTypoOk as any });
+    const proposals2 = await provider2.correct(createCorrectionRequest(createDummyDoc([seg1])));
+    expect(proposals2).toHaveLength(1);
+    expect(proposals2[0].originalText).toBe("打たずに住んでいます");
+
+    const logText = getAppLogText();
+    expect(logText).toContain("[INFO] [LLM補正] チャンク応答を受信");
+    expect(logText).toContain("[WARN] [LLM補正] 提案候補を破棄しました");
+    expect(logText).toContain("NUMERIC_CHANGE");
+    expect(logText).toContain("TARGET_SEGMENT_MISMATCH");
   });
 });

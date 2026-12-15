@@ -2976,9 +2976,15 @@ describe("Phase 1 LLM Correction UI Integration", () => {
           "commit_staged_output_files",
           expect.objectContaining({
             allowOverwrite: false,
-            stagedFiles: expect.arrayContaining([
-              expect.objectContaining({ finalPath: "C:\\Exports\\edited_out.txt" }),
-              expect.objectContaining({ finalPath: "C:\\Exports\\edited_out.srt" }),
+            files: expect.arrayContaining([
+              expect.objectContaining({
+                tempPath: expect.stringContaining(".tmp-"),
+                finalPath: "C:\\Exports\\edited_out.txt",
+              }),
+              expect.objectContaining({
+                tempPath: expect.stringContaining(".tmp-"),
+                finalPath: "C:\\Exports\\edited_out.srt",
+              }),
             ]),
           }),
         );
