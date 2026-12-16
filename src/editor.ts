@@ -1,3 +1,4 @@
+import { open as openTauriDialog, save as saveTauriDialog } from "@tauri-apps/plugin-dialog";
 import {
   deriveSegmentStatus,
   isDocumentDirty,
@@ -32,7 +33,7 @@ import {
   type ContextCheckIssue,
   type ContextCheckRequest,
 } from "./context-check";
-import { buildExpectedOutputFileNames, buildOutputBaseName } from "./output-filename";
+import { buildExpectedOutputFileNames, buildOutputBaseName, formatOutputEngineToken } from "./output-filename";
 import {
   renderOutputSettingsPanelHtml,
   bindOutputSettingsPanel,
@@ -90,6 +91,7 @@ export interface EditorCompareContext {
   engine2Label: string;
   mergedLabel: string;
   anchorEngineIndex: 1 | 2;
+  outputEngineToken?: string;
   rowsBySegmentId: Record<string, EditorCompareSegmentRow>;
   unalignedPartnerSegments?: EditorCompareUnalignedSegment[];
   engine1WholeText?: string;
@@ -1612,9 +1614,8 @@ async function handleSaveAs(): Promise<boolean> {
 
 async function promptSaveDialog(mediaFileName: string): Promise<string | null> {
   try {
-    const { save } = await import("@tauri-apps/plugin-dialog");
     const stem = mediaFileName.replace(/\.[^/.]+$/, "") || "transcript";
-    const selected = await save({
+    const selected = await saveTauriDialog({
       defaultPath: `${stem}.asrc.json`,
       filters: [{ name: "ASR Composer 正本", extensions: ["asrc.json", "json"] }],
     });
@@ -1660,6 +1661,20 @@ async function executeSaveDocument(path: string): Promise<boolean> {
 /**
  * エディターUIを現在の currentDoc で明示的に再描画し、イベントリスナーを再バインドする
  */
+function resolveEditorOutputEngineToken(
+  doc: TranscriptDocument,
+  compareCtx: EditorCompareContext | null,
+  fallbackEngine?: string,
+): string {
+  const compareToken = compareCtx?.outputEngineToken?.trim();
+  if (compareToken) return compareToken;
+  return (
+    formatOutputEngineToken([doc.sourceEngine || ""])
+    || formatOutputEngineToken([fallbackEngine || ""])
+    || "local"
+  );
+}
+
 export async function exportEditorWithOutputSettings(): Promise<boolean> {
   if (!currentDoc) return false;
   const shared = getOutputSettingsState();
@@ -1675,7 +1690,7 @@ export async function exportEditorWithOutputSettings(): Promise<boolean> {
 
   const ctx = getEffectivePreviewContext("editor_");
   const mediaFileName = currentDoc.mediaFileName || ctx.mediaFileName || "transcript";
-  const engine = currentDoc.sourceEngine || ctx.engine || "local";
+  const engine = resolveEditorOutputEngineToken(currentDoc, currentCompareContext, ctx.engine);
   const hasEdited = currentDoc.segments.some((s) => s.status === "edited");
   const correctionEnabled = ctx.correctionEnabled || hasEdited;
 
@@ -1798,7 +1813,7 @@ export function renderEditor(onNavigate?: (page: any) => Promise<unknown>): void
     const hasEdited = currentDoc.segments.some((s) => s.status === "edited");
     setEditorPreviewContext({
       mediaFileName: currentDoc.mediaFileName || baseCtx.mediaFileName || "",
-      engine: currentDoc.sourceEngine || baseCtx.engine || "local",
+      engine: resolveEditorOutputEngineToken(currentDoc, currentCompareContext, baseCtx.engine),
       correctionEnabled: baseCtx.correctionEnabled || hasEdited,
       correctionMode: baseCtx.correctionMode,
     });
@@ -1843,8 +1858,7 @@ export async function handleOpenFile(onNavigate?: (page: any) => Promise<unknown
   if (!canDiscard) return;
 
   try {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({
+    const selected = await openTauriDialog({
       multiple: false,
       directory: false,
       filters: [{ name: "ASR Composer 正本", extensions: ["asrc.json", "json"] }],

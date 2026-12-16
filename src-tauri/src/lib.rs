@@ -1156,24 +1156,42 @@ fn validate_language_for_engine(engine: &str, language_code: &str) -> Result<(),
     Ok(())
 }
 
-fn validate_transcribe_settings(settings: &AppSettings) -> Result<(), String> {
-    if settings.asr_mode != "local" {
+fn validate_transcribe_settings_for_engine(
+    settings: &AppSettings,
+    target_engine: &str,
+    require_local_mode: bool,
+) -> Result<(), String> {
+    if require_local_mode && settings.asr_mode != "local" {
         return Err("ASRモードがローカルに設定されていません".to_string());
     }
-    let engine = settings.asr_engine.as_str();
-    validate_asr_engine(engine)?;
+    validate_asr_engine(target_engine)?;
     if settings.speaker_diarization {
         validate_num_speakers(&settings.num_speakers)?;
     }
-    let language_code = settings.asr_languages.get(engine).map(|s| s.as_str()).unwrap_or("ja");
-    validate_language_for_engine(engine, language_code)?;
+    let language_code = settings.asr_languages.get(target_engine).map(|s| s.as_str()).unwrap_or("ja");
+    validate_language_for_engine(target_engine, language_code)?;
     Ok(())
 }
 
-fn validate_transcribe_input_with_settings(settings: &AppSettings, audio_path: &str) -> Result<(), String> {
+#[allow(dead_code)]
+fn validate_transcribe_settings(settings: &AppSettings) -> Result<(), String> {
+    validate_transcribe_settings_for_engine(settings, settings.asr_engine.as_str(), true)
+}
+
+fn validate_transcribe_input_with_engine(
+    settings: &AppSettings,
+    audio_path: &str,
+    target_engine: &str,
+    require_local_mode: bool,
+) -> Result<(), String> {
     validate_audio_file(audio_path)?;
-    validate_transcribe_settings(settings)?;
+    validate_transcribe_settings_for_engine(settings, target_engine, require_local_mode)?;
     Ok(())
+}
+
+#[allow(dead_code)]
+fn validate_transcribe_input_with_settings(settings: &AppSettings, audio_path: &str) -> Result<(), String> {
+    validate_transcribe_input_with_engine(settings, audio_path, settings.asr_engine.as_str(), true)
 }
 
 fn build_transcribe_env_vars(
@@ -2304,6 +2322,7 @@ pub(crate) struct PreparedJob {
     pub(crate) docker_context: String,
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_job_with_base_dir(
     ctrl: &JobControl,
     job_id: &str,
@@ -2317,12 +2336,43 @@ pub(crate) async fn prepare_job_with_base_dir(
     validate_docker_engine: bool,
     app_handle: Option<&tauri::AppHandle>,
 ) -> Result<PreparedJob, String> {
+    prepare_job_with_base_dir_with_mode(
+        ctrl,
+        job_id,
+        audio_path,
+        output_path,
+        output_formats,
+        target_engine,
+        settings,
+        save_to_disk,
+        base_app_data_dir,
+        validate_docker_engine,
+        app_handle,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn prepare_job_with_base_dir_with_mode(
+    ctrl: &JobControl,
+    job_id: &str,
+    audio_path: &str,
+    output_path: &str,
+    output_formats: &[String],
+    target_engine: &str,
+    settings: AppSettings,
+    save_to_disk: Option<bool>,
+    base_app_data_dir: &std::path::Path,
+    validate_docker_engine: bool,
+    app_handle: Option<&tauri::AppHandle>,
+    require_local_mode: bool,
+) -> Result<PreparedJob, String> {
     if ctrl.is_cancel_requested().await {
         return Err("Transcription cancelled".to_string());
     }
 
     // 1. Inputs validation
-    validate_transcribe_input_with_settings(&settings, audio_path)?;
+    validate_transcribe_input_with_engine(&settings, audio_path, target_engine, require_local_mode)?;
 
     // 2. Output formats validation
     for fmt in output_formats {
@@ -2473,13 +2523,14 @@ async fn prepare_job(
     save_to_disk: Option<bool>,
 ) -> Result<PreparedJob, String> {
     let settings = load_settings(app);
+    let require_local_mode = engine.is_none();
     let target_engine = engine.map(|s| s.to_string()).unwrap_or_else(|| settings.asr_engine.clone());
     let app_data = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("アプリデータディレクトリの取得に失敗: {e}"))?;
 
-    prepare_job_with_base_dir(
+    prepare_job_with_base_dir_with_mode(
         ctrl,
         job_id,
         audio_path,
@@ -2491,6 +2542,7 @@ async fn prepare_job(
         &app_data,
         true,
         Some(app),
+        require_local_mode,
     ).await
 }
 
@@ -10951,6 +11003,37 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_transcribe_settings_for_engine_allows_explicit_override_when_saved_is_api_or_empty() {
+        let mut settings = AppSettings::default();
+        settings.asr_mode = "api".to_string();
+        settings.asr_engine = "".to_string();
+        settings.speaker_diarization = false;
+        assert!(validate_transcribe_settings_for_engine(&settings, "kotoba-whisper", false).is_ok());
+    }
+
+    #[test]
+    fn test_validate_transcribe_settings_for_engine_rejects_invalid_explicit_engine() {
+        let mut settings = AppSettings::default();
+        settings.asr_mode = "api".to_string();
+        settings.asr_engine = "kotoba-whisper".to_string();
+        let err_empty = validate_transcribe_settings_for_engine(&settings, "", false).unwrap_err();
+        assert!(err_empty.contains("未対応のASRエンジンです"), "Error was: {err_empty}");
+        let err_cloud = validate_transcribe_settings_for_engine(&settings, "google_stt", false).unwrap_err();
+        assert!(err_cloud.contains("未対応のASRエンジンです"), "Error was: {err_cloud}");
+    }
+
+    #[test]
+    fn test_validate_transcribe_settings_for_engine_checks_target_engine_language() {
+        let mut settings = AppSettings::default();
+        settings.asr_mode = "local".to_string();
+        settings.asr_engine = "qwen3-asr".to_string();
+        settings.asr_languages.insert("qwen3-asr".to_string(), "en".to_string());
+        settings.asr_languages.insert("kotoba-whisper".to_string(), "en".to_string());
+        let err = validate_transcribe_settings_for_engine(&settings, "kotoba-whisper", false).unwrap_err();
+        assert!(err.contains("日本語のみ対応"), "Error was: {err}");
+    }
+
+    #[test]
     fn test_app_settings_correction_defaults() {
         let settings = AppSettings::default();
         assert_eq!(settings.correction_enabled, false);
@@ -12318,6 +12401,48 @@ mod tests {
             finalize_job(&ctrl, JobTerminalOutcome::Failed(err_msg), true).await;
             assert!(get_job_control(job_id).is_none());
 
+            let _ = fs::remove_dir_all(&temp_base);
+        });
+    }
+
+    #[test]
+    fn test_prepare_job_with_base_dir_with_mode_allows_multi_asr_explicit_local_engine() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let temp_base = std::env::temp_dir().join(format!("test-asr-multi-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&temp_base).unwrap();
+            let dummy_audio = temp_base.join("input.wav");
+            fs::write(&dummy_audio, b"RIFF dummy wav data").unwrap();
+
+            let job_id = "test-job-multi-explicit-engine";
+            let ctrl = register_job_control(job_id).unwrap();
+
+            let mut settings = AppSettings::default();
+            settings.asr_mode = "api".to_string();
+            settings.asr_engine = "".to_string();
+            settings.speaker_diarization = false;
+
+            let prepared = prepare_job_with_base_dir_with_mode(
+                &ctrl,
+                job_id,
+                dummy_audio.to_str().unwrap(),
+                "",
+                &["txt".to_string()],
+                "kotoba-whisper",
+                settings,
+                Some(false),
+                &temp_base,
+                false,
+                None,
+                false,
+            )
+            .await
+            .expect("Expected explicit local engine to succeed despite api mode and empty saved asr_engine");
+
+            assert_eq!(prepared.target_engine, "kotoba-whisper");
+
+            finalize_job(&ctrl, JobTerminalOutcome::Success, true).await;
+            assert!(get_job_control(job_id).is_none());
             let _ = fs::remove_dir_all(&temp_base);
         });
     }

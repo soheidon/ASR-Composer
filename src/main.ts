@@ -1,3 +1,4 @@
+import { open as openTauriDialog, save as saveTauriDialog, ask as askTauriDialog } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 import { appendAppLog, clearAppLog, getAppLogText, syncAppLogUi } from "./app-log";
 export { appendAppLog, clearAppLog, getAppLogText };
@@ -23,6 +24,7 @@ export {
 import {
   buildExpectedOutputFileNames,
   buildOutputBaseName,
+  formatOutputEngineToken,
 } from "./output-filename";
 import {
   renderOutputSettingsPanelHtml,
@@ -129,7 +131,6 @@ import { OllamaCorrectionProvider } from "./ollama-provider";
 import {
   enrichDictionaryCsvWithYotsuganaVariants,
   loadCorrectionContext,
-  openCorrectionFile,
   getCorrectionContextPaths,
   parseCsv,
   setCorrectionContextPath,
@@ -777,8 +778,7 @@ const settingsDictionaryPage = `
             <label for="settingsDictPathInput" class="dict-file-label">対象辞書ファイル:</label>
             <input type="text" id="settingsDictPathInput" class="path-input" readonly value="" placeholder="dictionary.csv" />
             <button type="button" class="btn-secondary btn-sm" id="btnSettingsDictSelectFile">ファイルを選択</button>
-            <button type="button" class="btn-secondary btn-sm" id="btnSettingsDictOpenFile">OSで開く</button>
-            <button type="button" class="btn-ghost btn-sm" id="btnSettingsDictReload">再読込</button>
+            <button type="button" class="btn-ghost btn-sm" id="btnSettingsDictReload">更新</button>
           </div>
 
           <div class="dict-editor-section">
@@ -842,8 +842,7 @@ const settingsBackgroundPage = `
             <label for="settingsBgPathInput" class="dict-file-label">対象背景情報ファイル:</label>
             <input type="text" id="settingsBgPathInput" class="path-input" readonly value="" placeholder="background.txt" />
             <button type="button" class="btn-secondary btn-sm" id="btnSettingsBgSelectFile">ファイルを選択</button>
-            <button type="button" class="btn-secondary btn-sm" id="btnSettingsBgOpenFile">OSで開く</button>
-            <button type="button" class="btn-ghost btn-sm" id="btnSettingsBgReload">再読込</button>
+            <button type="button" class="btn-ghost btn-sm" id="btnSettingsBgReload">更新</button>
           </div>
 
           <div class="dict-editor-section">
@@ -1350,6 +1349,7 @@ async function restoreAsrSelection(): Promise<void> {
   syncDualAsrOptionAvailability();
   syncAsrExecutionModeVisibility();
   syncDualAsrAnchorUi();
+  updateOutputFileNameDisplay();
 }
 
 async function loadAsrLanguages(): Promise<Record<string, string>> {
@@ -2235,12 +2235,12 @@ export function setFileSaveDialogForTest(fn: FileSaveDialogFn | null): void {
   fileSaveDialogOverrideForTest = fn;
 }
 
-async function saveTranscriptTextWithDialog(content: string): Promise<void> {
-  const saveFn: FileSaveDialogFn = fileSaveDialogOverrideForTest
-    ?? (await import("@tauri-apps/plugin-dialog")).save;
+async function saveTranscriptTextWithDialog(content: string, defaultBaseName?: string): Promise<void> {
+  const saveFn = fileSaveDialogOverrideForTest ?? saveTauriDialog;
+  const trimmedBase = defaultBaseName?.trim();
   const path = await saveFn({
     filters: [{ name: "Text", extensions: ["txt"] }],
-    defaultPath: "transcript.txt",
+    defaultPath: trimmedBase ? `${trimmedBase}.txt` : "transcript.txt",
   });
   if (path) {
     await invokeTauri("save_text_file", { path, content });
@@ -2249,26 +2249,31 @@ async function saveTranscriptTextWithDialog(content: string): Promise<void> {
 
 export async function selectCorrectionContextFile(
   fileType: "dictionary" | "background",
-): Promise<void> {
+): Promise<boolean> {
   const inputEl = document.getElementById(
     fileType === "dictionary" ? "correctionDictFileInput" : "correctionBgFileInput",
   ) as HTMLInputElement | null;
+  const settingsInputEl = document.getElementById(
+    fileType === "dictionary" ? "settingsDictPathInput" : "settingsBgPathInput",
+  ) as HTMLInputElement | null;
+  const placeholderName = fileType === "dictionary" ? "dictionary.csv" : "background.txt";
   const filters = fileType === "dictionary"
     ? [{ name: "辞書ファイル", extensions: ["csv", "txt"] }]
     : [{ name: "背景情報ファイル", extensions: ["txt", "md"] }];
 
-  const openFn: FileOpenDialogFn = fileOpenDialogOverrideForTest
-    ?? (await import("@tauri-apps/plugin-dialog")).open;
-  const currentPath = inputEl?.value?.trim();
+  const openFn: FileOpenDialogFn = fileOpenDialogOverrideForTest ?? openTauriDialog;
+  const settingsPath = settingsInputEl?.value?.trim();
+  const mainPath = inputEl?.value?.trim();
+  const currentPath =
+    (settingsPath && settingsPath !== placeholderName ? settingsPath : undefined)
+    ?? (mainPath && mainPath !== placeholderName ? mainPath : undefined);
   const selected = await openFn({
     multiple: false,
     directory: false,
-    defaultPath: currentPath && currentPath !== "dictionary.csv" && currentPath !== "background.txt"
-      ? currentPath
-      : undefined,
+    defaultPath: currentPath,
     filters,
   });
-  if (typeof selected !== "string" || !selected.trim()) return;
+  if (typeof selected !== "string" || !selected.trim()) return false;
 
   const updated = await setCorrectionContextPath(fileType, selected, invokeTauri);
   const nextPath = fileType === "dictionary" ? updated.dictionary_path : updated.background_path;
@@ -2277,19 +2282,11 @@ export async function selectCorrectionContextFile(
     inputEl.value = resolvedPath;
     inputEl.title = resolvedPath;
   }
-  if (fileType === "dictionary") {
-    const settingsPathEl = document.getElementById("settingsDictPathInput") as HTMLInputElement | null;
-    if (settingsPathEl) {
-      settingsPathEl.value = resolvedPath;
-      settingsPathEl.title = resolvedPath;
-    }
-  } else if (fileType === "background") {
-    const settingsBgPathEl = document.getElementById("settingsBgPathInput") as HTMLInputElement | null;
-    if (settingsBgPathEl) {
-      settingsBgPathEl.value = resolvedPath;
-      settingsBgPathEl.title = resolvedPath;
-    }
+  if (settingsInputEl) {
+    settingsInputEl.value = resolvedPath;
+    settingsInputEl.title = resolvedPath;
   }
+  return true;
 }
 
 export async function loadAndRenderCorrectionContextPaths(): Promise<void> {
@@ -3046,7 +3043,6 @@ function bindDictionarySettings(container: HTMLElement): void {
 
   const textarea = container.querySelector<HTMLTextAreaElement>("#settingsDictCsvTextarea");
   const selectBtn = container.querySelector<HTMLButtonElement>("#btnSettingsDictSelectFile");
-  const openBtn = container.querySelector<HTMLButtonElement>("#btnSettingsDictOpenFile");
   const reloadBtn = container.querySelector<HTMLButtonElement>("#btnSettingsDictReload");
   const validateBtn = container.querySelector<HTMLButtonElement>("#btnValidateDictCsv");
   const enrichVariantsBtn = container.querySelector<HTMLButtonElement>("#btnEnrichDictVariants");
@@ -3162,23 +3158,20 @@ function bindDictionarySettings(container: HTMLElement): void {
       if (!ok) return;
     }
     try {
-      await selectCorrectionContextFile("dictionary");
+      const selected = await selectCorrectionContextFile("dictionary");
+      if (!selected) return;
       dictEditorDirty = false;
       await loadDictionarySettingsContent();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       if (statusEl) {
-        statusEl.textContent = `選択エラー: ${err instanceof Error ? err.message : String(err)}`;
+        statusEl.textContent = `選択エラー: ${msg}`;
       }
-    }
-  });
-
-  openBtn?.addEventListener("click", async () => {
-    try {
-      await openCorrectionFile("dictionary", invokeTauri);
-    } catch (err) {
-      if (statusEl) {
-        statusEl.textContent = `オープンエラー: ${err instanceof Error ? err.message : String(err)}`;
-      }
+      await showAppDialog({
+        title: "ファイル選択失敗",
+        message: `辞書ファイルを選択できませんでした: ${msg}`,
+        type: "error",
+      });
     }
   });
 
@@ -3325,9 +3318,12 @@ export async function loadBackgroundSettingsContent(): Promise<void> {
 }
 
 function bindBackgroundSettings(container: HTMLElement): void {
+  if (container.dataset.bgSettingsBound === "1") return;
+  container.dataset.bgSettingsBound = "1";
+  bgEditorDirty = false;
+
   const textarea = container.querySelector<HTMLTextAreaElement>("#settingsBgTextarea");
   const selectBtn = container.querySelector<HTMLButtonElement>("#btnSettingsBgSelectFile");
-  const openBtn = container.querySelector<HTMLButtonElement>("#btnSettingsBgOpenFile");
   const reloadBtn = container.querySelector<HTMLButtonElement>("#btnSettingsBgReload");
   const saveBtn = container.querySelector<HTMLButtonElement>("#btnSaveBgText");
   const statusEl = container.querySelector<HTMLElement>("#settingsBgSaveStatus");
@@ -3346,23 +3342,20 @@ function bindBackgroundSettings(container: HTMLElement): void {
       if (!ok) return;
     }
     try {
-      await selectCorrectionContextFile("background");
+      const selected = await selectCorrectionContextFile("background");
+      if (!selected) return;
       bgEditorDirty = false;
       await loadBackgroundSettingsContent();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       if (statusEl) {
-        statusEl.textContent = `選択エラー: ${err instanceof Error ? err.message : String(err)}`;
+        statusEl.textContent = `選択エラー: ${msg}`;
       }
-    }
-  });
-
-  openBtn?.addEventListener("click", async () => {
-    try {
-      await openCorrectionFile("background", invokeTauri);
-    } catch (err) {
-      if (statusEl) {
-        statusEl.textContent = `オープンエラー: ${err instanceof Error ? err.message : String(err)}`;
-      }
+      await showAppDialog({
+        title: "ファイル選択失敗",
+        message: `背景情報ファイルを選択できませんでした: ${msg}`,
+        type: "error",
+      });
     }
   });
 
@@ -3786,8 +3779,7 @@ let unlistenTranscriptionProgress: (() => void) | null = null;
 let unlistenFileDragDrop: (() => void) | null = null;
 
 async function chooseAudioFile(): Promise<void> {
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const file = await open({
+  const file = await openTauriDialog({
     multiple: false,
     filters: [{ name: "Audio", extensions: ["mp3", "wav", "mp4", "m4a", "flac"] }],
   });
@@ -4313,6 +4305,7 @@ function bindStartButton(): void {
     setTranscriptionRunning(true);
     showProgressSection("準備中...");
     hideResultSection();
+    lastSavedOutputContext = null;
     const multiSection = document.getElementById("multiAsrResultSection");
     if (multiSection) multiSection.style.display = "none";
     appendAppLog("info", "ASR", "文字起こしを開始", {
@@ -4675,6 +4668,7 @@ function bindMultiAsrButtons(): void {
   execModeSelect?.addEventListener("change", () => {
     syncAsrExecutionModeVisibility();
     syncDualAsrAnchorUi();
+    updateOutputFileNameDisplay();
     void saveMultiAsrSelection();
   });
   const onEngineSourceChange = () => {
@@ -4682,6 +4676,7 @@ function bindMultiAsrButtons(): void {
     void populateDualAsrEngineOptions(current.engineOrder, "local")
       .then(() => {
         syncDualAsrAnchorUi();
+        updateOutputFileNameDisplay();
         return saveMultiAsrSelection();
       });
   };
@@ -4690,6 +4685,7 @@ function bindMultiAsrButtons(): void {
   firstSelect?.addEventListener("change", () => {
     const hasDuplicate = syncDualAsrOptionAvailability();
     syncDualAsrAnchorUi();
+    updateOutputFileNameDisplay();
     if (!hasDuplicate) {
       void saveMultiAsrSelection();
     }
@@ -4697,6 +4693,7 @@ function bindMultiAsrButtons(): void {
   secondSelect?.addEventListener("change", () => {
     const hasDuplicate = syncDualAsrOptionAvailability();
     syncDualAsrAnchorUi();
+    updateOutputFileNameDisplay();
     if (!hasDuplicate) {
       void saveMultiAsrSelection();
     }
@@ -4760,7 +4757,15 @@ function bindMultiAsrButtons(): void {
     if (saveTextBtn) {
       const staging = getMultiAsrStaging();
       if (staging) {
-        await saveTranscriptTextWithDialog(getMultiAsrResultText(staging.result));
+        const resObj = staging.result;
+        const mediaName =
+          ("session" in resObj ? resObj.session?.mediaFileName : undefined)
+          || (selectedFilePath ? (selectedFilePath.split(/[\\/]/).pop() ?? selectedFilePath) : "");
+        const baseRes = mediaName ? buildCurrentOutputBaseNameResult(mediaName) : null;
+        await saveTranscriptTextWithDialog(
+          getMultiAsrResultText(staging.result),
+          baseRes?.ok ? baseRes.value : undefined,
+        );
       }
       return;
     }
@@ -4812,9 +4817,14 @@ let activeAutoCorrectionRunId: string | null = null;
 let activeAutoCorrectionGeneration = 0;
 let cachedOllamaModels: string[] | null = null;
 let lastTranscriptionDocument: TranscriptDocument | null = null;
+let lastSavedOutputContext: { document: TranscriptDocument; files: SavedOutputFile[] } | null = null;
 
 export function getAsrGenerationForTest(): number {
   return asrGeneration;
+}
+
+export function displayTranscriptionResultForTest(result: TranscriptionResult): void {
+  displayTranscriptionResult(result);
 }
 
 export function setAsrGenerationForTest(gen: number): void {
@@ -5032,6 +5042,13 @@ export async function runAsrAutoCorrection(
     if (!isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
       return;
     }
+    appendAppLog("info", "LLM補正", "コンテキストを適用", {
+      useDictionary,
+      dictionaryEntries: dictionary.length,
+      useBackground,
+      backgroundChars: context.backgroundText.length,
+      warnings: warnings.length,
+    });
 
     const result = await runCorrectionForDocument({
       document: doc,
@@ -5094,6 +5111,20 @@ export async function runAsrAutoCorrection(
         badgeEl.style.display = "inline-block";
         badgeEl.style.color = "var(--color-primary, #2563eb)";
       }
+      if (activeAutoCorrectionRunId === correctionRunId) {
+        activeAutoCorrectionRunId = null;
+      }
+      if (cancelAutoBtn && activeAutoCorrectionRunId === null) {
+        cancelAutoBtn.style.display = "none";
+      }
+
+      if (appliedCount > 0 && lastSavedOutputContext?.document === doc && lastSavedOutputContext.files.length > 0) {
+        await updateSavedOutputFilesAfterCorrection(
+          doc,
+          lastSavedOutputContext.files,
+          () => generation === asrGeneration && lastTranscriptionDocument === doc,
+        );
+      }
     }
   } catch (err) {
     if (isCurrentAutoCorrectionRun(correctionRunId, generation, doc)) {
@@ -5116,6 +5147,76 @@ export async function runAsrAutoCorrection(
   }
 }
 
+async function updateSavedOutputFilesAfterCorrection(
+  doc: TranscriptDocument,
+  savedFiles: SavedOutputFile[],
+  isStillCurrentDoc: () => boolean,
+): Promise<void> {
+  const correctedTxt =
+    doc.segments.length > 0
+      ? doc.segments.map((s) => (s.speaker ? `[${s.speaker}] ${s.text}` : s.text)).join("\n")
+      : (doc.transcriptTextWithoutTiming ?? "");
+  const supportedFormats = ["txt", "json", "md", "srt", "csv", "vtt"];
+  const requestedFormats = Array.from(
+    new Set(
+      savedFiles
+        .map((f) => f.format.toLowerCase())
+        .filter((fmt) => supportedFormats.includes(fmt)),
+    ),
+  );
+  const formatted =
+    requestedFormats.length > 0
+      ? buildFormattedTranscriptOutputs(doc, correctedTxt, requestedFormats)
+      : { files: [] as Array<{ format: string; ext: string; content: string }>, vttContent: null, skippedFormats: [] as string[] };
+  const formattedByFormat = new Map(formatted.files.map((f) => [f.format.toLowerCase(), f.content]));
+
+  const targets: Array<{ finalPath: string; content: string }> = [];
+  for (const saved of savedFiles) {
+    const fmt = saved.format.toLowerCase();
+    const isAsrc = fmt === "asrc" || fmt === "asrc.json" || saved.fileName.toLowerCase().endsWith(".asrc.json");
+    const content = isAsrc ? JSON.stringify(doc, null, 2) : formattedByFormat.get(fmt);
+    if (content !== undefined && saved.path.trim()) {
+      targets.push({ finalPath: saved.path, content });
+    }
+  }
+  if (targets.length === 0) return;
+
+  const stagedFiles: Array<{ tempPath: string; finalPath: string }> = [];
+  const cleanupStagedFiles = async () => {
+    for (const s of stagedFiles) {
+      try {
+        await invokeTauri("remove_output_file", { path: s.tempPath });
+      } catch (cleanupErr) {
+        console.warn("remove_output_file cleanup error:", cleanupErr);
+      }
+    }
+  };
+
+  try {
+    for (const target of targets) {
+      if (!isStillCurrentDoc()) {
+        await cleanupStagedFiles();
+        return;
+      }
+      const tempPath = `${target.finalPath}.tmp-${crypto.randomUUID().slice(0, 8)}`;
+      stagedFiles.push({ tempPath, finalPath: target.finalPath });
+      await invokeTauri("save_text_file", { path: tempPath, content: target.content });
+    }
+    if (!isStillCurrentDoc()) {
+      await cleanupStagedFiles();
+      return;
+    }
+    await invokeTauri("commit_staged_output_files", {
+      files: stagedFiles,
+      allowOverwrite: true,
+    });
+    appendAppLog("info", "LLM補正", "補正後の出力ファイルを更新しました", { count: stagedFiles.length });
+  } catch (fileErr) {
+    await cleanupStagedFiles();
+    appendAppLog("warn", "LLM補正", "補正後の出力ファイル更新に失敗しました", fileErr);
+  }
+}
+
 function displayTranscriptionResult(result: TranscriptionResult): void {
   showResultSection();
   setSingleAsrResultCardState("success", "文字起こし完了", false);
@@ -5123,6 +5224,9 @@ function displayTranscriptionResult(result: TranscriptionResult): void {
     pendingCorrectionResult = null;
   }
   lastTranscriptionDocument = result.document ?? null;
+  lastSavedOutputContext = result.document
+    ? { document: result.document, files: Array.isArray(result.savedFiles) ? result.savedFiles : [] }
+    : null;
   const badgeEl = document.getElementById("correctionStatusBadge");
   if (badgeEl) {
     badgeEl.style.display = "none";
@@ -5153,6 +5257,20 @@ function displayTranscriptionResult(result: TranscriptionResult): void {
   }
 }
 
+function resolveActiveOutputEngineToken(): string {
+  const execMode =
+    (document.getElementById("asrExecutionModeSelect") as HTMLSelectElement | null)?.value || "single";
+  if (execMode === "compare") {
+    const { engineOrder } = getSelectedMultiAsrOptions();
+    return formatOutputEngineToken(engineOrder) || "compare";
+  }
+  const selectedMode =
+    (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
+  const selectedEngine =
+    (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
+  return selectedEngine || selectedMode;
+}
+
 function buildCurrentOutputBaseNameResult(mediaFileName: string) {
   const customBaseName =
     (document.getElementById("outputFileNameInput") as HTMLInputElement | null)?.value ?? "";
@@ -5162,10 +5280,6 @@ function buildCurrentOutputBaseNameResult(mediaFileName: string) {
     (document.getElementById("outputFileNameIncludeEngineCheckbox") as HTMLInputElement | null)?.checked ?? false;
   const includeMode =
     (document.getElementById("outputFileNameIncludeModeCheckbox") as HTMLInputElement | null)?.checked ?? false;
-  const selectedMode =
-    (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
-  const selectedEngine =
-    (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
   const correctionEnabled =
     (document.getElementById("correctionEnabledCheckbox") as HTMLInputElement | null)?.checked ?? false;
   const correctionMode = normalizeCorrectionModeValue(
@@ -5177,7 +5291,7 @@ function buildCurrentOutputBaseNameResult(mediaFileName: string) {
     includeDate,
     includeEngine,
     includeMode,
-    engine: selectedEngine || selectedMode,
+    engine: resolveActiveOutputEngineToken(),
     correctionEnabled,
     correctionMode,
   });
@@ -5187,10 +5301,6 @@ function updateOutputFileNameDisplay(): void {
   const mediaFileName = selectedFilePath
     ? (selectedFilePath.split(/[\\/]/).pop() ?? selectedFilePath)
     : "";
-  const selectedMode =
-    (document.getElementById("asrModeSelect") as HTMLSelectElement | null)?.value || "local";
-  const selectedEngine =
-    (document.getElementById("engineSelect") as HTMLSelectElement | null)?.value || "";
   const correctionEnabled =
     (document.getElementById("correctionEnabledCheckbox") as HTMLInputElement | null)?.checked ?? false;
   const correctionMode = normalizeCorrectionModeValue(
@@ -5198,7 +5308,7 @@ function updateOutputFileNameDisplay(): void {
   );
   setOutputPreviewContext({
     mediaFileName,
-    engine: selectedEngine || selectedMode,
+    engine: resolveActiveOutputEngineToken(),
     correctionEnabled,
     correctionMode,
   });
@@ -5869,8 +5979,7 @@ function bindGoogleSttHandlers(container: ParentNode = document) {
       if (!item) return;
       const resultEl = item.querySelector<HTMLElement>('[data-field="recognize-result"]');
       try {
-        const { open } = await import("@tauri-apps/plugin-dialog");
-        const selected = await open({
+        const selected = await openTauriDialog({
           multiple: false,
           filters: [{ name: "音声ファイル", extensions: ["wav", "mp3", "ogg", "flac", "m4a", "webm", "opus", "aac", "wma"] }],
         });
@@ -6088,8 +6197,7 @@ async function runXiaomiMimoAsrFileTest(item: HTMLElement, btn: HTMLButtonElemen
   const resultEl = item.querySelector<HTMLElement>('[data-field="recognize-result"]');
 
   try {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({
+    const selected = await openTauriDialog({
       multiple: false,
       filters: [{ name: "音声ファイル", extensions: ["wav", "mp3"] }],
     });
@@ -7375,8 +7483,7 @@ function bindHfTokenEditBtn(): void {
 function bindHfTokenDeleteBtn(): void {
   document.querySelectorAll<HTMLButtonElement>(".btn-hf-token-delete").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const { ask } = await import("@tauri-apps/plugin-dialog");
-      const confirmed = await ask(
+      const confirmed = await askTauriDialog(
         "保存済みのHF_TOKENを削除しますか？\n\n削除後は、pyannoteモデルの新規取得や、認証が必要なモデルの実行ができなくなる場合があります。",
         { title: "HF_TOKENの削除", kind: "warning" },
       );

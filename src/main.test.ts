@@ -6210,6 +6210,131 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(bgTextarea.value).toBe("保存中の追加編集");
   });
 
+  it("renders only ファイルを選択 and 更新 buttons (without OSで開く) in dictionary and background settings", async () => {
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: "C:\\corr\\background.txt",
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: "canonical\n", background_content: "背景" };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-background");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.getElementById("btnSettingsBgOpenFile")).toBeNull();
+    expect(document.getElementById("btnSettingsBgSelectFile")?.textContent).toBe("ファイルを選択");
+    expect(document.getElementById("btnSettingsBgReload")?.textContent).toBe("更新");
+
+    await navigateTo("settings-dictionary");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.getElementById("btnSettingsDictOpenFile")).toBeNull();
+    expect(document.getElementById("btnSettingsDictSelectFile")?.textContent).toBe("ファイルを選択");
+    expect(document.getElementById("btnSettingsDictReload")?.textContent).toBe("更新");
+  });
+
+  it("preserves unsaved background edits when OS file dialog is cancelled or fails, and updates when selected", async () => {
+    let activeBgPath = "C:\\corr\\background.txt";
+    let activeBgContent = "初期の背景情報";
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "get_correction_context_paths") {
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: activeBgPath,
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: "canonical\n", background_content: activeBgContent };
+      }
+      if (cmd === "set_correction_context_path") {
+        activeBgPath = args.path;
+        activeBgContent = "別ファイルの背景情報";
+        return {
+          dir: "C:\\corr",
+          dictionary_path: "C:\\corr\\dictionary.csv",
+          background_path: activeBgPath,
+        };
+      }
+      if (cmd === "load_api_settings") return { providers: {} };
+      if (cmd === "list_ollama_models") return [];
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-background");
+    await new Promise((r) => setTimeout(r, 0));
+
+    const bgPathInput = document.getElementById("settingsBgPathInput") as HTMLInputElement;
+    const bgTextarea = document.getElementById("settingsBgTextarea") as HTMLTextAreaElement;
+    const bgSelectBtn = document.getElementById("btnSettingsBgSelectFile") as HTMLButtonElement;
+    const bgStatus = document.getElementById("settingsBgSaveStatus")!;
+
+    await vi.waitFor(() => {
+      expect(bgPathInput.value).toBe("C:\\corr\\background.txt");
+    });
+
+    bgTextarea.value = "未保存の背景編集";
+    bgTextarea.dispatchEvent(new Event("input"));
+
+    const openSpy = vi.fn(async () => null);
+    setFileOpenDialogForTest(openSpy);
+    try {
+      // 1. 確認モーダル OK -> OS ダイアログキャンセル: 編集中テキストとパスが保持される
+      bgSelectBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      const okBtn = document.querySelector(".app-dialog-confirm") as HTMLButtonElement | null;
+      expect(okBtn).not.toBeNull();
+      okBtn!.click();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(openSpy).toHaveBeenCalledWith(expect.objectContaining({
+        defaultPath: "C:\\corr\\background.txt",
+      }));
+      expect(bgTextarea.value).toBe("未保存の背景編集");
+      expect(bgPathInput.value).toBe("C:\\corr\\background.txt");
+      expect(bgStatus.textContent).toBe("未保存の変更があります");
+
+      // 2. OS ダイアログが例外を投げた場合: 編集中テキスト保持 + ステータス & エラーダイアログ表示
+      openSpy.mockRejectedValueOnce(new Error("dialog boom"));
+      bgSelectBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      const okBtn2 = document.querySelector(".app-dialog-confirm") as HTMLButtonElement | null;
+      expect(okBtn2).not.toBeNull();
+      okBtn2!.click();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(bgTextarea.value).toBe("未保存の背景編集");
+      expect(bgStatus.textContent).toContain("選択エラー: dialog boom");
+      const errDialogOk = document.querySelector(".app-dialog-ok") as HTMLButtonElement | null;
+      expect(errDialogOk).not.toBeNull();
+      expect(document.body.textContent).toContain("背景情報ファイルを選択できませんでした: dialog boom");
+      errDialogOk!.click();
+      await new Promise((r) => setTimeout(r, 0));
+
+      // 3. 別ファイル選択成功: パス更新・再読込・dirty 解除
+      openSpy.mockResolvedValueOnce("C:\\corr\\mental.md" as any);
+      bgSelectBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      const okBtn3 = document.querySelector(".app-dialog-confirm") as HTMLButtonElement | null;
+      expect(okBtn3).not.toBeNull();
+      okBtn3!.click();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(bgPathInput.value).toBe("C:\\corr\\mental.md");
+      expect(bgTextarea.value).toBe("別ファイルの背景情報");
+      expect(bgStatus.textContent).toBe("");
+    } finally {
+      setFileOpenDialogForTest(null);
+    }
+  });
+
   it("shows LLM auto-fix button only when dictionary validation fails and fixes CSV to passed state", async () => {
     setTauriInvokeForTest((async (cmd: string) => {
       if (cmd === "get_correction_context_paths") {
@@ -7440,6 +7565,376 @@ describe("Persistent Workspace DOM Retention", () => {
     ).process.getBuiltinModule("node:fs");
     const css = fs.readFileSync("src/styles.css", "utf8");
     expect(css).toMatch(/\.btn-primary:disabled\s*\{[^}]*opacity:\s*0\.55;[^}]*cursor:\s*not-allowed;/s);
+  });
+
+  it("logs context usage and updates saved output files (.txt & .asrc.json) after 1-engine auto-correction, preserving speaker labels and handling failures/retries", async () => {
+    const {
+      runAsrAutoCorrection,
+      displayTranscriptionResultForTest,
+      getAsrGenerationForTest,
+    } = await import("./main");
+
+    await navigateTo("transcribe");
+    clearAppLog();
+
+    const makeDoc = (): TranscriptDocument => ({
+      schemaVersion: 1,
+      mediaPath: "C:\\sample.wav",
+      mediaFileName: "sample.wav",
+      createdAt: "2026-12-16T00:00:00Z",
+      updatedAt: "2026-12-16T00:00:00Z",
+      language: "ja",
+      sourceEngine: "kotoba-whisper",
+      sourceRunId: "run-p3",
+      segments: [
+        {
+          id: "seg-000001",
+          start: 0,
+          end: 2,
+          text: "感界を目指します",
+          originalText: "感界を目指します",
+          status: "raw",
+          speaker: "SPEAKER_00",
+          originalSpeaker: "SPEAKER_00",
+          sourceEngine: "kotoba-whisper",
+          sourceSegmentId: "seg-000001",
+          sourceRunId: "run-p3",
+        },
+      ],
+    });
+
+    const doc1 = makeDoc();
+    displayTranscriptionResultForTest({
+      txtContent: "[SPEAKER_00] 感界を目指します",
+      vttContent: null,
+      engine: "kotoba-whisper",
+      language: "ja",
+      savedFiles: [
+        { format: "txt", path: "C:\\out\\sample.txt", fileName: "sample.txt" },
+        { format: "asrc", path: "C:\\out\\sample.asrc.json", fileName: "sample.asrc.json" },
+      ],
+      document: doc1,
+    });
+
+    const bgCheckbox = document.getElementById("correctionBgCheckbox") as HTMLInputElement;
+    const dictCheckbox = document.getElementById("correctionDictCheckbox") as HTMLInputElement;
+    bgCheckbox.checked = true;
+    dictCheckbox.checked = false;
+
+    const savedTextCalls: Array<{ path: string; content: string }> = [];
+    const committedCalls: Array<{ files: Array<{ tempPath: string; finalPath: string }>; allowOverwrite?: boolean }> = [];
+    const removedTempPaths: string[] = [];
+
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_provider: "cli:codex",
+          correction_model: "gpt-6-luna",
+          correction_mode: "standard",
+          correction_use_dictionary: false,
+          correction_use_background: true,
+          providers: {},
+        };
+      }
+      if (cmd === "read_correction_context_files") {
+        return {
+          dictionary_content: null,
+          background_content: "精神医学の解説音声です",
+        };
+      }
+      if (cmd === "call_correction_llm") {
+        return JSON.stringify({
+          proposals: [
+            {
+              segmentId: "seg-000001",
+              correctedText: "寛解を目指します",
+              evidence: [{ type: "background", ref: "精神医学", text: "精神医学の解説音声" }],
+              explanation: "精神医学用語の寛解に補正",
+            },
+          ],
+        });
+      }
+      if (cmd === "save_text_file") {
+        savedTextCalls.push({ path: args.path, content: args.content });
+        return null;
+      }
+      if (cmd === "commit_staged_output_files") {
+        committedCalls.push({ files: args.files, allowOverwrite: args.allowOverwrite });
+        return null;
+      }
+      if (cmd === "remove_output_file") {
+        removedTempPaths.push(args.path);
+        return null;
+      }
+      return null;
+    }) as any);
+
+    await runAsrAutoCorrection("job-p3-1", doc1, getAsrGenerationForTest());
+
+    const logText = getAppLogText();
+    expect(logText).toContain("コンテキストを適用");
+    expect(logText).toContain('"useBackground":true');
+    expect(logText).toContain('"backgroundChars":11');
+    expect(logText).toContain('"useDictionary":false');
+    expect(logText).toContain('"dictionaryEntries":0');
+    expect(logText).toContain("補正後の出力ファイルを更新しました");
+
+    expect(savedTextCalls.length).toBe(2);
+    expect(savedTextCalls[0].content).toBe("[SPEAKER_00] 寛解を目指します");
+    expect(JSON.parse(savedTextCalls[1].content).segments[0].text).toBe("寛解を目指します");
+    expect(committedCalls.length).toBe(1);
+    expect(committedCalls[0].allowOverwrite).toBe(true);
+    expect(committedCalls[0].files.map((f) => f.finalPath)).toEqual([
+      "C:\\out\\sample.txt",
+      "C:\\out\\sample.asrc.json",
+    ]);
+    expect(removedTempPaths.length).toBe(0);
+
+    // 2. appliedCount === 0 の場合はファイル再書き込みを行わない
+    savedTextCalls.length = 0;
+    committedCalls.length = 0;
+    const docNoChange = makeDoc();
+    displayTranscriptionResultForTest({
+      txtContent: "[SPEAKER_00] 感界を目指します",
+      vttContent: null,
+      engine: "kotoba-whisper",
+      language: "ja",
+      savedFiles: [{ format: "txt", path: "C:\\out\\nochange.txt", fileName: "nochange.txt" }],
+      document: docNoChange,
+    });
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return { correction_provider: "cli:codex", correction_model: "gpt-6-luna", providers: {} };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: null, background_content: "背景" };
+      }
+      if (cmd === "call_correction_llm") {
+        return JSON.stringify({ proposals: [] });
+      }
+      if (cmd === "save_text_file" || cmd === "commit_staged_output_files") {
+        throw new Error("Should not write files when appliedCount === 0");
+      }
+      return null;
+    }) as any);
+    await runAsrAutoCorrection("job-p3-2", docNoChange, getAsrGenerationForTest());
+    expect(savedTextCalls.length).toBe(0);
+    expect(committedCalls.length).toBe(0);
+
+    // 3. ステージング中の save_text_file 失敗 -> 失敗中の一時ファイルも含めすべて削除・UI成功維持・警告ログ
+    savedTextCalls.length = 0;
+    const attemptedTempPaths: string[] = [];
+    removedTempPaths.length = 0;
+    clearAppLog();
+    const docStageFail = makeDoc();
+    displayTranscriptionResultForTest({
+      txtContent: "[SPEAKER_00] 感界を目指します",
+      vttContent: null,
+      engine: "kotoba-whisper",
+      language: "ja",
+      savedFiles: [
+        { format: "txt", path: "C:\\out\\fail.txt", fileName: "fail.txt" },
+        { format: "asrc", path: "C:\\out\\fail.asrc.json", fileName: "fail.asrc.json" },
+      ],
+      document: docStageFail,
+    });
+    let saveAttempt = 0;
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "load_api_settings") {
+        return { correction_provider: "cli:codex", correction_model: "gpt-6-luna", providers: {} };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: null, background_content: "背景" };
+      }
+      if (cmd === "call_correction_llm") {
+        return JSON.stringify({
+          proposals: [
+            {
+              segmentId: "seg-000001",
+              correctedText: "寛解を目指します",
+              evidence: [{ type: "background", ref: "背景", text: "背景" }],
+              explanation: "補正",
+            },
+          ],
+        });
+      }
+      if (cmd === "save_text_file") {
+        saveAttempt++;
+        attemptedTempPaths.push(args.path);
+        if (saveAttempt === 2) {
+          throw new Error("disk full on second staged file");
+        }
+        savedTextCalls.push({ path: args.path, content: args.content });
+        return null;
+      }
+      if (cmd === "remove_output_file") {
+        removedTempPaths.push(args.path);
+        return null;
+      }
+      return null;
+    }) as any);
+    await runAsrAutoCorrection("job-p3-3", docStageFail, getAsrGenerationForTest());
+    expect(attemptedTempPaths.length).toBe(2);
+    expect(removedTempPaths).toEqual(attemptedTempPaths);
+    expect(document.getElementById("singleAsrResultTitle")?.textContent).toBe("文字起こし・LLM補正完了");
+    expect(getAppLogText()).toContain("補正後の出力ファイル更新に失敗しました");
+
+    // 4. 新規実行がロック競合等で拒否された後の #btnRetrySingleAsrCorrection でも元ドキュメントの出力先へ更新される
+    const docRetry = makeDoc();
+    displayTranscriptionResultForTest({
+      txtContent: "[SPEAKER_00] 感界を目指します",
+      vttContent: null,
+      engine: "kotoba-whisper",
+      language: "ja",
+      savedFiles: [{ format: "txt", path: "C:\\out\\retry.txt", fileName: "retry.txt" }],
+      document: docRetry,
+    });
+    const retryCommitCalls: Array<{ files: Array<{ tempPath: string; finalPath: string }> }> = [];
+    setTauriInvokeForTest((async (cmd: string, args: any) => {
+      if (cmd === "load_api_settings") {
+        return { correction_provider: "cli:codex", correction_model: "gpt-6-luna", providers: {} };
+      }
+      if (cmd === "read_correction_context_files") {
+        return { dictionary_content: null, background_content: "背景" };
+      }
+      if (cmd === "call_correction_llm") {
+        return JSON.stringify({
+          proposals: [
+            {
+              segmentId: "seg-000001",
+              correctedText: "寛解を目指します",
+              evidence: [{ type: "background", ref: "背景", text: "背景" }],
+              explanation: "補正",
+            },
+          ],
+        });
+      }
+      if (cmd === "commit_staged_output_files") {
+        retryCommitCalls.push({ files: args.files });
+        return null;
+      }
+      return null;
+    }) as any);
+
+    // 未入力状態で startBtn を押しても（preflight エラーで早期終了）lastSavedOutputContext は維持される
+    setSelectedAudioFileForTest(null);
+    const startBtn = document.getElementById("startBtn") as HTMLButtonElement;
+    startBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    document.querySelector<HTMLButtonElement>(".app-dialog-ok")?.click();
+
+    const retryBtn = document.getElementById("btnRetrySingleAsrCorrection") as HTMLButtonElement;
+    retryBtn.click();
+    await vi.waitFor(() => expect(retryCommitCalls.length).toBe(1));
+    expect(retryCommitCalls[0].files.map((f) => f.finalPath)).toEqual(["C:\\out\\retry.txt"]);
+  });
+
+  it("includes both engines in output filename preview and save dialog defaultPath in 2-engine compare mode", async () => {
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "load_api_settings") {
+        return {
+          asr_mode: "local",
+          asr_engine: "reazonspeech",
+          asr_execution_mode: "compare",
+          multi_asr_source_mode: "local",
+          multi_asr_engines: ["local:kotoba-whisper", "local:reazonspeech"],
+          multi_asr_anchor_index: 1,
+          output_file_name_include_date: false,
+          output_file_name_include_engine: true,
+          output_file_name_include_mode: false,
+          correction_enabled: false,
+          providers: {},
+        };
+      }
+      return null;
+    }) as any);
+
+    await navigateTo("transcribe");
+    setSelectedAudioFileForTest("C:\\clips\\psychiatric-terminology.wav");
+
+    const previewEl = document.getElementById("outputFileNameResolved") as HTMLElement;
+    await vi.waitFor(() => {
+      expect(previewEl.textContent).toBe("psychiatric-terminology_kotoba-whisper+reazonspeech");
+    });
+
+    // 2つ目のエンジンを qwen3-asr に変更するとプレビューも追従する
+    const secondSelect = document.getElementById("multiAsrSecondEngineSelect") as HTMLSelectElement;
+    secondSelect.value = "qwen3-asr";
+    secondSelect.dispatchEvent(new Event("change"));
+    expect(previewEl.textContent).toBe("psychiatric-terminology_kotoba-whisper+qwen3-asr");
+
+    // 1エンジンモードへ戻すと単一エンジン名へ戻る
+    const singleEngineSelect = document.getElementById("engineSelect") as HTMLSelectElement;
+    if (!Array.from(singleEngineSelect.options).some((o) => o.value === "reazonspeech")) {
+      const opt = document.createElement("option");
+      opt.value = "reazonspeech";
+      opt.textContent = "ReazonSpeech";
+      singleEngineSelect.appendChild(opt);
+    }
+    singleEngineSelect.value = "reazonspeech";
+    const execModeSelect = document.getElementById("asrExecutionModeSelect") as HTMLSelectElement;
+    execModeSelect.value = "single";
+    execModeSelect.dispatchEvent(new Event("change"));
+    expect(previewEl.textContent).toBe("psychiatric-terminology_reazonspeech");
+
+    // 再び2エンジンモードに戻して結果カード「保存」の defaultPath を確認
+    execModeSelect.value = "compare";
+    execModeSelect.dispatchEvent(new Event("change"));
+    expect(previewEl.textContent).toBe("psychiatric-terminology_kotoba-whisper+qwen3-asr");
+
+    const { setFileSaveDialogForTest } = await import("./main");
+    const { setMultiAsrStaging, syncMultiAsrUiFromState, resetMultiAsrUiStateForTest } = await import("./multi-asr-ui");
+    const saveDialogCalls: any[] = [];
+    setFileSaveDialogForTest(async (opts: any) => {
+      saveDialogCalls.push(opts);
+      return null;
+    });
+    try {
+      setMultiAsrStaging({
+        runId: "exec-p4",
+        generation: 1,
+        createdAt: "2026-12-16T00:00:00Z",
+        result: {
+          status: "compare_ready",
+          session: {
+            sessionId: "s-p4",
+            mediaPath: "C:\\clips\\psychiatric-terminology.wav",
+            mediaFileName: "psychiatric-terminology.wav",
+            expectedDurationSec: 10,
+            createdAt: "2026-12-16T00:00:00Z",
+            anchorEngineId: "local:kotoba-whisper",
+            results: {},
+          },
+          engineOrder: ["local:kotoba-whisper", "local:qwen3-asr"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          partialAsrFailure: false,
+          engineRecords: [],
+          correctionStatus: "success",
+          finalDocument: {
+            schemaVersion: 1,
+            mediaPath: "C:\\clips\\psychiatric-terminology.wav",
+            mediaFileName: "psychiatric-terminology.wav",
+            createdAt: "2026-12-16T00:00:00Z",
+            updatedAt: "2026-12-16T00:00:00Z",
+            language: "ja",
+            sourceEngine: "local:kotoba-whisper",
+            sourceRunId: "r1",
+            segments: [],
+            transcriptTextWithoutTiming: "比較結果テキスト",
+          },
+        } as any,
+      });
+      syncMultiAsrUiFromState();
+
+      const saveBtn = document.getElementById("btnSaveMultiAsrResultText") as HTMLButtonElement;
+      saveBtn.click();
+      await vi.waitFor(() => expect(saveDialogCalls.length).toBe(1));
+      expect(saveDialogCalls[0].defaultPath).toBe("psychiatric-terminology_kotoba-whisper+qwen3-asr.txt");
+    } finally {
+      setFileSaveDialogForTest(null);
+      resetMultiAsrUiStateForTest();
+    }
   });
 });
 

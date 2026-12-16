@@ -1,3 +1,4 @@
+import { open as openTauriDialog } from "@tauri-apps/plugin-dialog";
 import type { CorrectionMode } from "./correction";
 import type { TranscriptDocument } from "./transcript";
 import {
@@ -327,8 +328,7 @@ export function bindOutputSettingsPanel(options: BindOutputSettingsPanelOptions)
         const folder = browseDirectory
           ? await browseDirectory()
           : await (async () => {
-              const { open } = await import("@tauri-apps/plugin-dialog");
-              const selected = await open({ directory: true, multiple: false });
+              const selected = await openTauriDialog({ directory: true, multiple: false });
               return typeof selected === "string" ? selected : null;
             })();
         if (folder) {

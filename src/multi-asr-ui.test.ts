@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { clearAppLog, getAppLogText } from "./app-log";
 import type { TranscriptDocument } from "./transcript";
 import type { MultiEngineSession, MultiEngineAlignmentResult } from "./multi-asr";
 import type { SynthesisProposal } from "./synthesis";
@@ -1503,6 +1504,7 @@ describe("multi-asr-ui", () => {
         engine2Label: "エンジン2 (ReazonSpeech v2.0)",
         mergedLabel: "統合",
         anchorEngineIndex: 1,
+        outputEngineToken: "kotoba-whisper+reazonspeech",
         rowsBySegmentId: {
           s1: {
             engine1Text: "エンジン1発話",
@@ -2214,6 +2216,252 @@ describe("multi-asr-ui", () => {
       releaseExecutionLock("job-s1");
       expect(startBtn.disabled).toBe(false);
       expect(startBtn.textContent).toContain("文字起こしを開始");
+    });
+  });
+
+  describe("v0.9.0 Phase 3: Multi-ASR コンテキスト適用ログ", () => {
+    it("logs context usage (backgroundChars / dictionaryEntries) on compare, retry, and synthesis when context loads", async () => {
+      clearAppLog();
+      setSelectedAudioDurationSecForTest(10);
+      const invokeFn = vi.fn(async (cmd: string) => {
+        if (cmd === "load_api_settings") {
+          return {
+            correction_provider: "cli:codex",
+            correction_model: "gpt-6-luna",
+            correction_mode: "standard",
+            providers: {},
+          };
+        }
+        if (cmd === "read_correction_context_files") {
+          return {
+            dictionary_content: "canonical,variants\n寛解,感界\n",
+            background_content: "精神医学の講義",
+          };
+        }
+        if (cmd === "call_correction_llm") {
+          return JSON.stringify({ proposals: [] });
+        }
+        if (cmd === "local_asr_transcribe") {
+          return {
+            document: {
+              schemaVersion: 1,
+              mediaPath: "C:/test.wav",
+              mediaFileName: "test.wav",
+              createdAt: "2026-12-16T00:00:00Z",
+              updatedAt: "2026-12-16T00:00:00Z",
+              language: "ja",
+              sourceEngine: "local:kotoba-whisper",
+              sourceRunId: "r1",
+              segments: [
+                {
+                  id: "s1",
+                  start: 0,
+                  end: 1,
+                  text: "感界です",
+                  originalText: "感界です",
+                  status: "raw",
+                  speaker: null,
+                  originalSpeaker: null,
+                  sourceEngine: "local:kotoba-whisper",
+                  sourceSegmentId: "s1",
+                  sourceRunId: "r1",
+                },
+              ],
+            },
+          };
+        }
+        return undefined;
+      });
+
+      const fakeCompareProvider = {
+        correctCompare: vi.fn(async () => ({
+          status: "completed",
+          corrections: [],
+        })),
+      };
+
+      await startMultiAsrFromUi({
+        targetFilePath: "C:/test.wav",
+        executionMode: "compare",
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        anchorEngineId: "local:kotoba-whisper",
+        useDictionary: true,
+        useBackground: true,
+        invokeFn: invokeFn as any,
+        compareCorrectionProvider: fakeCompareProvider as any,
+        showDialogFn: vi.fn(async () => undefined),
+      });
+
+      const logAfterCompare = getAppLogText();
+      expect(logAfterCompare).toContain("コンテキストを適用");
+      expect(logAfterCompare).toContain('"dictionaryEntries":1');
+      expect(logAfterCompare).toContain('"backgroundChars":7');
+
+      // Retry compare
+      clearAppLog();
+      setMultiAsrStaging({
+        runId: "exec-p3",
+        generation: 1,
+        createdAt: "2026-12-16T00:00:00Z",
+        result: {
+          status: "compare_ready",
+          session: {
+            sessionId: "sess-p3-1",
+            mediaPath: "C:/test.wav",
+            mediaFileName: "test.wav",
+            expectedDurationSec: 1,
+            createdAt: "2026-12-16T00:00:00Z",
+            anchorEngineId: "local:kotoba-whisper",
+            results: {
+              "local:kotoba-whisper": {
+                engineId: "local:kotoba-whisper",
+                displayName: "Kotoba Whisper v2.0",
+                durationSec: 1,
+                completedAt: "2026-12-16T00:00:00Z",
+                timingGranularity: "segment",
+                document: {
+                  schemaVersion: 1,
+                  mediaPath: "C:/test.wav",
+                  mediaFileName: "test.wav",
+                  createdAt: "2026-12-16T00:00:00Z",
+                  updatedAt: "2026-12-16T00:00:00Z",
+                  language: "ja",
+                  sourceEngine: "local:kotoba-whisper",
+                  sourceRunId: "r1",
+                  segments: [
+                    {
+                      id: "s1",
+                      start: 0,
+                      end: 1,
+                      text: "感界です",
+                      originalText: "感界です",
+                      status: "raw",
+                      speaker: null,
+                      originalSpeaker: null,
+                      sourceEngine: "local:kotoba-whisper",
+                      sourceSegmentId: "s1",
+                      sourceRunId: "r1",
+                    },
+                  ],
+                },
+              },
+              "local:reazonspeech": {
+                engineId: "local:reazonspeech",
+                displayName: "ReazonSpeech v2.0",
+                durationSec: 1,
+                completedAt: "2026-12-16T00:00:00Z",
+                timingGranularity: "whole_audio",
+                document: {
+                  schemaVersion: 1,
+                  mediaPath: "C:/test.wav",
+                  mediaFileName: "test.wav",
+                  createdAt: "2026-12-16T00:00:00Z",
+                  updatedAt: "2026-12-16T00:00:00Z",
+                  language: "ja",
+                  sourceEngine: "local:reazonspeech",
+                  sourceRunId: "r2",
+                  segments: [
+                    {
+                      id: "s2",
+                      start: 0,
+                      end: 1,
+                      text: "寛解です",
+                      originalText: "寛解です",
+                      status: "raw",
+                      speaker: null,
+                      originalSpeaker: null,
+                      sourceEngine: "local:reazonspeech",
+                      sourceSegmentId: "s2",
+                      sourceRunId: "r2",
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+          designatedAnchorEngineId: "local:kotoba-whisper",
+          anchorAvailable: true,
+          partialAsrFailure: false,
+          engineRecords: [],
+          correctionStatus: "failed",
+          correctionError: "boom",
+        },
+      });
+
+      await retryMultiAsrCompareCorrectionFromUi({
+        useDictionary: false,
+        useBackground: true,
+        invokeFn: invokeFn as any,
+        compareCorrectionProvider: fakeCompareProvider as any,
+      });
+
+      const logAfterRetry = getAppLogText();
+      expect(logAfterRetry).toContain("コンテキストを適用");
+      expect(logAfterRetry).toContain('"useDictionary":false');
+      expect(logAfterRetry).toContain('"backgroundChars":7');
+
+      // Synthesis mode
+      clearAppLog();
+      await startMultiAsrFromUi({
+        targetFilePath: "C:/test.wav",
+        executionMode: "synthesis",
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        useDictionary: true,
+        useBackground: true,
+        invokeFn: invokeFn as any,
+        showDialogFn: vi.fn(async () => undefined),
+      });
+      const logAfterSynthesis = getAppLogText();
+      expect(logAfterSynthesis).toContain("コンテキストを適用");
+      expect(logAfterSynthesis).toContain('"dictionaryEntries":1');
+      expect(logAfterSynthesis).toContain('"backgroundChars":7');
+      resetMultiAsrUiStateForTest();
+    });
+  });
+
+  describe("v0.9.0 Phase 5: buildEditorCompareContext outputEngineToken", () => {
+    it("sets outputEngineToken with both engines (stripped of local:/cloud: prefixes) for Editor handoff", async () => {
+      const { buildEditorCompareContext } = await import("./multi-asr-ui");
+      const doc1 = createMockDocument("C:\\test.wav", "test.wav", [{ id: "s1", start: 0, end: 1, text: "a" }]);
+      const doc2 = createMockDocument("C:\\test.wav", "test.wav", [{ id: "s2", start: 0, end: 1, text: "a" }]);
+      const ctx = buildEditorCompareContext({
+        status: "compare_ready",
+        session: {
+          sessionId: "s-p5",
+          mediaPath: "C:\\test.wav",
+          mediaFileName: "test.wav",
+          expectedDurationSec: 1,
+          createdAt: "2026-12-16T00:00:00Z",
+          anchorEngineId: "local:kotoba-whisper",
+          results: {
+            "local:kotoba-whisper": {
+              engineId: "local:kotoba-whisper",
+              displayName: "Kotoba Whisper v2.0",
+              durationSec: 1,
+              completedAt: "2026-12-16T00:00:00Z",
+              timingGranularity: "segment",
+              document: doc1,
+            },
+            "local:reazonspeech": {
+              engineId: "local:reazonspeech",
+              displayName: "ReazonSpeech v2.0",
+              durationSec: 1,
+              completedAt: "2026-12-16T00:00:00Z",
+              timingGranularity: "whole_audio",
+              document: doc2,
+            },
+          },
+        },
+        engineOrder: ["local:kotoba-whisper", "local:reazonspeech"],
+        designatedAnchorEngineId: "local:kotoba-whisper",
+        anchorAvailable: true,
+        partialAsrFailure: false,
+        engineRecords: [],
+        correctionStatus: "success",
+        finalDocument: doc1,
+      } as any);
+      expect(ctx?.outputEngineToken).toBe("kotoba-whisper+reazonspeech");
     });
   });
 });

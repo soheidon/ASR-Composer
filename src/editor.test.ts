@@ -3011,6 +3011,74 @@ describe("Phase 1 LLM Correction UI Integration", () => {
       setEditorDocument(null);
       resetOutputSettingsStateForTest();
     });
+
+    it("uses both engine names in preview and export filenames when compareContext.outputEngineToken is present, and single engine when absent", async () => {
+      const { resetOutputSettingsStateForTest, setOutputSettingsState } = await import("./output-settings-panel");
+      document.body.innerHTML = `<div id="page-editor"></div>`;
+      resetOutputSettingsStateForTest();
+      setOutputSettingsState({
+        outputPath: "C:\\Exports",
+        customBaseName: "",
+        includeDate: false,
+        includeEngine: true,
+        includeMode: true,
+        formats: ["txt"],
+      });
+
+      const doc = createSampleDocument(1);
+      doc.mediaFileName = "psychiatric-terminology.wav";
+      doc.sourceEngine = "local:kotoba-whisper";
+
+      const invokeMock = vi.fn(async (cmd: string) => {
+        if (cmd === "resolve_output_directory") return "C:\\Exports";
+        if (cmd === "check_existing_output_files") return [];
+        if (cmd === "save_text_file") return null;
+        if (cmd === "commit_staged_output_files") return null;
+        return null;
+      });
+      setEditorInvoke(invokeMock as any);
+      const dialogSpy = vi.spyOn(statusModule, "showAppDialog").mockResolvedValue(undefined);
+
+      // 1. 2エンジン compareContext あり -> 両エンジン名がプレビューと書き出しファイル名に反映
+      setEditorDocument(doc, null, null, {
+        engine1Label: "エンジン1 (Kotoba Whisper v2.0)",
+        engine2Label: "エンジン2 (ReazonSpeech v2.0)",
+        mergedLabel: "統合",
+        anchorEngineIndex: 1,
+        outputEngineToken: "kotoba-whisper+reazonspeech",
+        rowsBySegmentId: {},
+      });
+      renderEditor();
+      const resolvedEl = document.getElementById("editor_outputFileNameResolved") as HTMLElement;
+      expect(resolvedEl.textContent).toBe("psychiatric-terminology_kotoba-whisper+reazonspeech_raw");
+
+      const exportBtn = document.getElementById("editor_exportFormattedBtn") as HTMLButtonElement;
+      exportBtn.click();
+      await vi.waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith(
+          "commit_staged_output_files",
+          expect.objectContaining({
+            files: [
+              expect.objectContaining({
+                finalPath: "C:\\Exports\\psychiatric-terminology_kotoba-whisper+reazonspeech_raw.txt",
+              }),
+            ],
+          }),
+        );
+      });
+
+      // 2. 1エンジン (compareContext なし) -> local: プレフィックス除去済みの単一エンジン名
+      setEditorDocument(doc, null);
+      renderEditor();
+      expect((document.getElementById("editor_outputFileNameResolved") as HTMLElement).textContent).toBe(
+        "psychiatric-terminology_kotoba-whisper_raw",
+      );
+
+      dialogSpy.mockRestore();
+      setEditorInvoke(null);
+      setEditorDocument(null);
+      resetOutputSettingsStateForTest();
+    });
   });
 
   describe("Feature 26: Compare Hints in Segment Correction & Context Consistency Check", () => {

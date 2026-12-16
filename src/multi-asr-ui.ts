@@ -35,6 +35,7 @@ import {
   type CompareCorrectionProvider,
 } from "./compare-correction";
 import { alignMultiEngineSession, type TimingGranularity } from "./multi-asr";
+import { formatOutputEngineToken } from "./output-filename";
 import { appendAppLog } from "./app-log";
 
 /**
@@ -1216,11 +1217,13 @@ export function buildEditorCompareContext(
     }
   }
 
+  const outputEngineToken = formatOutputEngineToken(res.engineOrder);
   return {
     engine1Label,
     engine2Label,
     mergedLabel: "統合",
     anchorEngineIndex,
+    outputEngineToken: outputEngineToken || undefined,
     rowsBySegmentId,
     unalignedPartnerSegments: unalignedPartnerSegments.length > 0 ? unalignedPartnerSegments : undefined,
     engine1WholeText,
@@ -1546,6 +1549,22 @@ export function createMultiAsrEnginesByOrder(
   }));
 }
 
+function logAppliedCorrectionContext(
+  useDictionary: boolean,
+  dictionaryEntries: number,
+  useBackground: boolean,
+  backgroundChars: number,
+  warningsCount: number,
+): void {
+  appendAppLog("info", "LLM補正", "コンテキストを適用", {
+    useDictionary,
+    dictionaryEntries,
+    useBackground,
+    backgroundChars,
+    warnings: warningsCount,
+  });
+}
+
 export function createDefaultMultiAsrEngines(
   invokeFn: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
   onJobIdChange?: (jobId: string | null, engineId?: string) => void
@@ -1711,6 +1730,13 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
       if (!isStillCurrentRun() || isCancelled()) {
         return;
       }
+      logAppliedCorrectionContext(
+        useDictionary,
+        dictionary.length,
+        useBackground,
+        context.backgroundText.length,
+        contextLoadResult.warnings.length,
+      );
     } else if (executionMode === "compare") {
       if (!compareCorrectionProvider) {
         try {
@@ -1753,6 +1779,8 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
         useBackground = bgCheckbox ? bgCheckbox.checked : true;
       }
 
+      let contextLoadedOk = false;
+      let contextWarningsCount = 0;
       try {
         const contextLoadResult = await loadCorrectionContext({
           useDictionary,
@@ -1762,6 +1790,8 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
         if (contextLoadResult.status === "success") {
           dictionary = contextLoadResult.dictionary;
           context = contextLoadResult.context;
+          contextLoadedOk = true;
+          contextWarningsCount = contextLoadResult.warnings.length;
         } else if (!compareCorrectionInitError) {
           compareCorrectionInitError = contextLoadResult.message || "用語辞書・背景情報の読み込みに失敗しました";
         }
@@ -1773,6 +1803,15 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
 
       if (!isStillCurrentRun() || isCancelled()) {
         return;
+      }
+      if (!compareCorrectionInitError && contextLoadedOk && dictionary && context) {
+        logAppliedCorrectionContext(
+          useDictionary,
+          dictionary.length,
+          useBackground,
+          context.backgroundText.length,
+          contextWarningsCount,
+        );
       }
     }
 
@@ -1967,6 +2006,13 @@ export async function retryMultiAsrCompareCorrectionFromUi(
     if (!isStillCurrentRun() || isCancelled()) {
       return;
     }
+    logAppliedCorrectionContext(
+      useDictionary,
+      contextLoadResult.dictionary.length,
+      useBackground,
+      contextLoadResult.context.backgroundText.length,
+      contextLoadResult.warnings.length,
+    );
 
     const partnerEngineId = currentRes.engineOrder.find(
       (id) => id !== currentRes.designatedAnchorEngineId
