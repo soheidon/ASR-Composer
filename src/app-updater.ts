@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
+import { showAppDialog } from "./status";
 
 export type AppUpdaterState =
   | "idle"
@@ -15,9 +16,16 @@ export interface UpdateHandle {
   close(): Promise<void>;
 }
 
+export interface UpdaterNotification {
+  title: string;
+  message: string;
+  type: "info" | "error";
+}
+
 export interface AppUpdaterDeps {
   checkForUpdate: () => Promise<UpdateHandle | null>;
   restartApp: () => Promise<void>;
+  notify?: (notification: UpdaterNotification) => Promise<void> | void;
 }
 
 export interface AppUpdaterSnapshot {
@@ -25,6 +33,17 @@ export interface AppUpdaterSnapshot {
   availableVersion: string | null;
   progressPercent: number | null;
   errorMessage: string | null;
+}
+
+const UPDATE_SVG_PATH =
+  "M480-120q-75 0-140.5-28.5t-114-77q-48.5-48.5-77-114T120-480q0-75 28.5-140.5t77-114q48.5-48.5 114-77T480-840q82 0 155.5 35T760-706v-94h80v240H600v-80h110q-41-56-101-88t-129-32q-117 0-198.5 81.5T200-480q0 117 81.5 198.5T480-200q105 0 183.5-68T756-440h82q-15 137-117.5 228.5T480-120Zm112-192L440-464v-216h80v184l128 128-56 56Z";
+
+const SYSTEM_UPDATE_ALT_SVG_PATH =
+  "M480-320 280-520l56-58 104 104v-326h80v326l104-104 56 58-200 200ZM160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h200v80H160v480h640v-480H600v-80h200q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Z";
+
+function renderSvgIcon(pathData: string, iconName: string, spinning = false): string {
+  const spinClass = spinning ? " spin" : "";
+  return `<svg class="header-updater-svg${spinClass}" data-icon="${iconName}" viewBox="0 -960 960 960" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="${pathData}"/></svg>`;
 }
 
 function escapeHtml(raw: string): string {
@@ -41,9 +60,17 @@ const defaultDeps: AppUpdaterDeps = {
   restartApp: async () => {
     await invoke("restart_app_for_update");
   },
+  notify: async (notification) => {
+    await showAppDialog({
+      title: notification.title,
+      message: notification.message,
+      type: notification.type,
+    });
+  },
 };
 
 export function createAppUpdaterController(deps: AppUpdaterDeps = defaultDeps) {
+  const notifyFn = deps.notify ?? defaultDeps.notify!;
   let state: AppUpdaterState = "idle";
   let availableVersion: string | null = null;
   let progressPercent: number | null = null;
@@ -60,23 +87,21 @@ export function createAppUpdaterController(deps: AppUpdaterDeps = defaultDeps) {
   }
 
   function renderHtml(): string {
-    const isBusy = state === "checking" || state === "installing";
-    const checkLabel = state === "checking" ? "確認中..." : "アップデートを確かめる";
-
-    let statusHtml = "";
-    if (state === "available" && availableVersion) {
-      statusHtml = `<button type="button" class="btn-primary btn-sm header-update-btn" id="btnInstallAppUpdate" data-testid="btn-install-app-update">アップデート (v${escapeHtml(availableVersion)})</button>`;
-    } else if (state === "current") {
-      statusHtml = `<span class="header-update-status is-current" id="appUpdateStatusText" data-testid="app-update-status">現在最新版です</span>`;
-    } else if (state === "installing") {
-      const pctText = progressPercent !== null ? ` (${progressPercent}%)` : "";
-      statusHtml = `<span class="header-update-status is-installing" id="appUpdateStatusText" data-testid="app-update-status">アップデート中...${pctText}</span>`;
-    } else if (state === "error") {
-      const titleAttr = errorMessage ? ` title="${escapeHtml(errorMessage)}"` : "";
-      statusHtml = `<span class="header-update-status is-error" id="appUpdateStatusText" data-testid="app-update-status"${titleAttr}>更新確認に失敗しました</span>`;
+    if (state === "available") {
+      const tooltip = availableVersion
+        ? `新しいバージョン v${escapeHtml(availableVersion)} が利用可能です`
+        : "アップデートがあります";
+      return `<button type="button" class="header-updater-btn header-updater-btn--available" id="btnInstallAppUpdate" data-testid="btn-install-app-update" title="${tooltip}" aria-label="アップデートがあります">${renderSvgIcon(SYSTEM_UPDATE_ALT_SVG_PATH, "system_update_alt")}<span class="header-updater-label">アップデートがあります</span></button>`;
     }
 
-    return `<button type="button" class="btn-ghost btn-sm header-check-update-btn" id="btnCheckAppUpdate" data-testid="btn-check-app-update"${isBusy ? " disabled" : ""}>${checkLabel}</button>${statusHtml}`;
+    if (state === "installing") {
+      const pctText = progressPercent !== null ? ` (${progressPercent}%)` : "";
+      return `<button type="button" class="header-updater-btn header-updater-btn--available" id="btnInstallAppUpdate" data-testid="btn-install-app-update" title="アップデート中" aria-label="アップデート中" disabled>${renderSvgIcon(UPDATE_SVG_PATH, "update", true)}<span class="header-updater-label">アップデート中...${pctText}</span></button>`;
+    }
+
+    const isChecking = state === "checking";
+    const titleText = isChecking ? "アップデートを確認中" : "アップデートを確認";
+    return `<button type="button" class="header-updater-btn header-updater-btn--idle" id="btnCheckAppUpdate" data-testid="btn-check-app-update" title="${titleText}" aria-label="${titleText}"${isChecking ? " disabled" : ""}>${renderSvgIcon(UPDATE_SVG_PATH, "update", isChecking)}</button>`;
   }
 
   function syncDom(root: ParentNode | null | undefined = typeof document !== "undefined" ? document : null): void {
@@ -110,6 +135,8 @@ export function createAppUpdaterController(deps: AppUpdaterDeps = defaultDeps) {
     progressPercent = null;
     syncDom(root);
 
+    let notifyPayload: UpdaterNotification | null = null;
+
     try {
       const nextUpdate = await deps.checkForUpdate();
       await closeCurrentUpdate(nextUpdate);
@@ -121,14 +148,28 @@ export function createAppUpdaterController(deps: AppUpdaterDeps = defaultDeps) {
       } else {
         availableVersion = null;
         state = "current";
+        notifyPayload = {
+          title: "アップデート確認",
+          message: "現在最新版です。",
+          type: "info",
+        };
       }
     } catch (err: unknown) {
       await closeCurrentUpdate();
       availableVersion = null;
       errorMessage = err instanceof Error ? err.message : String(err);
       state = "error";
+      notifyPayload = {
+        title: "アップデート確認失敗",
+        message: `アップデートの確認に失敗しました。\n${errorMessage}`,
+        type: "error",
+      };
     } finally {
       syncDom(root);
+    }
+
+    if (notifyPayload) {
+      await notifyFn(notifyPayload);
     }
   }
 
@@ -172,6 +213,11 @@ export function createAppUpdaterController(deps: AppUpdaterDeps = defaultDeps) {
       errorMessage = err instanceof Error ? err.message : String(err);
       state = "error";
       syncDom(root);
+      await notifyFn({
+        title: "アップデート失敗",
+        message: `アップデートの適用に失敗しました。\n${errorMessage}`,
+        type: "error",
+      });
     }
   }
 

@@ -120,37 +120,69 @@ html, body {
 .header-updater {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-left: 10px;
+  margin-left: 8px;
   -webkit-app-region: no-drag;
 }
 
-.header-check-update-btn,
-.header-update-btn {
+.header-updater-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   height: 28px;
+  min-width: 28px;
   min-height: 0;
-  min-width: 0;
-  padding: 0 10px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.header-update-status {
-  font-size: 12px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  font-family: var(--font-body);
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
 
-.header-update-status.is-current {
-  color: #1a7f37;
+.header-updater-btn--idle {
+  width: 28px;
+  padding: 0;
+  color: var(--on-surface-variant);
 }
 
-.header-update-status.is-installing {
-  color: var(--primary, #0969da);
+.header-updater-btn--idle:hover:not(:disabled) {
+  background: var(--surface-container);
 }
 
-.header-update-status.is-error {
-  color: #cf222e;
+.header-updater-btn--idle:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.header-updater-btn--available {
+  padding: 0 8px;
+  color: var(--primary);
+}
+
+.header-updater-btn--available:hover:not(:disabled) {
+  background: var(--surface-container);
+}
+
+.header-updater-btn--available:disabled {
+  cursor: default;
+  opacity: 0.8;
+}
+
+.header-updater-svg {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.header-updater-label {
+  color: inherit;
+  line-height: 1;
 }
 
 .nav-link {
