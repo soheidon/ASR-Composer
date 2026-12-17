@@ -128,6 +128,8 @@ html, body {
 .header-check-update-btn,
 .header-update-btn {
   height: 28px;
+  min-height: 0;
+  min-width: 0;
   padding: 0 10px;
   font-size: 12px;
   white-space: nowrap;

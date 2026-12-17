@@ -560,7 +560,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
             <button
               type="button"
               className="btn btn-primary"
-              style={{ fontSize: 11, padding: "4px 10px" }}
+              style={{ fontSize: 11, padding: "4px 10px", minHeight: 0, minWidth: 0 }}
               onClick={() => setConfirmMode("install")}
               disabled={loading || checkingUpdates || runningOperation}
               data-testid="btn-install-node-npm"
@@ -572,7 +572,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
             <button
               type="button"
               className="btn btn-primary"
-              style={{ fontSize: 11, padding: "4px 10px" }}
+              style={{ fontSize: 11, padding: "4px 10px", minHeight: 0, minWidth: 0 }}
               onClick={() => setConfirmMode("upgrade")}
               disabled={loading || checkingUpdates || runningOperation}
               data-testid="btn-upgrade-node-npm"
@@ -1040,7 +1040,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
               <button
                 type="button"
                 className={confirmMode === "uninstall" ? "btn btn-danger-outline" : "btn btn-primary"}
-                style={{ fontSize: 12, padding: "4px 12px" }}
+                style={{ fontSize: 12, padding: "4px 12px", minHeight: 0, minWidth: 0 }}
                 onClick={handleConfirmOperation}
                 data-testid="btn-node-npm-confirm"
               >
