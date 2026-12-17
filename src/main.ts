@@ -1,4 +1,5 @@
 import { open as openTauriDialog, save as saveTauriDialog, ask as askTauriDialog } from "@tauri-apps/plugin-dialog";
+import packageJson from "../package.json";
 import { createAppUpdaterController } from "./app-updater";
 import "./styles.css";
 import { appendAppLog, clearAppLog, getAppLogText, syncAppLogUi } from "./app-log";
@@ -921,6 +922,7 @@ function renderHeader(activePage: PageName): string {
       <div class="header-updater" data-testid="header-updater">
         ${appUpdater.renderHtml()}
       </div>
+      <span class="header-version-badge" data-testid="header-version-badge">v${escapeHtml(packageJson.version)}</span>
     </div>
     <div class="header-drag-area" id="headerDragArea" aria-hidden="true"></div>
     <div class="header-right">
