@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   CliToolsSettingsPanel,
   type CliToolsClient,
@@ -8,7 +8,17 @@ import {
   type AntigravityCliPreflightStatus,
 } from "./index";
 
-function makeMockClient(): CliToolsClient {
+vi.mock("./i18n", () => ({
+  useCliToolsTranslation: () => ({
+    t: (key: string) => key,
+    lang: "en",
+  }),
+}));
+
+function makeMockClient(
+  agyStatusOverride?: AntigravityCliPreflightStatus,
+  installResult?: AntigravityCliPreflightStatus,
+): CliToolsClient {
   const nodeStatus: NodePrerequisiteStatus = {
     node_installed: true,
     node_version: "22.14.0",
@@ -53,9 +63,10 @@ function makeMockClient(): CliToolsClient {
       status: "not_installed",
     },
   ];
-  const agyStatus: AntigravityCliPreflightStatus = {
+  const agyStatus: AntigravityCliPreflightStatus = agyStatusOverride ?? {
     is_dev_channel: false,
     installed: true,
+    install_supported: false,
     path: "C:\\agy\\agy.exe",
     sha256: "abc",
     installed_version: "1.0.0",
@@ -82,19 +93,22 @@ function makeMockClient(): CliToolsClient {
     recoverCliToolState: vi.fn(),
     launchCliAuth: vi.fn().mockResolvedValue(undefined),
     testDshApiConnection: vi.fn(),
+    saveDshApiKey: vi.fn().mockResolvedValue({
+      env_var_name: "DEEPSEEK_API_KEY",
+      persisted: true,
+      warning: null,
+    }),
     getAntigravityCliStatus: vi.fn().mockResolvedValue(agyStatus),
     checkAntigravityCliLatestVersion: vi.fn().mockResolvedValue(agyStatus),
+    installAntigravityCli: vi.fn().mockResolvedValue(installResult ?? agyStatus),
     updateAntigravityCli: vi.fn().mockResolvedValue(agyStatus),
   };
 }
 
 describe("features/cli-tools portability props", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  afterEach(() => {
     cleanup();
+    vi.clearAllMocks();
   });
 
   it("injects custom CliToolsClient and filters out disabled tools including antigravity", async () => {
@@ -120,6 +134,38 @@ describe("features/cli-tools portability props", () => {
     expect(client.getAntigravityCliStatus).not.toHaveBeenCalled();
   });
 
+  it("keeps DSH outcome unknown visible and blocks retry while allowing safe recheck", async () => {
+    const client = makeMockClient();
+    const base = (await client.getCliToolsStatus())!;
+    client.getCliToolsStatus = vi.fn().mockResolvedValue(base.map((tool) =>
+      tool.name === "dsh"
+        ? { ...tool, installed: false, status: "not_installed", outcome_unknown: "Installation process timed out after 600 seconds" }
+        : tool,
+    ));
+
+    render(<CliToolsSettingsPanel client={client} enabledTools={["dsh"]} showNodePrerequisites={false} />);
+
+    await waitFor(() => expect(screen.getByTestId("outcome-unknown-box-dsh")).toBeInTheDocument());
+    expect(screen.getByTestId("install-status-dsh")).toHaveTextContent("statusUnknownBadge");
+    expect(screen.getByTestId("btn-install-dsh")).toBeDisabled();
+    expect(screen.getByTestId("btn-recover-outcome-unknown-dsh")).toBeInTheDocument();
+  });
+
+  it("shows indeterminate progress while a DSH install is pending", async () => {
+    const client = makeMockClient();
+    let finishInstall!: () => void;
+    client.installCliTool = vi.fn().mockReturnValue(new Promise<void>((resolve) => { finishInstall = resolve; }));
+
+    render(<CliToolsSettingsPanel client={client} enabledTools={["dsh"]} showNodePrerequisites={false} />);
+    await waitFor(() => expect(screen.getByTestId("btn-install-dsh")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("btn-install-dsh"));
+    fireEvent.click(screen.getByTestId("cli-confirm-proceed"));
+
+    expect(await screen.findByTestId("dsh-operation-progress")).toHaveTextContent("dshOperationInProgress");
+    expect(screen.getByTestId("btn-install-dsh")).toBeDisabled();
+    finishInstall();
+  });
+
   it("suppresses NodePrerequisitesCard and npm tool fetches when showNodePrerequisites=false and only antigravity is enabled", async () => {
     const client = makeMockClient();
 
@@ -141,6 +187,53 @@ describe("features/cli-tools portability props", () => {
     expect(client.getCliToolsStatus).not.toHaveBeenCalled();
     expect(client.getCliAuthStatus).not.toHaveBeenCalled();
     expect(client.getAntigravityCliStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("installs Antigravity CLI only after confirmation and refreshes installed status", async () => {
+    const notInstalled: AntigravityCliPreflightStatus = {
+      is_dev_channel: true,
+      installed: false,
+      install_supported: true,
+      path: "C:\\Users\\test\\AppData\\Local\\agy\\bin\\agy.exe",
+      sha256: null,
+      readiness: "unavailable",
+      auth_status: "unknown",
+      can_launch_login: false,
+      reasons: ["agy.exe not found at fixed installation path."],
+      profile_retention_notice: "",
+    };
+    const installed: AntigravityCliPreflightStatus = {
+      ...notInstalled,
+      installed: true,
+      install_supported: false,
+      installed_version: "1.0.0",
+      path_source: "path",
+      reasons: [],
+    };
+    const client = makeMockClient(notInstalled, installed);
+
+    render(
+      <CliToolsSettingsPanel
+        client={client}
+        enabledTools={["antigravity"]}
+        showNodePrerequisites={false}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("btn-install-antigravity_cli"));
+    expect(screen.getByTestId("cli-confirm-modal")).toBeInTheDocument();
+    expect(screen.getByText("cliTools.antigravityInstallConfirm")).toBeInTheDocument();
+    expect(client.installAntigravityCli).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("cli-confirm-cancel"));
+    expect(client.installAntigravityCli).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("btn-install-antigravity_cli"));
+    fireEvent.click(screen.getByTestId("cli-confirm-proceed"));
+    await waitFor(() => expect(client.installAntigravityCli).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByTestId("btn-install-antigravity_cli")).not.toBeInTheDocument());
+    expect(screen.getByText("cliTools.antigravityPathEnvironment")).toBeInTheDocument();
+    expect(screen.getByTestId("install-status-antigravity_cli")).toHaveTextContent("cliToolInstalled");
   });
 
   it("shows uninstall button for unmanaged Node.js install, passes modal options, and updates status after uninstall", async () => {
@@ -191,7 +284,6 @@ describe("features/cli-tools portability props", () => {
       detail: null,
     });
 
-    const { fireEvent } = await import("@testing-library/react");
     render(
       <CliToolsSettingsPanel
         client={client}
@@ -209,14 +301,12 @@ describe("features/cli-tools portability props", () => {
       expect(screen.getByTestId("node-winget-fallback-banner")).toBeInTheDocument();
     });
 
-    // Open uninstall modal
     fireEvent.click(screen.getByTestId("btn-uninstall-node-npm"));
     const globalNpmCheckbox = screen.getByTestId("checkbox-uninstall-clean-global-npm") as HTMLInputElement;
     const cacheCheckbox = screen.getByTestId("checkbox-uninstall-clean-cache") as HTMLInputElement;
     expect(globalNpmCheckbox.checked).toBe(true);
     expect(cacheCheckbox.checked).toBe(false);
 
-    // Toggle cache checkbox on, then confirm
     fireEvent.click(cacheCheckbox);
     expect(cacheCheckbox.checked).toBe(true);
 
@@ -245,6 +335,94 @@ describe("features/cli-tools portability props", () => {
     await waitFor(() => {
       expect(screen.getByTestId("node-npm-uninstall-result")).toHaveAttribute("data-outcome", "uninstalled");
       expect(screen.getByTestId("btn-install-node-npm")).toBeInTheDocument();
+    });
+  });
+
+  it("renders DSH API key form, saves env var + API key, refreshes auth status, and shows errors", async () => {
+    const client = makeMockClient();
+    client.getCliToolsStatus = vi.fn().mockResolvedValue([
+      {
+        name: "dsh",
+        display_name: "DeepSeek Harness",
+        installed: true,
+        path: "C:\\npm\\dsh.cmd",
+        installed_version: "0.3.0-rc.3",
+        latest_version: null,
+        latest_checked_at: null,
+        package_name: "@deepseek-ai/dsh",
+        is_preview: true,
+        update_available: false,
+        check_id: null,
+        prerequisite_error: null,
+        status: "installed",
+      },
+    ]);
+    client.getCliAuthStatus = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          name: "dsh",
+          status: "unknown",
+          auth_type: null,
+          message: null,
+          can_launch_login: true,
+          dsh_api_key_status: "not_configured",
+          dsh_api_key_env_var: "DEEPSEEK_API_KEY",
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          name: "dsh",
+          status: "unknown",
+          auth_type: null,
+          message: null,
+          can_launch_login: true,
+          dsh_api_key_status: "configured",
+          dsh_api_key_env_var: "CUSTOM_DSH_KEY",
+        },
+      ]);
+    client.saveDshApiKey = vi.fn().mockResolvedValue({
+      env_var_name: "CUSTOM_DSH_KEY",
+      persisted: true,
+      warning: null,
+    });
+
+    render(<CliToolsSettingsPanel client={client} enabledTools={["dsh"]} showNodePrerequisites={false} />);
+
+    const envInput = (await screen.findByTestId("dsh-api-key-env-input")) as HTMLInputElement;
+    const keyInput = screen.getByTestId("dsh-api-key-input") as HTMLInputElement;
+    const saveBtn = screen.getByTestId("btn-save-dsh-api-key");
+
+    expect(envInput.value).toBe("DEEPSEEK_API_KEY");
+    expect(saveBtn).toBeDisabled();
+    expect(screen.getByTestId("btn-test-dsh-api")).toBeDisabled();
+
+    fireEvent.change(envInput, { target: { value: "custom_dsh_key" } });
+    expect(envInput.value).toBe("CUSTOM_DSH_KEY");
+
+    fireEvent.change(keyInput, { target: { value: "sk-test-123" } });
+    expect(saveBtn).not.toBeDisabled();
+
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(client.saveDshApiKey).toHaveBeenCalledWith("CUSTOM_DSH_KEY", "sk-test-123");
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dsh-api-key-feedback")).toHaveTextContent("cliTools.dshApiKeySaved");
+      expect(screen.getByTestId("btn-test-dsh-api")).not.toBeDisabled();
+    });
+    expect(keyInput.value).toBe("");
+
+    // Error handling path
+    client.saveDshApiKey = vi.fn().mockRejectedValue("Environment variable name 'PATH' is reserved");
+    fireEvent.change(envInput, { target: { value: "PATH" } });
+    fireEvent.change(keyInput, { target: { value: "sk-test-456" } });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dsh-api-key-feedback")).toHaveTextContent("reserved");
     });
   });
 });

@@ -205,10 +205,18 @@ export interface DshApiConnectionTestResult {
   message: string;
 }
 
+export interface DshApiKeySaveResult {
+  env_var_name: string;
+  persisted: boolean;
+  warning: string | null;
+}
+
 export interface AntigravityCliPreflightStatus {
   is_dev_channel: boolean;
   installed: boolean;
+  install_supported?: boolean;
   path: string | null;
+  path_source?: "default" | "path" | null;
   sha256: string | null;
   installed_version?: string | null;
   readiness: string;
@@ -242,6 +250,7 @@ export interface CliAuthInfo {
   codex_home?: string | null;
   last_checked_at?: string | null;
   dsh_api_key_status?: "configured" | "not_configured" | "unknown" | null;
+  dsh_api_key_env_var?: string | null;
   dsh_account_status?: "credential_stored" | "signed_out" | "unknown" | null;
   dsh_api_connection_status?: "not_tested" | "unknown" | null;
   dsh_web_status?: "starting" | "running" | "port_conflict" | "stopped" | "unknown" | null;

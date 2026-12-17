@@ -629,13 +629,12 @@ async fn execute_antigravity_cli(
     input: &CallCorrectionLlmInput,
     timeout_secs: u64,
 ) -> Result<CallCorrectionLlmResponse, FetchModelsError> {
-    let default_exe = crate::cli_tools::default_antigravity_cli_exe_path();
-    let exe_path =
-        crate::cli_tools::validate_antigravity_cli_exe_path(default_exe.as_deref())
-            .map_err(|e| FetchModelsError {
-                kind: FetchErrorKind::NotConfigured,
-                message: format!("Antigravity CLI (agy.exe) が利用できません: {}", e),
-            })?;
+    let exe_path = crate::cli_tools::resolve_antigravity_cli_exe_path().ok_or_else(|| {
+        FetchModelsError {
+            kind: FetchErrorKind::NotConfigured,
+            message: "Antigravity CLI (agy.exe) が利用できません: agy.exe was not found at the default install path or in PATH.".to_string(),
+        }
+    })?;
 
     let temp_guard = TempDirGuard::new()?;
     let normalized_schema = input.json_schema.as_ref().map(normalize_strict_json_schema);

@@ -270,7 +270,17 @@ use super::types::*;
 
     #[test]
     fn test_resolve_koffi_module_path_resolves_dev_and_staged_resource() {
-        // Staged resource dir (ASR-Composer does not bundle koffi in gui/node_modules)
+        // Dev node_modules (asserted when koffi is installed in the host repo)
+        let dev_koffi = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("node_modules")
+            .join("koffi");
+        if dev_koffi.is_dir() {
+            let dev_path = resolve_koffi_module_path(None);
+            assert!(dev_path.is_some(), "Expected Koffi to resolve from dev node_modules");
+        }
+
+        // Staged resource dir
         let stage = tempfile::tempdir().unwrap();
         let nm = stage.path().join("resources").join("dsh-monitor").join("node_modules");
         std::fs::create_dir_all(nm.join("koffi")).unwrap();
@@ -403,6 +413,7 @@ use super::types::*;
                 message: "Process timed out after 120s".to_string(),
                 recorded_at: "2026-11-01T00:00:00Z".to_string(),
             }),
+            dsh_api_key_env_var: Some("DEEPSEEK_API_KEY".to_string()),
         };
 
         let json = serde_json::to_string_pretty(&state).unwrap();
@@ -882,6 +893,7 @@ use super::types::*;
             codex_home: None,
             last_checked_at: Some("2026-11-02T00:00:00Z".to_string()),
             dsh_api_key_status: None,
+            dsh_api_key_env_var: None,
             dsh_account_status: None,
             dsh_api_connection_status: None,
             dsh_web_status: None,
@@ -1032,6 +1044,7 @@ use super::types::*;
                 message: "timeout".to_string(),
                 recorded_at: "not-an-rfc3339-timestamp".to_string(),
             }),
+            dsh_api_key_env_var: None,
         };
         let _ = write_cli_tools_state(&invalid_state);
 
@@ -1047,6 +1060,7 @@ use super::types::*;
                 message: "timeout".to_string(),
                 recorded_at: chrono::Utc::now().to_rfc3339(),
             }),
+            dsh_api_key_env_var: None,
         };
         let _ = write_cli_tools_state(&fresh_state);
 
@@ -1079,6 +1093,7 @@ use super::types::*;
                 message: "timeout".to_string(),
                 recorded_at: past_time.clone(),
             }),
+            dsh_api_key_env_var: None,
         };
         let _ = write_cli_tools_state(&unready_state);
 
@@ -1113,6 +1128,7 @@ use super::types::*;
                 message: "timeout".to_string(),
                 recorded_at: past_time.clone(),
             }),
+            dsh_api_key_env_var: None,
         };
         let _ = write_cli_tools_state(&past_missing_state);
 
@@ -1161,6 +1177,7 @@ use super::types::*;
                 message: "timeout".to_string(),
                 recorded_at: past_time.clone(),
             }),
+            dsh_api_key_env_var: None,
         };
         let _ = write_cli_tools_state(&past_broken_state);
 
@@ -1213,6 +1230,7 @@ use super::types::*;
                 message: "timeout".to_string(),
                 recorded_at: past_time,
             }),
+            dsh_api_key_env_var: None,
         };
         write_cli_tools_state(&past_codex_state).unwrap();
 
@@ -1297,6 +1315,46 @@ use super::types::*;
         assert!(!uncreated_custom.exists());
         let validated = validate_npm_global_prefix(&uncreated_custom.to_string_lossy()).unwrap();
         assert_eq!(validated, uncreated_custom);
+    }
+
+    #[test]
+    fn test_dsh_install_timeout_and_diagnostic_are_truthful_and_bounded() {
+        assert_eq!(cli_operation_timeout("dsh"), Duration::from_secs(600));
+        assert_eq!(cli_operation_timeout("codex"), Duration::from_secs(120));
+        let with_logs = format_cli_timeout_message(
+            "Installation",
+            "dsh",
+            cli_operation_timeout("dsh"),
+            Some(Path::new(r"C:\Users\test\npm-cache\_logs")),
+        );
+        assert!(with_logs.contains("600 seconds"));
+        assert!(with_logs.contains(r"C:\Users\test\npm-cache\_logs"));
+        let without_logs = format_cli_timeout_message(
+            "Update",
+            "dsh",
+            cli_operation_timeout("dsh"),
+            None,
+        );
+        assert!(without_logs.contains("Outcome unknown"));
+        assert!(without_logs.contains("location is unavailable"));
+        assert!(!without_logs.contains("120 seconds"));
+    }
+
+    #[test]
+    fn test_validate_npm_cache_dir_requires_expanded_absolute_path() {
+        assert!(validate_npm_cache_dir("").is_err());
+        assert!(validate_npm_cache_dir(r"%APPDATA%\npm-cache").is_err());
+        assert!(validate_npm_cache_dir("relative/cache").is_err());
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            validate_npm_cache_dir(&temp.path().to_string_lossy()).unwrap(),
+            temp.path()
+        );
+        assert_eq!(
+            npm_cache_logs_dir_from_result(Ok(temp.path().to_path_buf())),
+            Some(temp.path().join("_logs"))
+        );
+        assert_eq!(npm_cache_logs_dir_from_result(Err("query failed".into())), None);
     }
 
     #[cfg(windows)]
@@ -1457,6 +1515,59 @@ use super::types::*;
         assert!(!missing_status.installed);
         assert_eq!(missing_status.readiness, "unavailable");
         assert!(!missing_status.can_launch_login);
+    }
+
+    #[test]
+    fn test_antigravity_path_resolver_prefers_default_then_uses_path_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let default_dir = temp.path().join("default").join("agy").join("bin");
+        let invalid_dir = temp.path().join("invalid-entry");
+        let path_dir = temp.path().join("path-entry");
+        let later_path_dir = temp.path().join("later-path-entry");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(invalid_dir.join("agy.exe")).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&later_path_dir).unwrap();
+        let default_exe = default_dir.join("agy.exe");
+        let path_exe = path_dir.join("agy.exe");
+        let later_path_exe = later_path_dir.join("agy.exe");
+        std::fs::write(&default_exe, b"default binary").unwrap();
+        std::fs::write(&path_exe, b"PATH binary").unwrap();
+        std::fs::write(&later_path_exe, b"later PATH binary").unwrap();
+
+        let path_value = std::env::join_paths([
+            invalid_dir.as_path(),
+            path_dir.as_path(),
+            later_path_dir.as_path(),
+        ])
+        .unwrap();
+        let resolved = resolve_antigravity_cli_exe_path_from(
+            Some(default_exe.as_path()),
+            Some(path_value.as_os_str()),
+        );
+        assert_eq!(resolved.as_deref(), Some(default_exe.as_path()));
+
+        std::fs::remove_file(&default_exe).unwrap();
+        let resolved = resolve_antigravity_cli_exe_path_from(
+            Some(default_exe.as_path()),
+            Some(path_value.as_os_str()),
+        );
+        assert_eq!(resolved.as_deref(), Some(path_exe.as_path()));
+
+        let beyond_limit_dir = temp.path().join("beyond-limit");
+        std::fs::create_dir_all(&beyond_limit_dir).unwrap();
+        let beyond_limit_exe = beyond_limit_dir.join("agy.exe");
+        std::fs::write(&beyond_limit_exe, b"beyond limit binary").unwrap();
+        let mut many_path_dirs = (0..ANTIGRAVITY_PATH_CANDIDATE_LIMIT)
+            .map(|index| temp.path().join(format!("missing-{index}")))
+            .collect::<Vec<_>>();
+        many_path_dirs.push(beyond_limit_dir);
+        let long_path_value = std::env::join_paths(&many_path_dirs).unwrap();
+        let resolved = resolve_antigravity_cli_exe_path_from(
+            None,
+            Some(long_path_value.as_os_str()),
+        );
+        assert_eq!(resolved, None);
     }
 
     #[test]
@@ -2598,7 +2709,9 @@ use super::types::*;
             AntigravityCliPreflightStatus {
                 is_dev_channel: true,
                 installed: true,
+                install_supported: false,
                 path: Some(fake_exe.display().to_string()),
+                path_source: Some("path".to_string()),
                 sha256: Some("abc".to_string()),
                 installed_version: Some(installed_ver.to_string()),
                 readiness: "available".to_string(),
@@ -2879,6 +2992,226 @@ use super::types::*;
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    #[tokio::test]
+    async fn test_antigravity_cli_install_is_bounded_serialized_and_rechecks_fixed_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing_exe = temp_dir.path().join("agy.exe");
+        assert_eq!(
+            inspect_antigravity_cli_at(Some(&missing_exe), None, true).install_supported,
+            cfg!(windows)
+        );
+        let make_status = |installed: bool| AntigravityCliPreflightStatus {
+            is_dev_channel: true,
+            installed,
+            install_supported: cfg!(windows) && !installed,
+            path: installed.then(|| missing_exe.display().to_string()),
+            path_source: None,
+            sha256: None,
+            installed_version: None,
+            readiness: if installed {
+                "available"
+            } else {
+                "unavailable"
+            }
+            .to_string(),
+            auth_status: "unknown".to_string(),
+            auth_check_supported: false,
+            auth_checked_at: None,
+            auth_generation: 1,
+            status_generation: 1,
+            latest_check_supported: false,
+            latest_version: None,
+            update_available: false,
+            latest_checked_at: None,
+            latest_check_error: None,
+            outcome_unknown: None,
+            effective_home: None,
+            status_checked_at: None,
+            can_launch_login: false,
+            reasons: Vec::new(),
+            profile_retention_notice: String::new(),
+        };
+
+        let state = AntigravityAuthState::new();
+        let install_calls = AtomicUsize::new(0);
+        let recheck_calls = AtomicUsize::new(0);
+        let installed = install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async {
+                install_calls.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(&missing_exe, b"installed test executable").unwrap();
+                AntigravityProcessOutcome {
+                    exit_code: Some(0),
+                    stdout: "secret installer output".to_string(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    overflowed: false,
+                    termination_confirmed: true,
+                    drain_completed: true,
+                }
+            },
+            || async {
+                let attempt = recheck_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(!state.update_in_progress.load(Ordering::SeqCst));
+                assert!(state.exec_lock.try_write().is_ok());
+                make_status(attempt >= 1)
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect("installed executable should be confirmed");
+        assert!(installed.installed);
+        assert_eq!(install_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recheck_calls.load(Ordering::SeqCst), 2);
+
+        let state = AntigravityAuthState::new();
+        assert!(install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async { unreachable!("existing install target must not launch") },
+            || async { unreachable!("existing install target must not recheck") },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .contains("already present"));
+        std::fs::remove_file(&missing_exe).unwrap();
+
+        let non_file_target = temp_dir.path().join("agy-target-directory");
+        std::fs::create_dir(&non_file_target).unwrap();
+        assert!(!inspect_antigravity_cli_at(Some(&non_file_target), None, true).install_supported);
+        let state = AntigravityAuthState::new();
+        assert!(install_antigravity_cli_internal(
+            Some(&non_file_target),
+            true,
+            true,
+            &state,
+            || async { unreachable!("non-file target must not launch") },
+            || async { unreachable!("non-file target must not recheck") },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .contains("not a regular file"));
+
+        let state = AntigravityAuthState::new();
+        state.update_in_progress.store(true, Ordering::SeqCst);
+        assert!(install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async { unreachable!("busy install must not launch") },
+            || async { unreachable!("busy install must not recheck") },
+            Duration::ZERO,
+        )
+        .await
+        .is_err());
+        state.update_in_progress.store(false, Ordering::SeqCst);
+
+        let state = AntigravityAuthState::new();
+        let read_guard = state.exec_lock.read().await;
+        assert!(install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async { unreachable!("busy CLI lock must not launch") },
+            || async { unreachable!("busy CLI lock must not recheck") },
+            Duration::ZERO,
+        )
+        .await
+        .is_err());
+        assert!(!state.update_in_progress.load(Ordering::SeqCst));
+        drop(read_guard);
+
+        let state = AntigravityAuthState::new();
+        let err = install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async {
+                AntigravityProcessOutcome {
+                    exit_code: Some(1),
+                    stdout: "secret installer output".to_string(),
+                    stderr: "secret error output".to_string(),
+                    timed_out: false,
+                    overflowed: false,
+                    termination_confirmed: true,
+                    drain_completed: true,
+                }
+            },
+            || async { panic!("failed installation must not be rechecked") },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.contains("secret"));
+        assert!(!state.update_in_progress.load(Ordering::SeqCst));
+
+        let state = AntigravityAuthState::new();
+        let err = install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async {
+                AntigravityProcessOutcome {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                    overflowed: false,
+                    termination_confirmed: true,
+                    drain_completed: true,
+                }
+            },
+            || async { panic!("timed out installation must not be rechecked") },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unknown"));
+        assert!(!state.update_in_progress.load(Ordering::SeqCst));
+
+        let state = AntigravityAuthState::new();
+        let recheck_calls = AtomicUsize::new(0);
+        let err = install_antigravity_cli_internal(
+            Some(&missing_exe),
+            true,
+            true,
+            &state,
+            || async {
+                AntigravityProcessOutcome {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    overflowed: false,
+                    termination_confirmed: true,
+                    drain_completed: true,
+                }
+            },
+            || async {
+                recheck_calls.fetch_add(1, Ordering::SeqCst);
+                make_status(false)
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not found at the fixed installation path"));
+        assert_eq!(
+            recheck_calls.load(Ordering::SeqCst),
+            ANTIGRAVITY_CLI_INSTALL_RECHECK_ATTEMPTS
+        );
+    }
     #[test]
     fn test_apply_windows_stored_credential_auth_status_mapping_cache_and_invalidation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2901,7 +3234,9 @@ use super::types::*;
         let mut status = AntigravityCliPreflightStatus {
             is_dev_channel: true,
             installed: true,
+            install_supported: false,
             path: Some("C:\\agy\\agy.exe".to_string()),
+            path_source: Some("path".to_string()),
             sha256: None,
             installed_version: Some("1.5.24".to_string()),
             readiness: "available".to_string(),
@@ -3998,4 +4333,89 @@ Node.js (LTS)    OpenJS.NodeJS.LTS  24.17.0 winget
         assert!(!npm_dir.exists());
         assert!(!roaming_cache.exists());
         assert!(!local_cache.exists());
+    }
+
+    #[test]
+    fn test_save_dsh_api_key_validation_redaction_and_persistence() {
+        let _lock = TEST_OVERRIDE_LOCK.lock().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state_file = temp_dir.path().join("cli_tools_state.json");
+        set_state_file_override(Some(state_file.clone()));
+        struct CleanupGuard;
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                set_state_file_override(None);
+            }
+        }
+        let _guard = CleanupGuard;
+
+        // 1. Reject reserved/system env var names without mutating state or calling callbacks
+        for blocked in ["PATH", "path", "COMSPEC", "SystemRoot", "TEMP", "USERPROFILE", "CODEX_HOME", "HTTP_PROXY"] {
+            let called = std::sync::atomic::AtomicBool::new(false);
+            let err = save_dsh_api_key_with(
+                blocked,
+                "sk-secret-123456",
+                |_, _| {
+                    called.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_, _| {
+                    called.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("reserved"));
+            assert!(!called.load(Ordering::SeqCst));
+            assert!(!state_file.exists());
+        }
+
+        // 2. Reject invalid syntax or empty key
+        assert!(validate_dsh_api_key_env_name("").is_err());
+        assert!(validate_dsh_api_key_env_name("123_BAD").is_err());
+        assert!(validate_dsh_api_key_env_name("BAD-NAME").is_err());
+        assert!(save_dsh_api_key_with("DEEPSEEK_API_KEY", "   ", |_, _| Ok(()), |_, _| {}).is_err());
+
+        // 3. Valid save persists env var name in state, sets process env, and calls persist
+        let secret = "sk-test-secret-abcdef";
+        let persisted_pair = std::sync::Mutex::new(None::<(String, String)>);
+        let process_pair = std::sync::Mutex::new(None::<(String, String)>);
+        let ok_res = save_dsh_api_key_with(
+            "deepseek_api_key",
+            &format!("  {secret}  "),
+            |k, v| {
+                *persisted_pair.lock().unwrap() = Some((k.to_string(), v.to_string()));
+                Ok(())
+            },
+            |k, v| {
+                *process_pair.lock().unwrap() = Some((k.to_string(), v.to_string()));
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_res.env_var_name, "DEEPSEEK_API_KEY");
+        assert!(ok_res.persisted);
+        assert!(ok_res.warning.is_none());
+        assert_eq!(
+            persisted_pair.lock().unwrap().as_ref().unwrap(),
+            &("DEEPSEEK_API_KEY".to_string(), secret.to_string())
+        );
+        assert_eq!(
+            process_pair.lock().unwrap().as_ref().unwrap(),
+            &("DEEPSEEK_API_KEY".to_string(), secret.to_string())
+        );
+        assert_eq!(effective_dsh_api_key_env_var(), "DEEPSEEK_API_KEY");
+
+        // 4. Persistence failure must redact raw secret in warning
+        let fail_res = save_dsh_api_key_with(
+            "CUSTOM_DSH_KEY",
+            secret,
+            |_, _| Err(format!("registry write failed for value {secret}")),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fail_res.env_var_name, "CUSTOM_DSH_KEY");
+        assert!(!fail_res.persisted);
+        let warning = fail_res.warning.unwrap();
+        assert!(!warning.contains(secret));
+        assert!(warning.contains("[REDACTED_SECRET]"));
+        assert_eq!(effective_dsh_api_key_env_var(), "CUSTOM_DSH_KEY");
     }

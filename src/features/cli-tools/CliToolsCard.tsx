@@ -59,6 +59,15 @@ export default function CliToolsCard({
     display_name: string;
   } | null>(null);
 
+  const [dshEnvVarName, setDshEnvVarName] = useState("DEEPSEEK_API_KEY");
+  const [dshEnvVarDirty, setDshEnvVarDirty] = useState(false);
+  const [dshApiKeyInput, setDshApiKeyInput] = useState("");
+  const [savingDshApiKey, setSavingDshApiKey] = useState(false);
+  const [dshApiKeyFeedback, setDshApiKeyFeedback] = useState<{
+    type: "success" | "warning" | "error";
+    message: string;
+  } | null>(null);
+
   const fetchTools = useCallback(async (preserveError = false) => {
     if (hasNpmTools) {
       try {
@@ -78,6 +87,10 @@ export default function CliToolsCard({
       try {
         const auth = await client.getCliAuthStatus();
         setAuthStatus(auth ?? []);
+        const dshAuth = (auth ?? []).find((a) => a.name === "dsh");
+        if (dshAuth?.dsh_api_key_env_var && !dshEnvVarDirty) {
+          setDshEnvVarName(dshAuth.dsh_api_key_env_var);
+        }
       } catch {
         // ignore
       }
@@ -242,14 +255,20 @@ export default function CliToolsCard({
       try {
         setActionLoadingTool(name);
         setError(null);
-        const updatedAgy = await client.updateAntigravityCli();
+        const updatedAgy = is_update
+          ? await client.updateAntigravityCli()
+          : await client.installAntigravityCli();
         const agyStatusGen = updatedAgy?.status_generation ?? updatedAgy?.auth_generation ?? 0;
         agyMinGenRef.current = Math.max(agyMinGenRef.current, updatedAgy?.auth_generation ?? 0);
         agyMinStatusGenRef.current = Math.max(agyMinStatusGenRef.current, agyStatusGen);
         if (agyReqId === agyRequestSeqRef.current) {
           setAntigravityCliStatus(updatedAgy ?? null);
         }
-        setSuccessMessage(`${display_name} updated successfully`);
+        setSuccessMessage(
+          is_update
+            ? `${display_name} updated successfully`
+            : t("cliTools.antigravityInstallSuccess") || `${display_name} installed successfully`,
+        );
         setTimeout(() => setSuccessMessage(null), 3500);
       } catch (e: unknown) {
         setError(String(e));
@@ -327,6 +346,46 @@ export default function CliToolsCard({
     }
   };
 
+  const handleSaveDshApiKey = async () => {
+    if (!client.saveDshApiKey) return;
+    const trimmedKey = dshApiKeyInput.trim();
+    const trimmedEnv = dshEnvVarName.trim().toUpperCase();
+    if (!trimmedEnv || !trimmedKey) return;
+    try {
+      setSavingDshApiKey(true);
+      setDshApiKeyFeedback(null);
+      const res = await client.saveDshApiKey(trimmedEnv, trimmedKey);
+      setDshApiKeyInput("");
+      setDshEnvVarName(res.env_var_name);
+      setDshEnvVarDirty(false);
+      setDshApiTestResult(null);
+      try {
+        const refreshedAuth = await client.getCliAuthStatus(true);
+        setAuthStatus(refreshedAuth ?? []);
+      } catch {
+        // ignore
+      }
+      if (res.persisted) {
+        setDshApiKeyFeedback({
+          type: "success",
+          message: t("cliTools.dshApiKeySaved") || "API key saved",
+        });
+      } else {
+        setDshApiKeyFeedback({
+          type: "warning",
+          message: res.warning || t("cliTools.dshApiKeySavedSessionOnly") || "Saved for current session",
+        });
+      }
+    } catch (e: unknown) {
+      setDshApiKeyFeedback({
+        type: "error",
+        message: String(e),
+      });
+    } finally {
+      setSavingDshApiKey(false);
+    }
+  };
+
   return (
     <div className="settings-tile" data-testid="cli-tools-card">
       <div
@@ -401,7 +460,7 @@ export default function CliToolsCard({
             const isBusy = actionLoadingTool === tool.name || launchingAuth === tool.name;
             const isDisabled = isBusy || actionLoadingTool !== null || loading || checkingUpdates || !!tool.prerequisite_error || !!tool.outcome_unknown;
             const auth = authStatus.find((a) => a.name === tool.name);
-            const toolStatus = tool.status ?? (tool.outcome_unknown ? "unknown" : tool.execution_error ? "execution_error" : tool.installed ? "installed" : "not_installed");
+            const toolStatus = tool.outcome_unknown ? "unknown" : (tool.status ?? (tool.execution_error ? "execution_error" : tool.installed ? "installed" : "not_installed"));
 
             return (
               <div
@@ -521,6 +580,12 @@ export default function CliToolsCard({
                   )}
                 </div>
 
+                {tool.name === "dsh" && actionLoadingTool === "dsh" && (
+                  <div role="status" data-testid="dsh-operation-progress" style={{ fontSize: 12, color: "#57606a" }}>
+                    <span aria-hidden="true">⏳ </span>{t("cliTools.dshOperationInProgress")}
+                  </div>
+                )}
+
                 {/* Auth status block */}
                 {auth && tool.name !== "dsh" && (
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
@@ -588,7 +653,9 @@ export default function CliToolsCard({
                   </div>
                 )}
                 {tool.name === "dsh" && (() => {
-                  const readiness = !tool.installed
+                  const readiness = tool.outcome_unknown || toolStatus === "unknown"
+                    ? { label: t("cliTools.dshReadinessUnknown"), bg: "#fff8c5", fg: "#9a6700", border: "#d4a72c", state: "unknown" }
+                    : !tool.installed
                     ? { label: t("cliTools.dshReadinessNotInstalled"), bg: "#f6f8fa", fg: "#57606a", border: "#d0d7de", state: "not_installed" }
                     : auth?.dsh_api_key_status !== "configured"
                     ? { label: t("cliTools.dshReadinessNeedsApiKey"), bg: "#fff8c5", fg: "#9a6700", border: "#d4a72c", state: "needs_api_key" }
@@ -680,6 +747,121 @@ export default function CliToolsCard({
                           }${dshApiTestResult.http_status ? ` (HTTP ${dshApiTestResult.http_status})` : ""}`
                         : t("cliTools.dshApiNotTested")}
                     </div>
+                    {client.saveDshApiKey && (
+                      <div
+                        data-testid="dsh-api-key-form"
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                          marginTop: 6,
+                          padding: "8px 10px",
+                          background: "#f6f8fa",
+                          border: "1px solid #d0d7de",
+                          borderRadius: 6,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <label
+                            htmlFor="dsh-api-key-env-input"
+                            style={{ fontSize: 11, fontWeight: 600, color: "#1f2937", minWidth: 80 }}
+                          >
+                            {t("cliTools.dshApiKeyEnvVarLabel")}
+                          </label>
+                          <input
+                            id="dsh-api-key-env-input"
+                            type="text"
+                            data-testid="dsh-api-key-env-input"
+                            aria-label={t("cliTools.dshApiKeyEnvVarLabel")}
+                            value={dshEnvVarName}
+                            onChange={(e) => {
+                              setDshEnvVarName(e.target.value.toUpperCase());
+                              setDshEnvVarDirty(true);
+                              setDshApiKeyFeedback(null);
+                            }}
+                            placeholder="DEEPSEEK_API_KEY"
+                            spellCheck={false}
+                            disabled={savingDshApiKey}
+                            style={{
+                              width: 240,
+                              padding: "4px 8px",
+                              fontSize: 11,
+                              fontFamily: "var(--font-mono, monospace)",
+                              background: "#fff",
+                              color: "#1f2937",
+                              border: "1px solid #d0d7de",
+                              borderRadius: 4,
+                              outline: "none",
+                            }}
+                          />
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <label
+                            htmlFor="dsh-api-key-input"
+                            style={{ fontSize: 11, fontWeight: 600, color: "#1f2937", minWidth: 80 }}
+                          >
+                            {t("cliTools.dshApiKeyInputLabel")}
+                          </label>
+                          <input
+                            id="dsh-api-key-input"
+                            type="password"
+                            data-testid="dsh-api-key-input"
+                            aria-label={t("cliTools.dshApiKeyInputLabel")}
+                            value={dshApiKeyInput}
+                            onChange={(e) => {
+                              setDshApiKeyInput(e.target.value);
+                              setDshApiKeyFeedback(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSaveDshApiKey();
+                              }
+                            }}
+                            placeholder="sk-..."
+                            spellCheck={false}
+                            disabled={savingDshApiKey}
+                            style={{
+                              width: 240,
+                              padding: "4px 8px",
+                              fontSize: 11,
+                              fontFamily: "var(--font-mono, monospace)",
+                              background: "#fff",
+                              color: "#1f2937",
+                              border: "1px solid #d0d7de",
+                              borderRadius: 4,
+                              outline: "none",
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            data-testid="btn-save-dsh-api-key"
+                            style={{ fontSize: 11, padding: "4px 10px" }}
+                            onClick={() => void handleSaveDshApiKey()}
+                            disabled={savingDshApiKey || !dshApiKeyInput.trim() || !dshEnvVarName.trim()}
+                          >
+                            {savingDshApiKey ? "..." : t("cliTools.dshApiKeySaveBtn")}
+                          </button>
+                        </div>
+                        {dshApiKeyFeedback && (
+                          <div
+                            data-testid="dsh-api-key-feedback"
+                            style={{
+                              fontSize: 11,
+                              color:
+                                dshApiKeyFeedback.type === "error"
+                                  ? "#cf222e"
+                                  : dshApiKeyFeedback.type === "warning"
+                                  ? "#9a6700"
+                                  : "#1a7f37",
+                            }}
+                          >
+                            {dshApiKeyFeedback.message}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
                 {auth?.message && (
@@ -979,6 +1161,13 @@ export default function CliToolsCard({
                   style={{ fontSize: 11, color: "#57606a", fontFamily: "monospace", wordBreak: "break-all" }}
                   data-testid="antigravity-cli-path"
                 >
+                  {antigravityCliStatus.path_source && (
+                    <div style={{ fontFamily: "inherit", marginBottom: 2 }}>
+                      {t(antigravityCliStatus.path_source === "default"
+                        ? "cliTools.antigravityPathDefault"
+                        : "cliTools.antigravityPathEnvironment")}
+                    </div>
+                  )}
                   {antigravityCliStatus.path}
                 </div>
               )}
@@ -993,7 +1182,33 @@ export default function CliToolsCard({
               )}
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    {antigravityCliStatus.installed && antigravityCliStatus.update_available ? (
+                    {!antigravityCliStatus.installed && antigravityCliStatus.install_supported ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ fontSize: 11, padding: "4px 10px" }}
+                        data-testid="btn-install-antigravity_cli"
+                        onClick={() =>
+                          setConfirmTool({
+                            name: "antigravity_cli",
+                            display_name: "Antigravity CLI",
+                            package_name: "agy",
+                            is_preview: false,
+                            is_update: false,
+                            latest_version: null,
+                            check_id: null,
+                          })
+                        }
+                        disabled={
+                          loading ||
+                          checkingUpdates ||
+                          actionLoadingTool !== null ||
+                          Boolean(antigravityCliStatus.outcome_unknown)
+                        }
+                      >
+                        {actionLoadingTool === "antigravity_cli" ? "..." : t("antigravity.cliToolInstallBtn")}
+                      </button>
+                    ) : antigravityCliStatus.installed && antigravityCliStatus.update_available ? (
                       <button
                         type="button"
                         className="btn btn-primary"
@@ -1059,21 +1274,27 @@ export default function CliToolsCard({
             }}
           >
             <h4 style={{ margin: "0 0 10px 0", fontSize: 15, fontWeight: 700, color: "#24292f" }}>
-              {confirmTool.is_update
-                ? t("antigravity.cliToolUpdateConfirmTitle") || `Update ${confirmTool.display_name}`
-                : t("antigravity.cliToolInstallConfirmTitle") || `Install ${confirmTool.display_name}`}
+              {confirmTool.name === "antigravity_cli" && !confirmTool.is_update
+                ? t("cliTools.antigravityInstallConfirmTitle") || "Install Antigravity CLI"
+                : confirmTool.is_update
+                  ? t("antigravity.cliToolUpdateConfirmTitle") || `Update ${confirmTool.display_name}`
+                  : t("antigravity.cliToolInstallConfirmTitle") || `Install ${confirmTool.display_name}`}
             </h4>
             <p style={{ margin: "0 0 12px 0", fontSize: 13, color: "#57606a", lineHeight: 1.5 }}>
-              {confirmTool.is_update
-                ? t("antigravity.cliToolUpdateConfirm")
-                : t("antigravity.cliToolInstallConfirm")}
+              {confirmTool.name === "antigravity_cli" && !confirmTool.is_update
+                ? t("cliTools.antigravityInstallConfirm") || "Run the official Antigravity CLI installer from antigravity.google."
+                : confirmTool.is_update
+                  ? t("antigravity.cliToolUpdateConfirm")
+                  : t("antigravity.cliToolInstallConfirm")}
             </p>
+            {!(confirmTool.name === "antigravity_cli" && !confirmTool.is_update) && (
             <div style={{ marginBottom: 14, fontSize: 12, color: "#24292f" }}>
               <strong>Package:</strong>{" "}
               <code>
                 {confirmTool.package_name}@{confirmTool.latest_version ?? "latest"}
               </code>
             </div>
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
               <button
                 type="button"

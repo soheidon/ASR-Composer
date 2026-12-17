@@ -185,6 +185,8 @@ pub struct CliAuthInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_api_key_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_api_key_env_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_account_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_api_connection_status: Option<String>,
@@ -294,8 +296,18 @@ pub struct CodexAccountInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DshApiKeySaveResult {
+    pub env_var_name: String,
+    pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CliToolsState {
     pub outcome_unknown: Option<CliToolOutcomeUnknown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_api_key_env_var: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

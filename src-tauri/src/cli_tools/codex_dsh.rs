@@ -1066,6 +1066,32 @@ pub(super) fn record_timeout_outcome_unknown(state: CliToolsState, tool_name: &s
     invalidate_cli_tools_cache();
 }
 
+pub(super) fn cli_operation_timeout(tool_name: &str) -> Duration {
+    if tool_name == "dsh" {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
+pub(super) fn format_cli_timeout_message(
+    action: &str,
+    tool_name: &str,
+    timeout: Duration,
+    npm_logs_dir: Option<&Path>,
+) -> String {
+    let seconds = timeout.as_secs();
+    match npm_logs_dir {
+        Some(path) => format!(
+            "{action} of '{tool_name}' timed out after {seconds} seconds. Outcome unknown. npm debug logs may be available in: {}",
+            path.display()
+        ),
+        None => format!(
+            "{action} of '{tool_name}' timed out after {seconds} seconds. Outcome unknown. npm debug log location is unavailable."
+        ),
+    }
+}
+
 pub async fn run_cli_install(tool_name: &str) -> Result<CliToolInfo, String> {
     let _lock = CLI_MUTEX.lock().await;
 
@@ -1111,6 +1137,12 @@ pub async fn run_cli_install(tool_name: &str) -> Result<CliToolInfo, String> {
     let install_target = format!("{pkg}@latest");
 
     let env_allowlist = get_npm_env_allowlist();
+    let timeout = cli_operation_timeout(tool_name);
+    let npm_logs_dir = if tool_name == "dsh" {
+        query_npm_cache_logs_dir(&npm_path).await
+    } else {
+        None
+    };
 
     let runner = ProcessRunner::new();
     let res = runner
@@ -1119,7 +1151,7 @@ pub async fn run_cli_install(tool_name: &str) -> Result<CliToolInfo, String> {
             &["install".to_string(), "-g".to_string(), install_target],
             None,
             None,
-            Duration::from_secs(120),
+            timeout,
             None,
             &env_allowlist,
         )
@@ -1133,15 +1165,14 @@ pub async fn run_cli_install(tool_name: &str) -> Result<CliToolInfo, String> {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
 
-                record_timeout_outcome_unknown(
-                    state,
+                let timeout_message = format_cli_timeout_message(
+                    "Installation",
                     tool_name,
-                    "Installation process timed out after 120 seconds",
+                    timeout,
+                    npm_logs_dir.as_deref(),
                 );
-
-                return Err(format!(
-                    "Installation of '{tool_name}' timed out after 120 seconds. Outcome unknown."
-                ));
+                record_timeout_outcome_unknown(state, tool_name, &timeout_message);
+                return Err(timeout_message);
             }
 
             if proc_res.exit_code != Some(0) {
@@ -1297,6 +1328,12 @@ pub async fn run_cli_update(tool_name: &str, check_id: &str) -> Result<CliToolIn
     let install_target = format!("{pkg}@{exact_version}");
 
     let env_allowlist = get_npm_env_allowlist();
+    let timeout = cli_operation_timeout(tool_name);
+    let npm_logs_dir = if tool_name == "dsh" {
+        query_npm_cache_logs_dir(&npm_path).await
+    } else {
+        None
+    };
 
     let runner = ProcessRunner::new();
     let res = runner
@@ -1305,7 +1342,7 @@ pub async fn run_cli_update(tool_name: &str, check_id: &str) -> Result<CliToolIn
             &["install".to_string(), "-g".to_string(), install_target],
             None,
             None,
-            Duration::from_secs(120),
+            timeout,
             None,
             &env_allowlist,
         )
@@ -1319,15 +1356,10 @@ pub async fn run_cli_update(tool_name: &str, check_id: &str) -> Result<CliToolIn
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
 
-                record_timeout_outcome_unknown(
-                    state,
-                    tool_name,
-                    "Update process timed out after 120 seconds",
-                );
-
-                return Err(format!(
-                    "Update of '{tool_name}' timed out after 120 seconds. Outcome unknown."
-                ));
+                let timeout_message =
+                    format_cli_timeout_message("Update", tool_name, timeout, npm_logs_dir.as_deref());
+                record_timeout_outcome_unknown(state, tool_name, &timeout_message);
+                return Err(timeout_message);
             }
 
             if proc_res.exit_code != Some(0) {
@@ -1904,6 +1936,7 @@ pub async fn get_cli_auth_status_uncached() -> Result<Vec<CliAuthInfo>, String> 
                     codex_home: effective_codex_home.clone(),
                     last_checked_at: Some(now.clone()),
                     dsh_api_key_status: None,
+                    dsh_api_key_env_var: None,
                     dsh_account_status: None,
                     dsh_api_connection_status: None,
                     dsh_web_status: None,
@@ -1923,6 +1956,7 @@ pub async fn get_cli_auth_status_uncached() -> Result<Vec<CliAuthInfo>, String> 
                 codex_home: effective_codex_home.clone(),
                 last_checked_at: Some(now.clone()),
                 dsh_api_key_status: None,
+                dsh_api_key_env_var: None,
                 dsh_account_status: None,
                 dsh_api_connection_status: None,
                 dsh_web_status: None,
@@ -1943,6 +1977,7 @@ pub async fn get_cli_auth_status_uncached() -> Result<Vec<CliAuthInfo>, String> 
             codex_home: effective_codex_home.clone(),
             last_checked_at: Some(now.clone()),
             dsh_api_key_status: None,
+            dsh_api_key_env_var: None,
             dsh_account_status: None,
             dsh_api_connection_status: None,
             dsh_web_status: None,
@@ -1958,7 +1993,8 @@ pub async fn get_cli_auth_status_uncached() -> Result<Vec<CliAuthInfo>, String> 
     let dsh_path = resolve_cli_path("dsh");
     let dsh_installed = dsh_path.is_some();
     let dsh_full = read_dsh_auth_status_full(&dsh_auth_status_path());
-    let gateway_api_key_configured = super::host::resolve_api_key_env_var("DEEPSEEK_API_KEY").is_some();
+    let dsh_env_var = effective_dsh_api_key_env_var();
+    let gateway_api_key_configured = super::host::resolve_api_key_env_var(&dsh_env_var).is_some();
     results.push(CliAuthInfo {
         name: "dsh".to_string(),
         status: "unknown".to_string(),
@@ -1976,6 +2012,7 @@ pub async fn get_cli_auth_status_uncached() -> Result<Vec<CliAuthInfo>, String> 
             }
             .to_string(),
         ),
+        dsh_api_key_env_var: Some(dsh_env_var),
         dsh_account_status: Some(dsh_full.account_status),
         dsh_api_connection_status: Some(dsh_full.api_connection_status),
         dsh_web_status: Some(dsh_full.web_status),
@@ -1999,8 +2036,207 @@ pub(super) fn redact_dsh_api_secret(text: &str, api_key: Option<&str>) -> String
     sanitized
 }
 
+pub const DEFAULT_DSH_API_KEY_ENV_VAR: &str = "DEEPSEEK_API_KEY";
+
+const BLOCKED_DSH_ENV_VAR_NAMES: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMDATA",
+    "PUBLIC",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "OS",
+    "PSMODULEPATH",
+    "CODEX_HOME",
+    "NODE_OPTIONS",
+    "NPM_CONFIG_PREFIX",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+];
+
+pub fn validate_dsh_api_key_env_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Environment variable name cannot be empty.".to_string());
+    }
+    let normalized = trimmed.to_ascii_uppercase();
+    let valid_chars = normalized
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    let valid_first = normalized
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_');
+    if !valid_chars || !valid_first {
+        return Err(
+            "Environment variable name must start with an uppercase letter or '_' and contain only A-Z, 0-9, or '_'."
+                .to_string(),
+        );
+    }
+    if BLOCKED_DSH_ENV_VAR_NAMES.contains(&normalized.as_str()) {
+        return Err(format!(
+            "Environment variable name '{normalized}' is reserved and cannot be overwritten."
+        ));
+    }
+    Ok(normalized)
+}
+
+pub fn effective_dsh_api_key_env_var() -> String {
+    read_cli_tools_state()
+        .dsh_api_key_env_var
+        .as_deref()
+        .and_then(|name| validate_dsh_api_key_env_name(name).ok())
+        .unwrap_or_else(|| DEFAULT_DSH_API_KEY_ENV_VAR.to_string())
+}
+
+#[cfg(windows)]
+fn persist_windows_user_env_var(name: &str, value: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut hkey = std::ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_rc != ERROR_SUCCESS {
+        return Err(format!("Failed to open HKCU\\Environment (Win32 error {open_rc})."));
+    }
+
+    let byte_len = u32::try_from(value_wide.len() * std::mem::size_of::<u16>())
+        .map_err(|_| "API key value exceeds maximum registry size.".to_string())?;
+    let set_rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_wide.as_ptr(),
+            0,
+            REG_SZ,
+            value_wide.as_ptr() as *const u8,
+            byte_len,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if set_rc != ERROR_SUCCESS {
+        return Err(format!("Failed to write registry value (Win32 error {set_rc})."));
+    }
+
+    let env_param: Vec<u16> = "Environment\0".encode_utf16().collect();
+    unsafe {
+        let mut _result: usize = 0;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_param.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut _result,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn persist_windows_user_env_var(_name: &str, _value: &str) -> Result<(), String> {
+    Err("Persistent user environment variable storage is supported only on Windows.".to_string())
+}
+
+pub fn save_dsh_api_key_with<FPersist, FSetEnv>(
+    env_var_name: &str,
+    api_key: &str,
+    persist: FPersist,
+    set_process_env: FSetEnv,
+) -> Result<DshApiKeySaveResult, String>
+where
+    FPersist: FnOnce(&str, &str) -> Result<(), String>,
+    FSetEnv: FnOnce(&str, &str),
+{
+    let validated_env = validate_dsh_api_key_env_name(env_var_name)?;
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() {
+        return Err("API key cannot be empty.".to_string());
+    }
+
+    let mut state = read_cli_tools_state();
+    state.dsh_api_key_env_var = Some(validated_env.clone());
+    write_cli_tools_state(&state).map_err(|e| {
+        redact_dsh_api_secret(&format!("Failed to save CLI tools state: {e}"), Some(trimmed_key))
+    })?;
+
+    set_process_env(&validated_env, trimmed_key);
+
+    let (persisted, warning) = match persist(&validated_env, trimmed_key) {
+        Ok(()) => (true, None),
+        Err(e) => (
+            false,
+            Some(redact_dsh_api_secret(&e, Some(trimmed_key))),
+        ),
+    };
+
+    invalidate_auth_caches();
+
+    Ok(DshApiKeySaveResult {
+        env_var_name: validated_env,
+        persisted,
+        warning,
+    })
+}
+
+pub async fn save_dsh_api_key(
+    env_var_name: String,
+    api_key: String,
+) -> Result<DshApiKeySaveResult, String> {
+    save_dsh_api_key_with(
+        &env_var_name,
+        &api_key,
+        persist_windows_user_env_var,
+        |name, val| {
+            std::env::set_var(name, val);
+        },
+    )
+}
+
 pub async fn test_dsh_api_connection() -> DshApiConnectionTestResult {
-    let api_key = super::host::resolve_api_key_env_var("DEEPSEEK_API_KEY");
+    let env_var = effective_dsh_api_key_env_var();
+    let api_key = super::host::resolve_api_key_env_var(&env_var);
     test_dsh_api_connection_with_base_url("https://api.deepseek.com", api_key.as_deref()).await
 }
 
@@ -2014,7 +2250,7 @@ pub async fn test_dsh_api_connection_with_base_url(
             status: "not_configured".to_string(),
             http_status: None,
             checked_at,
-            message: "DEEPSEEK_API_KEY is not configured in API Settings (補正LLM用API連携).".to_string(),
+            message: "DEEPSEEK_API_KEY is not configured.".to_string(),
         };
     };
 
@@ -2113,7 +2349,7 @@ pub fn launch_cli_auth_with_resource_dir(
         "dsh" | "deepseek" => ("dsh", vec!["web"]),
         "antigravity_cli" => {
             let is_dev = true;
-            let exe_path = default_antigravity_cli_exe_path();
+            let exe_path = resolve_antigravity_cli_exe_path();
             return launch_antigravity_cli_auth_with_channel(exe_path.as_deref(), is_dev, None);
         }
         _ => return Err(format!("Unsupported tool for auth launch: {tool_name}")),
@@ -2145,7 +2381,8 @@ pub fn launch_cli_auth_with_resource_dir(
             if let Some(koffi_path) = resolve_koffi_module_path(resource_dir) {
                 command.arg(koffi_path);
             }
-            if let Some(api_key) = super::host::resolve_api_key_env_var("DEEPSEEK_API_KEY") {
+            let dsh_env_var = effective_dsh_api_key_env_var();
+            if let Some(api_key) = super::host::resolve_api_key_env_var(&dsh_env_var) {
                 command.env("DEEPSEEK_API_KEY", api_key);
             }
             command

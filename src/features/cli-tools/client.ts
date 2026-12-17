@@ -4,6 +4,7 @@ import type {
   CliAuthInfo,
   CliToolInfo,
   DshApiConnectionTestResult,
+  DshApiKeySaveResult,
   NodePrerequisiteStatus,
   NodeNpmUninstallOptions,
   NodeNpmUninstallResult,
@@ -35,9 +36,11 @@ export interface CliToolsClient {
   recoverCliToolState(name: string): Promise<CliToolInfo>;
   launchCliAuth(toolName: string): Promise<void>;
   testDshApiConnection(): Promise<DshApiConnectionTestResult>;
+  saveDshApiKey?(envVarName: string, apiKey: string): Promise<DshApiKeySaveResult>;
 
   getAntigravityCliStatus(refresh: boolean): Promise<AntigravityCliPreflightStatus>;
   checkAntigravityCliLatestVersion(): Promise<AntigravityCliPreflightStatus>;
+  installAntigravityCli(): Promise<AntigravityCliPreflightStatus>;
   updateAntigravityCli(): Promise<AntigravityCliPreflightStatus>;
 }
 
@@ -64,10 +67,14 @@ export const tauriCliToolsClient: CliToolsClient = {
   recoverCliToolState: (name) => invoke<CliToolInfo>("recover_cli_tool_state", { name }),
   launchCliAuth: (toolName) => invoke<void>("launch_cli_auth", { toolName }),
   testDshApiConnection: () => invoke<DshApiConnectionTestResult>("test_dsh_api_connection"),
+  saveDshApiKey: (envVarName, apiKey) =>
+    invoke<DshApiKeySaveResult>("save_dsh_api_key", { envVarName, apiKey }),
 
   getAntigravityCliStatus: (refresh) =>
     invoke<AntigravityCliPreflightStatus>("get_antigravity_cli_status", { refresh }),
   checkAntigravityCliLatestVersion: () =>
     invoke<AntigravityCliPreflightStatus>("check_antigravity_cli_latest_version"),
+  installAntigravityCli: () =>
+    invoke<AntigravityCliPreflightStatus>("install_antigravity_cli"),
   updateAntigravityCli: () => invoke<AntigravityCliPreflightStatus>("update_antigravity_cli"),
 };

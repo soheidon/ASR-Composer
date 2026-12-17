@@ -6794,9 +6794,11 @@ pub fn run() {
             launch_cli_auth,
             open_dsh_web_ui,
             test_dsh_api_connection,
+            save_dsh_api_key,
             get_antigravity_cli_status,
             check_antigravity_cli_latest_version,
             update_antigravity_cli,
+            install_antigravity_cli,
             get_audio_duration_secs
         ])
         .build(tauri::generate_context!())
@@ -6917,6 +6919,14 @@ async fn test_dsh_api_connection() -> Result<cli_tools::DshApiConnectionTestResu
 }
 
 #[tauri::command]
+async fn save_dsh_api_key(
+    env_var_name: String,
+    api_key: String,
+) -> Result<cli_tools::DshApiKeySaveResult, String> {
+    cli_tools::save_dsh_api_key(env_var_name, api_key).await
+}
+
+#[tauri::command]
 async fn get_antigravity_cli_status(
     refresh: Option<bool>,
 ) -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
@@ -6932,6 +6942,12 @@ async fn check_antigravity_cli_latest_version(
 #[tauri::command]
 async fn update_antigravity_cli() -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
     cli_tools::update_antigravity_cli().await
+}
+
+#[tauri::command]
+async fn install_antigravity_cli(
+) -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
+    cli_tools::install_antigravity_cli().await
 }
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
