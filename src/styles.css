@@ -4291,3 +4291,16 @@ html, body {
 
 
 
+[data-testid="cli-tools-settings-panel"] .btn-primary {
+  min-width: 0;
+  min-height: 0;
+  width: auto;
+  height: auto;
+  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  box-shadow: none;
+  line-height: 1.2;
+}

@@ -7567,6 +7567,20 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(css).toMatch(/\.btn-primary:disabled\s*\{[^}]*opacity:\s*0\.55;[^}]*cursor:\s*not-allowed;/s);
   });
 
+  it("scopes .btn-primary inside cli-tools-settings-panel to compact sizing after global .btn-primary", () => {
+    const fs = (
+      globalThis as unknown as {
+        process: { getBuiltinModule: (name: string) => { readFileSync: (path: string, enc: string) => string } };
+      }
+    ).process.getBuiltinModule("node:fs");
+    const css = fs.readFileSync("src/styles.css", "utf8");
+    const globalIdx = css.indexOf(".btn-primary {");
+    const scopedIdx = css.indexOf('[data-testid="cli-tools-settings-panel"] .btn-primary');
+    expect(globalIdx).toBeGreaterThan(-1);
+    expect(scopedIdx).toBeGreaterThan(globalIdx);
+    expect(css).toMatch(/\[data-testid="cli-tools-settings-panel"\]\s+\.btn-primary\s*\{[^}]*min-width:\s*0;[^}]*min-height:\s*0;[^}]*padding:\s*4px\s+10px;/s);
+  });
+
   it("logs context usage and updates saved output files (.txt & .asrc.json) after 1-engine auto-correction, preserving speaker labels and handling failures/retries", async () => {
     const {
       runAsrAutoCorrection,
