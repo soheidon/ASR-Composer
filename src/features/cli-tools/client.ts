@@ -5,6 +5,8 @@ import type {
   CliToolInfo,
   DshApiConnectionTestResult,
   NodePrerequisiteStatus,
+  NodeNpmUninstallOptions,
+  NodeNpmUninstallResult,
   NodeWingetAction,
   NodeWingetActionResult,
   NodeWingetUpdateInfo,
@@ -21,6 +23,7 @@ export interface CliToolsClient {
   openNodeDownloadPage(): Promise<void>;
   checkNodeWingetStatus(): Promise<NodeWingetUpdateInfo>;
   runNodeWingetAction(action: NodeWingetAction, packageId: string): Promise<NodeWingetActionResult>;
+  runNodeNpmUninstall(options: NodeNpmUninstallOptions): Promise<NodeNpmUninstallResult>;
   checkNpmLatestStatus(): Promise<NpmUpdateInfo>;
   runNpmLatestUpgrade(): Promise<NpmUpgradeResult>;
 
@@ -45,6 +48,8 @@ export const tauriCliToolsClient: CliToolsClient = {
   checkNodeWingetStatus: () => invoke<NodeWingetUpdateInfo>("check_node_winget_status"),
   runNodeWingetAction: (action, packageId) =>
     invoke<NodeWingetActionResult>("run_node_winget_action", { action, packageId }),
+  runNodeNpmUninstall: (options) =>
+    invoke<NodeNpmUninstallResult>("run_node_npm_uninstall", { options }),
   checkNpmLatestStatus: () => invoke<NpmUpdateInfo>("check_npm_latest_status"),
   runNpmLatestUpgrade: () => invoke<NpmUpgradeResult>("run_npm_latest_upgrade"),
 

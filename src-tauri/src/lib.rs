@@ -6686,6 +6686,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -6779,6 +6780,8 @@ pub fn run() {
             open_node_download_page,
             check_node_winget_status,
             run_node_winget_action,
+            run_node_npm_uninstall,
+            restart_app_for_update,
             check_npm_latest_status,
             run_npm_latest_upgrade,
             get_cli_tools_status,
@@ -6834,6 +6837,18 @@ async fn run_node_winget_action(
     package_id: String,
 ) -> Result<cli_tools::NodeWingetActionResult, String> {
     cli_tools::run_node_winget_action(action, package_id).await
+}
+
+#[tauri::command]
+async fn run_node_npm_uninstall(
+    options: cli_tools::NodeNpmUninstallOptions,
+) -> Result<cli_tools::NodeNpmUninstallResult, String> {
+    cli_tools::run_node_npm_uninstall(options).await
+}
+
+#[tauri::command]
+fn restart_app_for_update(app_handle: tauri::AppHandle) {
+    app_handle.restart();
 }
 
 #[tauri::command]

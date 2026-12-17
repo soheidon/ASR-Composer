@@ -82,6 +82,34 @@ export interface NodeWingetActionResult {
   detail: string | null;
 }
 
+export interface NodeNpmUninstallOptions {
+  clean_global_npm: boolean;
+  clean_npm_cache_and_packages: boolean;
+}
+
+export type NodeNpmUninstallOutcome =
+  | "uninstalled"
+  | "not_installed"
+  | "cancelled"
+  | "elevation_required"
+  | "ambiguous_install"
+  | "unsupported_install"
+  | "busy"
+  | "failed"
+  | "outcome_unknown";
+
+export interface NodeNpmUninstallResult {
+  outcome: NodeNpmUninstallOutcome;
+  exit_code: number | null;
+  method: string;
+  before_node_version: string | null;
+  before_npm_version: string | null;
+  npm_cleaned: boolean;
+  restart_recommended: boolean;
+  prerequisites: NodePrerequisiteStatus;
+  detail: string | null;
+}
+
 export type NpmUpdateCheckStatus =
   | "up_to_date"
   | "update_available"

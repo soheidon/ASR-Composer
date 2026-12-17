@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.10.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release tag and version consistency
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+          REF_TAG: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:DISPATCH_TAG } else { $env:REF_TAG }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Invalid release tag '$tag'; expected vX.Y.Z"
+          }
+          $version = $Matches[1]
+          $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
+          $tauri = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $cargoRaw = Get-Content -LiteralPath 'src-tauri/Cargo.toml' -Raw
+          if ($cargoRaw -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Failed to read version from src-tauri/Cargo.toml'
+          }
+          $cargoVersion = $Matches[1]
+          if ($pkg.version -ne $version -or $tauri.version -ne $version -or $cargoVersion -ne $version) {
+            throw "Version mismatch for tag $tag: package.json=$($pkg.version), tauri.conf.json=$($tauri.version), Cargo.toml=$cargoVersion"
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Validate signing secrets
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY) -or [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            throw 'TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets must be configured.'
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build signed Tauri NSIS release
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build
+
+      - name: Stage release artifacts and generate latest.json
+        shell: pwsh
+        run: |
+          $v = $env:RELEASE_VERSION
+          $nsisDir = 'src-tauri/target/release/bundle/nsis'
+          $rawSetup = Join-Path $nsisDir "ASR Composer_${v}_x64-setup.exe"
+          $rawSig = "${rawSetup}.sig"
+          if (-not (Test-Path -LiteralPath $rawSetup) -or -not (Test-Path -LiteralPath $rawSig)) {
+            throw "Expected NSIS updater artifacts missing in $nsisDir"
+          }
+          New-Item -ItemType Directory -Force -Path 'release-staging' | Out-Null
+          $normSetup = "release-staging/ASR-Composer_${v}_x64-setup.exe"
+          $normSig = "${normSetup}.sig"
+          Copy-Item -LiteralPath $rawSetup -Destination $normSetup -Force
+          Copy-Item -LiteralPath $rawSig -Destination $normSig -Force
+          node scripts/generate-updater-manifest.mjs `
+            --version $v `
+            --installer $normSetup `
+            --sig $normSig `
+            --output release-staging/latest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_x64-setup.exe
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_x64-setup.exe.sig
+            release-staging/latest.json

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { tauriCliToolsClient, type CliToolsClient } from "./client";
 import { useCliToolsTranslation } from "./i18n";
 import type {
+  NodeNpmUninstallResult,
   NodePrerequisiteStatus,
   NodeWingetActionResult,
   NodeWingetUpdateInfo,
@@ -11,7 +12,7 @@ import type {
 
 const NODE_WINGET_PACKAGE_ID = "OpenJS.NodeJS.LTS";
 
-type UnifiedModalMode = "install" | "upgrade";
+type UnifiedModalMode = "install" | "upgrade" | "uninstall";
 
 export interface NodePrerequisitesCardProps {
   client?: CliToolsClient;
@@ -28,9 +29,12 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
   const [npmInfo, setNpmInfo] = useState<NpmUpdateInfo | null>(null);
 
   const [confirmMode, setConfirmMode] = useState<UnifiedModalMode | null>(null);
+  const [cleanGlobalNpm, setCleanGlobalNpm] = useState(true);
+  const [cleanNpmCacheAndPackages, setCleanNpmCacheAndPackages] = useState(false);
   const [runningOperation, setRunningOperation] = useState(false);
   const [nodeActionResult, setNodeActionResult] = useState<NodeWingetActionResult | null>(null);
   const [npmUpgradeResult, setNpmUpgradeResult] = useState<NpmUpgradeResult | null>(null);
+  const [uninstallResult, setUninstallResult] = useState<NodeNpmUninstallResult | null>(null);
   const [npmSkippedUntilRestart, setNpmSkippedUntilRestart] = useState(false);
   const operationInFlightRef = useRef(false);
 
@@ -61,6 +65,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
     setError(null);
     setNodeActionResult(null);
     setNpmUpgradeResult(null);
+    setUninstallResult(null);
     setNpmSkippedUntilRestart(false);
     try {
       const [nodeSettled, npmSettled] = await Promise.allSettled([
@@ -120,9 +125,35 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
     setError(null);
     setNodeActionResult(null);
     setNpmUpgradeResult(null);
+    setUninstallResult(null);
     setNpmSkippedUntilRestart(false);
 
     try {
+      if (mode === "uninstall") {
+        const res = await client.runNodeNpmUninstall({
+          clean_global_npm: cleanGlobalNpm || cleanNpmCacheAndPackages,
+          clean_npm_cache_and_packages: cleanNpmCacheAndPackages,
+        });
+        setUninstallResult(res);
+        if (res.prerequisites) {
+          setStatus(res.prerequisites);
+        }
+        if (res.outcome === "uninstalled") {
+          setNpmInfo(null);
+          if (!res.prerequisites?.node_installed) {
+            try {
+              const refreshedWinget = await client.checkNodeWingetStatus();
+              setWingetInfo(refreshedWinget);
+            } catch {
+              setWingetInfo(null);
+            }
+          } else {
+            setWingetInfo(null);
+          }
+        }
+        return;
+      }
+
       if (mode === "install") {
         const res = await client.runNodeWingetAction("install", NODE_WINGET_PACKAGE_ID);
         setNodeActionResult(res);
@@ -309,6 +340,65 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
       : `${t("cliTools.npmUpdateBtn")}${
           npmInfo?.latest_version ? ` (v${npmInfo.latest_version})` : ""
         }`;
+
+  const renderUninstallOutcomeBanner = () => {
+    if (!uninstallResult) return null;
+    const isSuccess = uninstallResult.outcome === "uninstalled";
+    const isWarning =
+      uninstallResult.outcome === "not_installed" ||
+      uninstallResult.outcome === "cancelled" ||
+      uninstallResult.outcome === "elevation_required" ||
+      uninstallResult.outcome === "ambiguous_install" ||
+      uninstallResult.outcome === "unsupported_install" ||
+      uninstallResult.outcome === "busy" ||
+      uninstallResult.outcome === "outcome_unknown";
+
+    const messageMap: Record<NodeNpmUninstallResult["outcome"], string> = {
+      uninstalled: t("cliTools.nodeNpmUninstallOutcomeUninstalled"),
+      not_installed: t("cliTools.nodeNpmUninstallOutcomeNotInstalled"),
+      cancelled: t("cliTools.nodeNpmUninstallOutcomeCancelled"),
+      elevation_required: t("cliTools.nodeNpmUninstallOutcomeElevationRequired"),
+      ambiguous_install: t("cliTools.nodeNpmUninstallOutcomeAmbiguous"),
+      unsupported_install: t("cliTools.nodeNpmUninstallOutcomeUnsupported"),
+      busy: t("cliTools.nodeNpmUninstallOutcomeBusy"),
+      failed: t("cliTools.nodeNpmUninstallOutcomeFailed"),
+      outcome_unknown: t("cliTools.nodeNpmUninstallOutcomeUnknown"),
+    };
+
+    return (
+      <div
+        data-testid="node-npm-uninstall-result"
+        data-outcome={uninstallResult.outcome}
+        style={{
+          margin: "0 0 10px 0",
+          padding: "8px 12px",
+          borderRadius: 6,
+          fontSize: 12,
+          background: isSuccess ? "#dafbe1" : isWarning ? "#fff8c5" : "#ffebe9",
+          border: `1px solid ${isSuccess ? "#aceebb" : isWarning ? "#d4a72c" : "#ff8182"}`,
+          color: isSuccess ? "#1a7f37" : isWarning ? "#9a6700" : "#cf222e",
+          display: "flex",
+          flexDirection: "column",
+          gap: 4,
+        }}
+      >
+        <div style={{ fontWeight: 600 }}>
+          {messageMap[uninstallResult.outcome]}
+          {isSuccess && uninstallResult.before_node_version && ` (v${uninstallResult.before_node_version})`}
+        </div>
+        {uninstallResult.detail && (
+          <div style={{ fontSize: 11, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+            {uninstallResult.detail}
+          </div>
+        )}
+        {uninstallResult.restart_recommended && (
+          <div data-testid="node-npm-uninstall-restart-banner" style={{ fontSize: 11, fontWeight: 600 }}>
+            ℹ {t("cliTools.nodeWingetRestartRecommendedBanner")}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderNodeOutcomeBanner = () => {
     if (!nodeActionResult) return null;
@@ -502,6 +592,22 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
               {t("cliTools.nodeWingetOpenOfficialSite")} ↗
             </button>
           )}
+          {(status?.node_installed || status?.npm_installed) && (
+            <button
+              type="button"
+              className="btn btn-danger-outline"
+              style={{ fontSize: 11, padding: "4px 10px" }}
+              onClick={() => {
+                setCleanGlobalNpm(true);
+                setCleanNpmCacheAndPackages(false);
+                setConfirmMode("uninstall");
+              }}
+              disabled={loading || checkingUpdates || runningOperation}
+              data-testid="btn-uninstall-node-npm"
+            >
+              {t("cliTools.nodeNpmUninstallBtn")}
+            </button>
+          )}
           <button
             type="button"
             className="btn"
@@ -564,6 +670,9 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
                 ? t("cliTools.nodeWingetUnmanaged")
                 : t("cliTools.nodeWingetCheckFailed")}
             </div>
+            {wingetInfo.status === "unmanaged_install" && (status?.node_installed || status?.npm_installed) && (
+              <div style={{ fontSize: 11 }}>{t("cliTools.nodeNpmUninstallUnmanagedHint")}</div>
+            )}
             {wingetInfo.error_detail && (
               <div style={{ fontSize: 11, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
                 {wingetInfo.error_detail}
@@ -574,6 +683,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
 
       {renderNodeOutcomeBanner()}
       {renderNpmOutcomeBanner()}
+      {renderUninstallOutcomeBanner()}
 
       {error && (
         <div
@@ -810,10 +920,61 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
             <h4 style={{ margin: 0, fontSize: 14, fontWeight: 700, color: "#1f2937" }}>
               {confirmMode === "install"
                 ? t("cliTools.nodeNpmConfirmTitleInstall")
+                : confirmMode === "uninstall"
+                ? t("cliTools.nodeNpmConfirmTitleUninstall")
                 : t("cliTools.nodeNpmConfirmTitleUpgrade")}
             </h4>
             <div style={{ fontSize: 12, color: "#24292f", display: "flex", flexDirection: "column", gap: 6 }}>
-              {(confirmMode === "install" || canUpgradeNode) && (
+              {confirmMode === "uninstall" && (
+                <>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <div>
+                      <strong>{t("cliTools.nodeStatus")}:</strong>{" "}
+                      {status?.node_installed && status.node_version
+                        ? `v${status.node_version}`
+                        : t("cliTools.nodeWingetConfirmNotInstalled")}
+                      {status?.node_path && (
+                        <span style={{ marginLeft: 6, fontFamily: "var(--font-mono)", fontSize: 10, color: "#57606a" }}>
+                          ({status.node_path})
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <strong>{t("cliTools.npmStatus")}:</strong>{" "}
+                      {status?.npm_installed && status.npm_version
+                        ? `v${status.npm_version}`
+                        : t("cliTools.nodeWingetConfirmNotInstalled")}
+                      {status?.npm_global_prefix && (
+                        <div style={{ fontFamily: "var(--font-mono)", fontSize: 10, color: "#57606a", wordBreak: "break-all" }}>
+                          Prefix: {status.npm_global_prefix}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                    <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 11, cursor: cleanNpmCacheAndPackages ? "default" : "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={cleanGlobalNpm || cleanNpmCacheAndPackages}
+                        disabled={cleanNpmCacheAndPackages}
+                        onChange={(e) => setCleanGlobalNpm(e.target.checked)}
+                        data-testid="checkbox-uninstall-clean-global-npm"
+                      />
+                      <span>{t("cliTools.nodeNpmUninstallCleanGlobalNpmOpt")}</span>
+                    </label>
+                    <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 11, cursor: "pointer", color: "#cf222e" }}>
+                      <input
+                        type="checkbox"
+                        checked={cleanNpmCacheAndPackages}
+                        onChange={(e) => setCleanNpmCacheAndPackages(e.target.checked)}
+                        data-testid="checkbox-uninstall-clean-cache"
+                      />
+                      <span>{t("cliTools.nodeNpmUninstallCleanCacheOpt")}</span>
+                    </label>
+                  </div>
+                </>
+              )}
+              {(confirmMode === "install" || (confirmMode === "upgrade" && canUpgradeNode)) && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                   <div>
                     <strong>{t("cliTools.nodeWingetConfirmTarget")}:</strong>{" "}
@@ -860,7 +1021,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
                 </div>
               )}
             </div>
-            {(confirmMode === "install" || canUpgradeNode) && (
+            {(confirmMode === "install" || confirmMode === "uninstall" || (confirmMode === "upgrade" && canUpgradeNode)) && (
               <div style={{ fontSize: 11, color: "#57606a", lineHeight: 1.5, display: "flex", flexDirection: "column", gap: 4 }}>
                 <div>• {t("cliTools.nodeWingetConfirmUacNotice")}</div>
                 <div>• {t("cliTools.nodeWingetConfirmRestartNotice")}</div>
@@ -878,12 +1039,14 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
               </button>
               <button
                 type="button"
-                className="btn btn-primary"
+                className={confirmMode === "uninstall" ? "btn btn-danger-outline" : "btn btn-primary"}
                 style={{ fontSize: 12, padding: "4px 12px" }}
                 onClick={handleConfirmOperation}
                 data-testid="btn-node-npm-confirm"
               >
-                {t("cliTools.nodeWingetConfirmProceed")}
+                {confirmMode === "uninstall"
+                  ? t("cliTools.nodeNpmUninstallProceed")
+                  : t("cliTools.nodeWingetConfirmProceed")}
               </button>
             </div>
           </div>

@@ -1,4 +1,5 @@
 import { open as openTauriDialog, save as saveTauriDialog, ask as askTauriDialog } from "@tauri-apps/plugin-dialog";
+import { createAppUpdaterController } from "./app-updater";
 import "./styles.css";
 import { appendAppLog, clearAppLog, getAppLogText, syncAppLogUi } from "./app-log";
 export { appendAppLog, clearAppLog, getAppLogText };
@@ -901,6 +902,9 @@ function getWorkspaceForPage(page: PageName): WorkspacePage {
   return "transcribe";
 }
 
+const appUpdater = createAppUpdaterController();
+let appUpdaterListenersBound = false;
+
 function renderHeader(activePage: PageName): string {
   const ws = getWorkspaceForPage(activePage);
   const transcribeActive = ws === "transcribe" ? "active" : "";
@@ -914,6 +918,9 @@ function renderHeader(activePage: PageName): string {
         <a class="nav-link ${editorActive}" href="#" data-page="editor"${editorActive ? ' aria-current="page"' : ""}>正本編集</a>
         <a class="nav-link ${settingsActive}" href="#" data-page="settings-general"${settingsActive ? ' aria-current="page"' : ""}>設定</a>
       </nav>
+      <div class="header-updater" data-testid="header-updater">
+        ${appUpdater.renderHtml()}
+      </div>
     </div>
     <div class="header-drag-area" id="headerDragArea" aria-hidden="true"></div>
     <div class="header-right">
@@ -3706,6 +3713,20 @@ function bindWindowControls() {
 // ---- Navigation ----
 
 function bindNavigation() {
+  if (!appUpdaterListenersBound) {
+    appUpdaterListenersBound = true;
+    const appRoot = document.getElementById("app");
+    appRoot?.addEventListener("click", (e) => {
+      appUpdater.handleClick(e.target as HTMLElement | null, appRoot);
+    });
+    window.addEventListener("beforeunload", () => {
+      void appUpdater.dispose();
+    });
+    window.addEventListener("pagehide", () => {
+      void appUpdater.dispose();
+    });
+  }
+
   document.querySelectorAll<HTMLElement>("[data-page]").forEach((link) => {
     link.addEventListener("click", (e) => {
       e.preventDefault();

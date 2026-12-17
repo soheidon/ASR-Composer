@@ -117,6 +117,40 @@ html, body {
   border: 1px solid var(--outline-variant);
 }
 
+.header-updater {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 10px;
+  -webkit-app-region: no-drag;
+}
+
+.header-check-update-btn,
+.header-update-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.header-update-status {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.header-update-status.is-current {
+  color: #1a7f37;
+}
+
+.header-update-status.is-installing {
+  color: var(--primary, #0969da);
+}
+
+.header-update-status.is-error {
+  color: #cf222e;
+}
+
 .nav-link {
   height: 32px;
   padding: 0 18px;

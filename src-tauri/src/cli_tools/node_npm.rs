@@ -503,6 +503,7 @@ pub fn open_node_download_page() -> Result<(), String> {
 // =============================================================================
 
 pub const NODE_WINGET_PACKAGE_ID: &str = "OpenJS.NodeJS.LTS";
+pub const NODE_WINGET_CURRENT_PACKAGE_ID: &str = "OpenJS.NodeJS";
 pub(super) const NODE_WINGET_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const NODE_WINGET_ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const NODE_WINGET_MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -510,6 +511,7 @@ pub(super) const NODE_WINGET_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 // Documented WinGet CLI HRESULT exit codes (kept distinct from MSI / Win32 codes)
 pub(super) const WINGET_EXIT_UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002Bu32 as i32; // -1978335189
 pub(super) const WINGET_EXIT_INSTALL_ALREADY_INSTALLED: i32 = 0x8A15_000Eu32 as i32; // -1978335218
+pub(super) const WINGET_EXIT_NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014u32 as i32; // -1978335212
 pub(super) const WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL: i32 = 0x8A15_0011u32 as i32;
 pub(super) const WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH: i32 = 0x8A15_0012u32 as i32;
 pub(super) const WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH: i32 = 0x8A15_0013u32 as i32;
@@ -521,6 +523,7 @@ pub(super) const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 pub(super) const MSI_EXIT_SUCCESS: i32 = 0;
 pub(super) const MSI_EXIT_USER_CANCELLED: i32 = 1602;
 pub(super) const MSI_EXIT_ANOTHER_INSTALL_IN_PROGRESS: i32 = 1618;
+pub(super) const MSI_EXIT_USER_ELEVATION_REQUIRED: i32 = 1925;
 pub(super) const MSI_EXIT_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
 pub(super) const WIN32_EXIT_ELEVATION_REQUIRED: i32 = 740;
 pub(super) const WIN32_EXIT_CANCELLED: i32 = 1223;
@@ -1844,6 +1847,1234 @@ pub async fn run_npm_latest_upgrade() -> NpmUpgradeResult {
         |npm_path, args, timeout| async move {
             run_npm_allowlisted_command(&npm_path, &args, timeout).await
         },
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Node.js & npm Uninstall (WinGet + strict Registry MSI + safe AppData npm cleanup)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeNpmUninstallOptions {
+    pub clean_global_npm: bool,
+    pub clean_npm_cache_and_packages: bool,
+}
+
+impl Default for NodeNpmUninstallOptions {
+    fn default() -> Self {
+        Self {
+            clean_global_npm: true,
+            clean_npm_cache_and_packages: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeNpmUninstallOutcome {
+    Uninstalled,
+    NotInstalled,
+    Cancelled,
+    ElevationRequired,
+    AmbiguousInstall,
+    UnsupportedInstall,
+    Busy,
+    Failed,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeNpmUninstallResult {
+    pub outcome: NodeNpmUninstallOutcome,
+    pub exit_code: Option<i32>,
+    pub method: String,
+    pub before_node_version: Option<String>,
+    pub before_npm_version: Option<String>,
+    pub npm_cleaned: bool,
+    pub restart_recommended: bool,
+    pub prerequisites: NodePrerequisiteStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsiUninstallRegistryEntry {
+    pub subkey_name: String,
+    pub display_name: Option<String>,
+    pub publisher: Option<String>,
+    pub windows_installer: Option<u32>,
+    pub uninstall_string: Option<String>,
+    pub quiet_uninstall_string: Option<String>,
+    pub install_location: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WinGetUninstallProbe {
+    MatchedSingle(String),
+    MatchedMultiple(Vec<String>),
+    ConfirmedAbsent,
+    Unavailable,
+    QueryFailed(String),
+}
+
+pub(super) fn is_strict_guid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (idx, &b) in bytes[1..37].iter().enumerate() {
+        let is_hyphen_pos = matches!(idx, 8 | 13 | 18 | 23);
+        if is_hyphen_pos {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Deterministic strict Windows command-line tokenizer for MSI UninstallString.
+/// - Splits on ASCII whitespace outside double quotes.
+/// - Rejects any backslash immediately preceding `"` (1+ backslashes before `"`).
+/// - Rejects unclosed quotes, mid-token quotes (only whole-token `"..."` wrapping is allowed),
+///   empty input, and shell metacharacters (`&`, `|`, `;`, `>`, `<`, `` ` ``, `$`).
+pub(super) fn tokenize_windows_uninstall_cmd(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Err("Uninstall command is empty.".to_string());
+    }
+    if raw
+        .chars()
+        .any(|c| matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '$'))
+    {
+        return Err("Uninstall command contains disallowed shell metacharacters.".to_string());
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    let mut consecutive_backslashes: usize = 0;
+
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if consecutive_backslashes > 0 {
+                return Err("Backslash immediately preceding quote is not permitted.".to_string());
+            }
+            if !in_quotes {
+                if has_token {
+                    return Err("Mid-token opening quote is not permitted.".to_string());
+                }
+                in_quotes = true;
+                has_token = true;
+            } else {
+                if let Some(&next_ch) = chars.peek() {
+                    if !next_ch.is_ascii_whitespace() {
+                        return Err("Mid-token closing quote is not permitted.".to_string());
+                    }
+                }
+                in_quotes = false;
+            }
+            consecutive_backslashes = 0;
+        } else if c.is_ascii_whitespace() && !in_quotes {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            consecutive_backslashes = 0;
+        } else {
+            if c == '\\' {
+                consecutive_backslashes += 1;
+            } else {
+                consecutive_backslashes = 0;
+            }
+            current.push(c);
+            has_token = true;
+        }
+    }
+
+    if in_quotes {
+        return Err("Unclosed quote in uninstall command.".to_string());
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err("Uninstall command produced no tokens.".to_string());
+    }
+    Ok(tokens)
+}
+
+pub(super) fn is_allowed_msiexec_token(token: &str, system_root: Option<&str>) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "msiexec"
+            | "msiexec.exe"
+            | "%systemroot%\\system32\\msiexec.exe"
+            | "%systemroot%\\syswow64\\msiexec.exe"
+    ) {
+        return true;
+    }
+    if let Some(sr) = system_root {
+        let sr_trimmed = sr.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !sr_trimmed.is_empty() {
+            let sys32 = format!("{sr_trimmed}\\system32\\msiexec.exe");
+            let syswow = format!("{sr_trimmed}\\syswow64\\msiexec.exe");
+            if lower == sys32 || lower == syswow {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn parse_msiexec_product_code_with_sysroot(
+    raw: &str,
+    system_root: Option<&str>,
+) -> Result<String, String> {
+    let tokens = tokenize_windows_uninstall_cmd(raw)?;
+    if !is_allowed_msiexec_token(&tokens[0], system_root) {
+        return Err(format!("Disallowed uninstall executable '{}'.", tokens[0]));
+    }
+
+    let mut found_guid: Option<String> = None;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].trim();
+        let lower = tok.to_ascii_lowercase();
+
+        if lower.starts_with("/i{") || lower.starts_with("/x{") {
+            let guid = &tok[2..];
+            if !is_strict_guid(guid) {
+                return Err("Invalid MSI ProductCode GUID format.".to_string());
+            }
+            if found_guid.is_some() {
+                return Err("Multiple MSI ProductCode arguments are not permitted.".to_string());
+            }
+            found_guid = Some(guid.to_ascii_uppercase());
+            i += 1;
+        } else if lower == "/i" || lower == "/x" {
+            let Some(next_tok) = tokens.get(i + 1) else {
+                return Err("Missing GUID after MSI /I or /X switch.".to_string());
+            };
+            let guid = next_tok.trim();
+            if !is_strict_guid(guid) {
+                return Err("Invalid MSI ProductCode GUID format.".to_string());
+            }
+            if found_guid.is_some() {
+                return Err("Multiple MSI ProductCode arguments are not permitted.".to_string());
+            }
+            found_guid = Some(guid.to_ascii_uppercase());
+            i += 2;
+        } else if matches!(lower.as_str(), "/qn" | "/qb" | "/quiet" | "/passive") {
+            i += 1;
+        } else {
+            return Err(format!("Unexpected MSI uninstall argument '{}'.", tok));
+        }
+    }
+
+    found_guid.ok_or_else(|| "No MSI ProductCode found in uninstall command.".to_string())
+}
+
+pub(super) fn parse_msiexec_product_code(raw: &str) -> Result<String, String> {
+    let sys_root = std::env::var("SystemRoot").ok();
+    parse_msiexec_product_code_with_sysroot(raw, sys_root.as_deref())
+}
+
+fn normalize_windows_dir_for_compare(raw: &str) -> String {
+    raw.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub(super) fn validate_and_select_msi_entry(
+    entries: &[MsiUninstallRegistryEntry],
+    node_path: Option<&Path>,
+) -> Result<Option<String>, (NodeNpmUninstallOutcome, String)> {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct ValidatedCandidate {
+        guid: String,
+        display_name: String,
+        publisher: String,
+        install_location: Option<String>,
+    }
+
+    let expected_node_dir = node_path
+        .and_then(|p| p.parent())
+        .map(|p| normalize_windows_dir_for_compare(&p.to_string_lossy()));
+
+    let mut by_guid: BTreeMap<String, ValidatedCandidate> = BTreeMap::new();
+
+    for entry in entries {
+        let Some(ref dn_raw) = entry.display_name else {
+            continue;
+        };
+        let dn = dn_raw.trim();
+        if !dn.eq_ignore_ascii_case("Node.js") {
+            continue;
+        }
+
+        let Some(ref pub_raw) = entry.publisher else {
+            continue;
+        };
+        let publisher = pub_raw.trim();
+        if !publisher.eq_ignore_ascii_case("Node.js Foundation")
+            && !publisher.eq_ignore_ascii_case("OpenJS Foundation")
+        {
+            continue;
+        }
+
+        if entry.windows_installer != Some(1) {
+            continue;
+        }
+
+        let uninstall_raw = entry
+            .uninstall_string
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let quiet_raw = entry
+            .quiet_uninstall_string
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let parsed_uninstall = match uninstall_raw {
+            Some(s) => match parse_msiexec_product_code(s) {
+                Ok(g) => Some(g),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        let parsed_quiet = match quiet_raw {
+            Some(s) => match parse_msiexec_product_code(s) {
+                Ok(g) => Some(g),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+
+        let guid = match (parsed_uninstall, parsed_quiet) {
+            (Some(u), Some(q)) => {
+                if !u.eq_ignore_ascii_case(&q) {
+                    return Err((
+                        NodeNpmUninstallOutcome::AmbiguousInstall,
+                        format!("Conflicting UninstallString ({u}) and QuietUninstallString ({q}) GUIDs."),
+                    ));
+                }
+                u
+            }
+            (Some(u), None) => u,
+            (None, Some(q)) => q,
+            (None, None) => continue,
+        };
+
+        let subkey_trimmed = entry.subkey_name.trim();
+        if is_strict_guid(subkey_trimmed) && !subkey_trimmed.eq_ignore_ascii_case(&guid) {
+            continue;
+        }
+
+        let norm_install_loc = entry
+            .install_location
+            .as_deref()
+            .map(normalize_windows_dir_for_compare)
+            .filter(|s| !s.is_empty());
+
+        if let (Some(ref inst_dir), Some(ref node_dir)) = (&norm_install_loc, &expected_node_dir) {
+            if inst_dir != node_dir {
+                continue;
+            }
+        }
+
+        let candidate = ValidatedCandidate {
+            guid: guid.clone(),
+            display_name: dn.to_ascii_lowercase(),
+            publisher: publisher.to_ascii_lowercase(),
+            install_location: norm_install_loc,
+        };
+
+        if let Some(existing) = by_guid.get(&guid) {
+            if existing != &candidate {
+                return Err((
+                    NodeNpmUninstallOutcome::AmbiguousInstall,
+                    format!("Conflicting registry metadata across views for Node.js MSI {guid}."),
+                ));
+            }
+        } else {
+            by_guid.insert(guid, candidate);
+        }
+    }
+
+    if by_guid.len() > 1 {
+        let guids: Vec<String> = by_guid.keys().cloned().collect();
+        return Err((
+            NodeNpmUninstallOutcome::AmbiguousInstall,
+            format!(
+                "Multiple Node.js MSI installations found ({}). Please uninstall manually.",
+                guids.join(", ")
+            ),
+        ));
+    }
+
+    Ok(by_guid.into_keys().next())
+}
+
+pub(super) fn classify_uninstall_exit_code(
+    exit_code: Option<i32>,
+    timed_out: bool,
+) -> (NodeNpmUninstallOutcome, bool) {
+    if timed_out {
+        return (NodeNpmUninstallOutcome::OutcomeUnknown, false);
+    }
+    let Some(code) = exit_code else {
+        return (NodeNpmUninstallOutcome::OutcomeUnknown, false);
+    };
+    match code {
+        MSI_EXIT_SUCCESS => (NodeNpmUninstallOutcome::Uninstalled, false),
+        MSI_EXIT_SUCCESS_REBOOT_REQUIRED
+        | WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH
+        | WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH => (NodeNpmUninstallOutcome::Uninstalled, true),
+        MSI_EXIT_USER_CANCELLED | WIN32_EXIT_CANCELLED | HRESULT_ERROR_CANCELLED => {
+            (NodeNpmUninstallOutcome::Cancelled, false)
+        }
+        WIN32_EXIT_ELEVATION_REQUIRED
+        | MSI_EXIT_USER_ELEVATION_REQUIRED
+        | WINGET_EXIT_INSTALL_ELEVATION_REQUIRED
+        | HRESULT_E_ACCESSDENIED => (NodeNpmUninstallOutcome::ElevationRequired, false),
+        _ => (NodeNpmUninstallOutcome::Failed, false),
+    }
+}
+
+pub(super) fn is_reparse_point_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks every component from `root` down to `target` (that exists) for symlinks/reparse points,
+/// and verifies canonical containment under `root`.
+pub(super) fn verify_contained_without_reparse(root: &Path, target: &Path) -> Result<PathBuf, String> {
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|e| format!("Failed to inspect AppData root '{}': {e}", root.display()))?;
+    if !root_meta.is_dir() || is_reparse_point_or_symlink(&root_meta) {
+        return Err(format!(
+            "AppData root '{}' is not a plain directory or is a reparse point.",
+            root.display()
+        ));
+    }
+
+    let rel = target.strip_prefix(root).map_err(|_| {
+        format!(
+            "Target '{}' is outside allowed root '{}'.",
+            target.display(),
+            root.display()
+        )
+    })?;
+
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => cur.push(part),
+            _ => {
+                return Err(format!(
+                    "Disallowed path component in '{}'.",
+                    target.display()
+                ));
+            }
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_point_or_symlink(&meta) {
+                    return Err(format!(
+                        "Refusing to traverse or delete reparse point '{}'.",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("Failed to inspect '{}': {e}", cur.display())),
+        }
+    }
+
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("Failed to canonicalize root '{}': {e}", root.display()))?;
+    if target.exists() {
+        let canon_target = std::fs::canonicalize(target)
+            .map_err(|e| format!("Failed to canonicalize target '{}': {e}", target.display()))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "Canonical path '{}' escapes allowed root '{}'.",
+                canon_target.display(),
+                canon_root.display()
+            ));
+        }
+    }
+    Ok(canon_root)
+}
+
+pub(super) fn safe_remove_dir_all_no_reparse(dir: &Path, canon_root: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed to inspect '{}': {e}", dir.display()))?;
+    if is_reparse_point_or_symlink(&meta) {
+        return Err(format!(
+            "Refusing to traverse or delete reparse point '{}'.",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("Expected directory at '{}'.", dir.display()));
+    }
+    let canon_dir = std::fs::canonicalize(dir)
+        .map_err(|e| format!("Failed to canonicalize '{}': {e}", dir.display()))?;
+    if !canon_dir.starts_with(canon_root) {
+        return Err(format!(
+            "Directory '{}' escapes allowed root '{}'.",
+            canon_dir.display(),
+            canon_root.display()
+        ));
+    }
+
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory '{}': {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("Failed reading directory entry: {e}"))?;
+        let path = entry.path();
+        let entry_meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed to inspect '{}': {e}", path.display()))?;
+        if is_reparse_point_or_symlink(&entry_meta) {
+            return Err(format!(
+                "Refusing to traverse or delete reparse point '{}'.",
+                path.display()
+            ));
+        }
+        if entry_meta.is_dir() {
+            safe_remove_dir_all_no_reparse(&path, canon_root)?;
+        } else {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to remove file '{}': {e}", path.display()))?;
+        }
+    }
+
+    std::fs::remove_dir(dir)
+        .map_err(|e| format!("Failed to remove directory '{}': {e}", dir.display()))?;
+    Ok(())
+}
+
+pub(super) fn cleanup_user_npm_artifacts_with_roots(
+    reported_prefix: Option<&Path>,
+    roaming_appdata_root: Option<&Path>,
+    local_appdata_root: Option<&Path>,
+    opts: NodeNpmUninstallOptions,
+) -> (bool, Option<String>) {
+    if !opts.clean_global_npm && !opts.clean_npm_cache_and_packages {
+        return (false, None);
+    }
+
+    let Some(roaming_root) = roaming_appdata_root else {
+        return (
+            false,
+            Some("APPDATA directory is unavailable; skipped npm cleanup.".to_string()),
+        );
+    };
+    let allowed_npm_dir = roaming_root.join("npm");
+
+    if let Some(prefix) = reported_prefix {
+        let norm_prefix = normalize_windows_dir_for_compare(&prefix.to_string_lossy());
+        let norm_allowed = normalize_windows_dir_for_compare(&allowed_npm_dir.to_string_lossy());
+        if norm_prefix != norm_allowed {
+            return (
+                false,
+                Some(format!(
+                    "Skipped npm cleanup because prefix '{}' is outside '{}'.",
+                    prefix.display(),
+                    allowed_npm_dir.display()
+                )),
+            );
+        }
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut removed_any = false;
+
+    if opts.clean_npm_cache_and_packages {
+        let targets: Vec<(&Path, PathBuf)> = {
+            let mut list = vec![
+                (roaming_root, allowed_npm_dir.clone()),
+                (roaming_root, roaming_root.join("npm-cache")),
+            ];
+            if let Some(local_root) = local_appdata_root {
+                list.push((local_root, local_root.join("npm-cache")));
+            }
+            list
+        };
+
+        for (root, target) in targets {
+            if std::fs::symlink_metadata(&target).is_err() {
+                continue;
+            }
+            match verify_contained_without_reparse(root, &target) {
+                Ok(canon_root) => {
+                    if let Err(err) = safe_remove_dir_all_no_reparse(&target, &canon_root) {
+                        errors.push(err);
+                    } else {
+                        removed_any = true;
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+    } else if opts.clean_global_npm && std::fs::symlink_metadata(&allowed_npm_dir).is_ok() {
+        match verify_contained_without_reparse(roaming_root, &allowed_npm_dir) {
+            Ok(canon_root) => {
+                const NPM_SHIM_FILES: &[&str] =
+                    &["npm", "npm.cmd", "npm.ps1", "npx", "npx.cmd", "npx.ps1"];
+                for file_name in NPM_SHIM_FILES {
+                    let target = allowed_npm_dir.join(file_name);
+                    match std::fs::symlink_metadata(&target) {
+                        Ok(meta) => {
+                            if is_reparse_point_or_symlink(&meta) || meta.is_dir() {
+                                errors.push(format!(
+                                    "Refusing to delete unexpected directory or reparse point '{}'.",
+                                    target.display()
+                                ));
+                                break;
+                            }
+                            if let Err(err) = verify_contained_without_reparse(roaming_root, &target) {
+                                errors.push(err);
+                                break;
+                            }
+                            if let Err(e) = std::fs::remove_file(&target) {
+                                errors.push(format!(
+                                    "Failed to remove '{}': {e}",
+                                    target.display()
+                                ));
+                                break;
+                            }
+                            removed_any = true;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            errors.push(format!("Failed to inspect '{}': {e}", target.display()));
+                            break;
+                        }
+                    }
+                }
+
+                if errors.is_empty() {
+                    let npm_pkg_dir = allowed_npm_dir.join("node_modules").join("npm");
+                    if std::fs::symlink_metadata(&npm_pkg_dir).is_ok() {
+                        match verify_contained_without_reparse(roaming_root, &npm_pkg_dir) {
+                            Ok(_) => {
+                                if let Err(err) =
+                                    safe_remove_dir_all_no_reparse(&npm_pkg_dir, &canon_root)
+                                {
+                                    errors.push(err);
+                                } else {
+                                    removed_any = true;
+                                }
+                            }
+                            Err(err) => errors.push(err),
+                        }
+                    }
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    if errors.is_empty() {
+        (removed_any, None)
+    } else {
+        (false, Some(errors.join(" | ")))
+    }
+}
+
+fn cleanup_user_npm_artifacts_os(
+    reported_prefix: Option<&Path>,
+    opts: NodeNpmUninstallOptions,
+) -> (bool, Option<String>) {
+    #[cfg(not(windows))]
+    {
+        let _ = (reported_prefix, opts);
+        (false, None)
+    }
+    #[cfg(windows)]
+    {
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        cleanup_user_npm_artifacts_with_roots(
+            reported_prefix,
+            roaming.as_deref(),
+            local.as_deref(),
+            opts,
+        )
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn resolve_system_msiexec_path() -> Option<PathBuf> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let candidate = sys_root.join("System32").join("msiexec.exe");
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.is_file() && !is_reparse_point_or_symlink(&meta) => Some(candidate),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn resolve_system_msiexec_path() -> Option<PathBuf> {
+    None
+}
+
+pub(super) async fn run_bounded_process(
+    exe_path: &Path,
+    args: &[String],
+    timeout: Duration,
+    label: &str,
+) -> Result<WingetCommandOutput, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = tokio::process::Command::new(exe_path);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let mut limited = pipe.take(NODE_WINGET_MAX_OUTPUT_BYTES as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let mut limited = pipe.take(NODE_WINGET_MAX_OUTPUT_BYTES as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            Ok(WingetCommandOutput {
+                exit_code: status.code(),
+                stdout,
+                stderr,
+                timed_out: false,
+            })
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!("Failed waiting for {label}: {e}"))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            Ok(WingetCommandOutput {
+                exit_code: None,
+                stdout,
+                stderr,
+                timed_out: true,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn parse_reg_query_entry(subkey_path: &str, output: &str) -> MsiUninstallRegistryEntry {
+    let subkey_name = subkey_path
+        .rsplit('\\')
+        .next()
+        .unwrap_or(subkey_path)
+        .to_string();
+    let mut entry = MsiUninstallRegistryEntry {
+        subkey_name,
+        display_name: None,
+        publisher: None,
+        windows_installer: None,
+        uninstall_string: None,
+        quiet_uninstall_string: None,
+        install_location: None,
+    };
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+            continue;
+        }
+        // `reg query` separates Name, Type, Data with 4 spaces
+        let parts: Vec<&str> = trimmed.split("    ").filter(|p| !p.is_empty()).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim();
+        let val = parts[2..].join("    ").trim().to_string();
+        if name.eq_ignore_ascii_case("DisplayName") {
+            entry.display_name = Some(val);
+        } else if name.eq_ignore_ascii_case("Publisher") {
+            entry.publisher = Some(val);
+        } else if name.eq_ignore_ascii_case("WindowsInstaller") {
+            if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                entry.windows_installer = u32::from_str_radix(hex, 16).ok();
+            } else {
+                entry.windows_installer = val.parse::<u32>().ok();
+            }
+        } else if name.eq_ignore_ascii_case("UninstallString") {
+            entry.uninstall_string = Some(val);
+        } else if name.eq_ignore_ascii_case("QuietUninstallString") {
+            entry.quiet_uninstall_string = Some(val);
+        } else if name.eq_ignore_ascii_case("InstallLocation") {
+            entry.install_location = Some(val);
+        }
+    }
+    entry
+}
+
+#[cfg(windows)]
+async fn enumerate_windows_nodejs_msi_entries() -> Result<Vec<MsiUninstallRegistryEntry>, String> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let reg_exe = sys_root.join("System32").join("reg.exe");
+    if !reg_exe.is_file() {
+        return Err("reg.exe not found in System32.".to_string());
+    }
+
+    let roots = [
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+
+    let mut key_paths: Vec<String> = Vec::new();
+    for root in roots {
+        let args = vec![
+            "query".to_string(),
+            root.to_string(),
+            "/s".to_string(),
+            "/f".to_string(),
+            "Node.js".to_string(),
+            "/d".to_string(),
+            "/e".to_string(),
+        ];
+        if let Ok(out) = run_bounded_process(&reg_exe, &args, NODE_WINGET_CHECK_TIMEOUT, "reg").await {
+            if !out.timed_out && out.exit_code == Some(0) {
+                for line in out.stdout.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("HKEY_") && !key_paths.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+                        key_paths.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for key_path in key_paths {
+        let args = vec!["query".to_string(), key_path.clone()];
+        if let Ok(out) = run_bounded_process(&reg_exe, &args, NODE_WINGET_CHECK_TIMEOUT, "reg").await {
+            if !out.timed_out && out.exit_code == Some(0) {
+                entries.push(parse_reg_query_entry(&key_path, &out.stdout));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+#[cfg(not(windows))]
+async fn enumerate_windows_nodejs_msi_entries() -> Result<Vec<MsiUninstallRegistryEntry>, String> {
+    Ok(Vec::new())
+}
+
+pub(super) async fn probe_winget_node_packages<FRun, FutRun>(
+    winget_available: bool,
+    mut run_winget_fn: FRun,
+) -> WinGetUninstallProbe
+where
+    FRun: FnMut(Vec<String>, Duration) -> FutRun,
+    FutRun: std::future::Future<Output = Result<WingetCommandOutput, String>>,
+{
+    if !winget_available {
+        return WinGetUninstallProbe::Unavailable;
+    }
+
+    let candidate_ids = [NODE_WINGET_PACKAGE_ID, NODE_WINGET_CURRENT_PACKAGE_ID];
+    let mut matched: Vec<String> = Vec::new();
+
+    for pkg_id in candidate_ids {
+        let list_args = vec![
+            "list".to_string(),
+            "--id".to_string(),
+            pkg_id.to_string(),
+            "--exact".to_string(),
+            "--source".to_string(),
+            "winget".to_string(),
+            "--accept-source-agreements".to_string(),
+            "--disable-interactivity".to_string(),
+        ];
+        let out = match run_winget_fn(list_args, NODE_WINGET_CHECK_TIMEOUT).await {
+            Ok(o) => o,
+            Err(e) => return WinGetUninstallProbe::QueryFailed(e),
+        };
+        if out.timed_out {
+            return WinGetUninstallProbe::QueryFailed(
+                "WinGet list timed out while checking installed Node.js packages.".to_string(),
+            );
+        }
+        let code_ok = matches!(
+            out.exit_code,
+            Some(0) | Some(WINGET_EXIT_NO_APPLICATIONS_FOUND)
+        );
+        if !code_ok {
+            return WinGetUninstallProbe::QueryFailed(
+                sanitize_winget_detail(&out)
+                    .unwrap_or_else(|| "WinGet list failed with non-zero exit code.".to_string()),
+            );
+        }
+        if parse_winget_list_entry(&out.stdout, pkg_id).is_some() {
+            matched.push(pkg_id.to_string());
+        }
+    }
+
+    match matched.len() {
+        0 => WinGetUninstallProbe::ConfirmedAbsent,
+        1 => WinGetUninstallProbe::MatchedSingle(matched.remove(0)),
+        _ => WinGetUninstallProbe::MatchedMultiple(matched),
+    }
+}
+
+pub async fn run_node_npm_uninstall_with<
+    FPrereq,
+    FutPrereq,
+    FWingetRun,
+    FutWingetRun,
+    FMsiEnum,
+    FutMsiEnum,
+    FMsiExec,
+    FutMsiExec,
+    FCleanup,
+>(
+    is_windows: bool,
+    winget_available: bool,
+    options: NodeNpmUninstallOptions,
+    in_flight: &std::sync::atomic::AtomicBool,
+    mut prereq_fn: FPrereq,
+    mut winget_run_fn: FWingetRun,
+    mut msi_enum_fn: FMsiEnum,
+    mut msi_exec_fn: FMsiExec,
+    mut cleanup_fn: FCleanup,
+) -> Result<NodeNpmUninstallResult, String>
+where
+    FPrereq: FnMut() -> FutPrereq,
+    FutPrereq: std::future::Future<Output = NodePrerequisiteStatus>,
+    FWingetRun: FnMut(Vec<String>, Duration) -> FutWingetRun,
+    FutWingetRun: std::future::Future<Output = Result<WingetCommandOutput, String>>,
+    FMsiEnum: FnMut() -> FutMsiEnum,
+    FutMsiEnum: std::future::Future<Output = Result<Vec<MsiUninstallRegistryEntry>, String>>,
+    FMsiExec: FnMut(String, Duration) -> FutMsiExec,
+    FutMsiExec: std::future::Future<Output = Result<WingetCommandOutput, String>>,
+    FCleanup: FnMut(Option<&Path>, NodeNpmUninstallOptions) -> (bool, Option<String>),
+{
+    if in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        let prerequisites = prereq_fn().await;
+        return Ok(NodeNpmUninstallResult {
+            outcome: NodeNpmUninstallOutcome::Busy,
+            exit_code: None,
+            method: "none".to_string(),
+            before_node_version: prerequisites.node_version.clone(),
+            before_npm_version: prerequisites.npm_version.clone(),
+            npm_cleaned: false,
+            restart_recommended: false,
+            prerequisites,
+            detail: Some("Another Node.js operation is already in progress.".to_string()),
+        });
+    }
+    let _guard = AtomicFlagResetGuard(in_flight);
+
+    let before_prereqs = prereq_fn().await;
+    let before_node_version = before_prereqs.node_version.clone();
+    let before_npm_version = before_prereqs.npm_version.clone();
+
+    if !is_windows {
+        return Ok(NodeNpmUninstallResult {
+            outcome: NodeNpmUninstallOutcome::UnsupportedInstall,
+            exit_code: None,
+            method: "none".to_string(),
+            before_node_version,
+            before_npm_version,
+            npm_cleaned: false,
+            restart_recommended: false,
+            prerequisites: before_prereqs,
+            detail: Some("Automatic Node.js uninstall is only supported on Windows.".to_string()),
+        });
+    }
+
+    enum UninstallTarget {
+        WinGet(String),
+        Msi(String),
+    }
+
+    let target = match probe_winget_node_packages(winget_available, &mut winget_run_fn).await {
+        WinGetUninstallProbe::MatchedSingle(pkg_id) => UninstallTarget::WinGet(pkg_id),
+        WinGetUninstallProbe::MatchedMultiple(ids) => {
+            return Ok(NodeNpmUninstallResult {
+                outcome: NodeNpmUninstallOutcome::AmbiguousInstall,
+                exit_code: None,
+                method: "none".to_string(),
+                before_node_version,
+                before_npm_version,
+                npm_cleaned: false,
+                restart_recommended: false,
+                prerequisites: before_prereqs,
+                detail: Some(format!(
+                    "Multiple WinGet Node.js packages are installed ({}). Please uninstall manually.",
+                    ids.join(", ")
+                )),
+            });
+        }
+        WinGetUninstallProbe::Unavailable => {
+            return Ok(NodeNpmUninstallResult {
+                outcome: NodeNpmUninstallOutcome::Failed,
+                exit_code: None,
+                method: "none".to_string(),
+                before_node_version,
+                before_npm_version,
+                npm_cleaned: false,
+                restart_recommended: false,
+                prerequisites: before_prereqs,
+                detail: Some("WinGet is not available on this system; cannot safely verify Node.js package management.".to_string()),
+            });
+        }
+        WinGetUninstallProbe::QueryFailed(err) => {
+            return Ok(NodeNpmUninstallResult {
+                outcome: NodeNpmUninstallOutcome::Failed,
+                exit_code: None,
+                method: "none".to_string(),
+                before_node_version,
+                before_npm_version,
+                npm_cleaned: false,
+                restart_recommended: false,
+                prerequisites: before_prereqs,
+                detail: Some(format!("WinGet detection failed: {err}")),
+            });
+        }
+        WinGetUninstallProbe::ConfirmedAbsent => {
+            let entries = match msi_enum_fn().await {
+                Ok(e) => e,
+                Err(err) => {
+                    return Ok(NodeNpmUninstallResult {
+                        outcome: NodeNpmUninstallOutcome::Failed,
+                        exit_code: None,
+                        method: "none".to_string(),
+                        before_node_version,
+                        before_npm_version,
+                        npm_cleaned: false,
+                        restart_recommended: false,
+                        prerequisites: before_prereqs,
+                        detail: Some(format!("Registry MSI enumeration failed: {err}")),
+                    });
+                }
+            };
+            let node_path_ref = before_prereqs.node_path.as_deref().map(Path::new);
+            match validate_and_select_msi_entry(&entries, node_path_ref) {
+                Ok(Some(guid)) => UninstallTarget::Msi(guid),
+                Ok(None) => {
+                    let outcome = if !before_prereqs.node_installed && !before_prereqs.npm_installed
+                    {
+                        NodeNpmUninstallOutcome::NotInstalled
+                    } else {
+                        NodeNpmUninstallOutcome::UnsupportedInstall
+                    };
+                    let detail = if outcome == NodeNpmUninstallOutcome::UnsupportedInstall {
+                        Some(format!(
+                            "No supported WinGet or official Node.js MSI installation found{}.",
+                            before_prereqs
+                                .node_path
+                                .as_deref()
+                                .map(|p| format!(" (detected: {p})"))
+                                .unwrap_or_default()
+                        ))
+                    } else {
+                        None
+                    };
+                    return Ok(NodeNpmUninstallResult {
+                        outcome,
+                        exit_code: None,
+                        method: "none".to_string(),
+                        before_node_version,
+                        before_npm_version,
+                        npm_cleaned: false,
+                        restart_recommended: false,
+                        prerequisites: before_prereqs,
+                        detail,
+                    });
+                }
+                Err((outcome, msg)) => {
+                    return Ok(NodeNpmUninstallResult {
+                        outcome,
+                        exit_code: None,
+                        method: "none".to_string(),
+                        before_node_version,
+                        before_npm_version,
+                        npm_cleaned: false,
+                        restart_recommended: false,
+                        prerequisites: before_prereqs,
+                        detail: Some(msg),
+                    });
+                }
+            }
+        }
+    };
+
+    let (method, action_out) = match target {
+        UninstallTarget::WinGet(pkg_id) => {
+            let args = vec![
+                "uninstall".to_string(),
+                "--id".to_string(),
+                pkg_id,
+                "--exact".to_string(),
+                "--source".to_string(),
+                "winget".to_string(),
+                "--accept-source-agreements".to_string(),
+                "--disable-interactivity".to_string(),
+            ];
+            let res = winget_run_fn(args, NODE_WINGET_ACTION_TIMEOUT).await;
+            ("winget".to_string(), res)
+        }
+        UninstallTarget::Msi(guid) => {
+            let res = msi_exec_fn(guid, NODE_WINGET_ACTION_TIMEOUT).await;
+            ("msi".to_string(), res)
+        }
+    };
+
+    let action_out = match action_out {
+        Ok(o) => o,
+        Err(err) => {
+            invalidate_node_prereqs_cache();
+            let after_prereqs = prereq_fn().await;
+            return Ok(NodeNpmUninstallResult {
+                outcome: NodeNpmUninstallOutcome::Failed,
+                exit_code: None,
+                method,
+                before_node_version,
+                before_npm_version,
+                npm_cleaned: false,
+                restart_recommended: false,
+                prerequisites: after_prereqs,
+                detail: Some(err),
+            });
+        }
+    };
+
+    let (outcome, restart_from_exit) =
+        classify_uninstall_exit_code(action_out.exit_code, action_out.timed_out);
+
+    if outcome != NodeNpmUninstallOutcome::Uninstalled {
+        invalidate_node_prereqs_cache();
+        let after_prereqs = prereq_fn().await;
+        return Ok(NodeNpmUninstallResult {
+            outcome,
+            exit_code: action_out.exit_code,
+            method,
+            before_node_version,
+            before_npm_version,
+            npm_cleaned: false,
+            restart_recommended: restart_from_exit,
+            prerequisites: after_prereqs,
+            detail: sanitize_winget_detail(&action_out),
+        });
+    }
+
+    let prefix_path = before_prereqs
+        .npm_global_prefix
+        .as_deref()
+        .map(PathBuf::from);
+    let (npm_cleaned, cleanup_detail) = cleanup_fn(prefix_path.as_deref(), options);
+
+    invalidate_node_prereqs_cache();
+    let after_prereqs = prereq_fn().await;
+    let restart_recommended = restart_from_exit || after_prereqs.node_installed;
+
+    Ok(NodeNpmUninstallResult {
+        outcome,
+        exit_code: action_out.exit_code,
+        method,
+        before_node_version,
+        before_npm_version,
+        npm_cleaned,
+        restart_recommended,
+        prerequisites: after_prereqs,
+        detail: cleanup_detail,
+    })
+}
+
+pub async fn run_node_npm_uninstall(
+    options: NodeNpmUninstallOptions,
+) -> Result<NodeNpmUninstallResult, String> {
+    let winget_path = resolve_winget_path();
+    let winget_available = winget_path.is_some();
+    run_node_npm_uninstall_with(
+        cfg!(windows),
+        winget_available,
+        options,
+        &NODE_NPM_MUTATION_IN_FLIGHT,
+        || async { get_prerequisites_status_uncached().await },
+        move |args, timeout| {
+            let wp = winget_path.clone();
+            async move {
+                let p = wp.ok_or_else(|| "WinGet not available.".to_string())?;
+                run_winget_process(&p, &args, timeout).await
+            }
+        },
+        || async { enumerate_windows_nodejs_msi_entries().await },
+        |guid, timeout| async move {
+            let msiexec = resolve_system_msiexec_path().ok_or_else(|| {
+                "System32\\msiexec.exe could not be verified.".to_string()
+            })?;
+            let args = vec!["/x".to_string(), guid, "/passive".to_string()];
+            run_bounded_process(&msiexec, &args, timeout, "msiexec").await
+        },
+        cleanup_user_npm_artifacts_os,
     )
     .await
 }
