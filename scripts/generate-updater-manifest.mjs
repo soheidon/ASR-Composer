@@ -87,7 +87,8 @@ export function validateReleaseAssetUrl(version, assetUrl) {
 }
 
 export function generateManifestObject({ version, assetFileName, signatureText, notes, pubDate }) {
-  const signature = validateSignatureText(signatureText);
+  const normalizedSignature = validateSignatureText(signatureText);
+  const signature = Buffer.from(normalizedSignature, "utf8").toString("base64");
   const url = buildStableAssetUrl(version, assetFileName);
   return {
     version,

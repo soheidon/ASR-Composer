@@ -39,7 +39,10 @@ describe("generate-updater-manifest", () => {
       manifest.platforms["windows-x86_64"].url,
       "https://github.com/soheidon/ASR-Composer/releases/download/v0.10.0/ASR-Composer_0.10.0_x64-setup.exe",
     );
-    assert.equal(manifest.platforms["windows-x86_64"].signature, SAMPLE_SIG_RAW);
+    assert.equal(
+      manifest.platforms["windows-x86_64"].signature,
+      Buffer.from(SAMPLE_SIG_RAW, "utf8").toString("base64"),
+    );
 
     assert.throws(
       () => buildStableAssetUrl("0.10.0", "ASR Composer_0.10.0_x64-setup.exe"),
