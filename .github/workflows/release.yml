@@ -46,14 +46,15 @@ jobs:
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Validate signing secrets
+      - name: Validate build and signing secrets
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OAUTH_CLIENT_DEV_JSON: ${{ secrets.OAUTH_CLIENT_DEV_JSON }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY) -or [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
-            throw 'TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets must be configured.'
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY) -or [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) -or [string]::IsNullOrWhiteSpace($env:OAUTH_CLIENT_DEV_JSON)) {
+            throw 'TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and OAUTH_CLIENT_DEV_JSON secrets must be configured.'
           }
 
       - name: Setup Node.js
@@ -68,11 +69,26 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Write OAuth client config for release build
+        shell: pwsh
+        env:
+          OAUTH_CLIENT_DEV_JSON: ${{ secrets.OAUTH_CLIENT_DEV_JSON }}
+        run: |
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'oauth-client.dev.json'), $env:OAUTH_CLIENT_DEV_JSON, [System.Text.UTF8Encoding]::new($false))
+
       - name: Build signed Tauri NSIS release
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
+
+      - name: Cleanup OAuth client config
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath 'oauth-client.dev.json') {
+            Remove-Item -LiteralPath 'oauth-client.dev.json' -Force
+          }
 
       - name: Stage release artifacts and generate latest.json
         shell: pwsh
