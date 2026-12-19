@@ -581,7 +581,7 @@ impl ProcessRunner {
                 async move { drain_async_pipe(&mut stdout_pipe, MAX_CAPTURE_BYTES).await },
             );
 
-        let stderr_task =
+        let mut stderr_task =
             tokio::spawn(
                 async move { drain_async_pipe(&mut stderr_pipe, MAX_CAPTURE_BYTES).await },
             );
@@ -629,7 +629,7 @@ impl ProcessRunner {
         let exit_code = status.and_then(|s| s.code());
 
         if let Some(ref mut input_task) = stdin_task {
-            if tokio::time::timeout(DRAIN_GRACE_PERIOD, input_task)
+            if tokio::time::timeout(DRAIN_GRACE_PERIOD, &mut *input_task)
                 .await
                 .is_err()
             {
@@ -656,7 +656,7 @@ impl ProcessRunner {
             }
         };
         let (raw_stdout, raw_stderr) = if let Some((out, err)) = drained {
-            (out.ok().and_then(Result::ok), err.ok().and_then(Result::ok))
+            (out.ok(), err.ok())
         } else {
             stdout_task.abort();
             stderr_task.abort();

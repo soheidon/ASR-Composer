@@ -1,0 +1,12 @@
+torch==2.8.0
+torchaudio==2.8.0
+numpy==1.26.4
+pyannote-audio==3.3.2
+huggingface_hub==0.36.2
+matplotlib==3.11.0
+pydub==0.25.1
+tqdm==4.67.1
+six==1.17.0
+typeguard==2.13.3
+reazonspeech-espnet-asr @ git+https://github.com/reazon-research/ReazonSpeech@v3.0.0#subdirectory=pkg/espnet-asr
+ctc-segmentation==1.7.4

@@ -32,7 +32,144 @@ export function escapeHtml(text: string): string {
   return div.innerHTML;
 }
 
+export interface MacRuntimeToolStatus {
+  tool: "uv" | "ffmpeg" | string;
+  displayName: string;
+  installed: boolean;
+  version: string | null;
+  path: string | null;
+  brewAvailable: boolean;
+  managedByBrew: boolean;
+  updateChecked: boolean;
+  updateAvailable: boolean;
+  latestVersion: string | null;
+  error: string | null;
+}
+
+export function renderMacRuntimeToolCard(t: MacRuntimeToolStatus): string {
+  const statusIcon = t.installed
+    ? `<span class="material-symbols-outlined" style="color: var(--color-success, #22c55e);">check_circle</span>`
+    : `<span class="material-symbols-outlined" style="color: var(--color-error, #ef4444);">error</span>`;
+
+  const statusText = t.installed
+    ? `${escapeHtml(t.displayName)} は利用可能です`
+    : `${escapeHtml(t.displayName)} がインストールされていません`;
+
+  const detailsHtml = t.installed
+    ? `<div class="docker-status-details">
+        ${t.version ? `<p class="docker-detail-item"><strong>バージョン:</strong> ${escapeHtml(t.version)}</p>` : ""}
+        ${
+          t.updateChecked
+            ? t.updateAvailable
+              ? `<p class="docker-detail-item" style="color: var(--color-warning, #f59e0b);"><strong>更新:</strong> 新しいバージョン (${escapeHtml(t.latestVersion ?? "最新")}) が利用可能です</p>`
+              : `<p class="docker-detail-item" style="color: var(--color-success, #22c55e);"><strong>更新:</strong> 最新バージョンです</p>`
+            : ""
+        }
+        ${!t.managedByBrew ? `<p class="docker-detail-item">※ Homebrew 管理外のため更新ボタンは無効です</p>` : ""}
+      </div>`
+    : `<p class="docker-status-desc">${
+        t.brewAvailable
+          ? "「インストール」ボタンから Homebrew 経由で導入できます。"
+          : "Homebrew が見つかりません。Homebrew を導入するか、手動でインストールしてください。"
+      }</p>`;
+
+  const showUpgradeButton = t.brewAvailable && t.managedByBrew && t.updateChecked && t.updateAvailable;
+  const actionsHtml = t.installed
+    ? `<button class="btn-docker-refresh" type="button" data-mac-tool-check-update="${escapeHtml(t.tool)}" ${!t.brewAvailable || !t.managedByBrew ? "disabled" : ""}>
+        <span class="material-symbols-outlined">update</span>
+        更新確認
+      </button>
+      ${
+        showUpgradeButton
+          ? `<button class="btn-docker-start btn-macos-tool-action" type="button" data-mac-tool-upgrade="${escapeHtml(t.tool)}">
+              <span class="material-symbols-outlined">upgrade</span>
+              更新
+            </button>`
+          : ""
+      }`
+    : `<button class="btn-docker-start btn-macos-tool-action" type="button" data-mac-tool-install="${escapeHtml(t.tool)}" ${!t.brewAvailable ? "disabled" : ""}>
+        <span class="material-symbols-outlined">download</span>
+        インストール
+      </button>`;
+
+  return `
+    <div class="docker-status-card ${t.installed ? "docker-status-ready" : "docker-status-error"}" data-mac-runtime-tool="${escapeHtml(t.tool)}" style="margin-bottom: 10px;">
+      <div class="docker-status-row">
+        ${statusIcon}
+        <span>${statusText}</span>
+      </div>
+      ${detailsHtml}
+      <div class="docker-status-actions">
+        ${actionsHtml}
+        <button class="btn-docker-refresh" type="button">
+          <span class="material-symbols-outlined">refresh</span>
+          状態を再確認
+        </button>
+      </div>
+    </div>`;
+}
+
+export function renderMacRuntimeToolsContent(tools: MacRuntimeToolStatus[]): string {
+  return tools.map(renderMacRuntimeToolCard).join("");
+}
+
+export function renderMacNativeRuntimeContent(status: DockerStatus): string {
+  if (status.daemonRunning) {
+    return `
+      <div class="docker-status-card docker-status-ready">
+        <div class="docker-status-row">
+          <span class="material-symbols-outlined" style="color: var(--color-success, #22c55e);">check_circle</span>
+          <span>Apple Silicon ローカルASRランタイムは利用可能です</span>
+        </div>
+        <div class="docker-status-details">
+          ${status.cliVersion ? `<p class="docker-detail-item"><strong>Python環境管理:</strong> ${escapeHtml(status.cliVersion)}</p>` : ""}
+          ${status.serverVersion ? `<p class="docker-detail-item"><strong>音声変換:</strong> ${escapeHtml(status.serverVersion)}</p>` : ""}
+        </div>
+        <div class="docker-status-actions">
+          <button class="btn-docker-refresh" type="button">
+            <span class="material-symbols-outlined">refresh</span>
+            状態を再確認
+          </button>
+        </div>
+      </div>`;
+  }
+
+  const missingTools: string[] = [];
+  if (!status.cliFound) missingTools.push("uv");
+  if (!status.desktopPath) missingTools.push("ffmpeg");
+  const installLabel =
+    missingTools.length > 0
+      ? `${missingTools.join(" / ")} をインストール`
+      : "ランタイムをインストール";
+
+  return `
+    <div class="docker-status-card docker-status-error">
+      <div class="docker-status-row">
+        <span class="material-symbols-outlined" style="color: var(--color-error, #ef4444);">error</span>
+        <span>Apple Silicon ローカルASRランタイムが未設定です</span>
+      </div>
+      <div class="docker-status-details">
+        <p class="docker-detail-item"><strong>uv (Python環境管理):</strong> ${status.cliFound ? escapeHtml(status.cliVersion ?? "導入済み") : "未インストール"}</p>
+        <p class="docker-detail-item"><strong>ffmpeg (音声変換):</strong> ${status.desktopPath ? escapeHtml(status.serverVersion ?? "導入済み") : "未インストール"}</p>
+      </div>
+      ${status.errorMessage ? `<p class="docker-status-desc">${escapeHtml(status.errorMessage)}</p>` : '<p class="docker-status-desc">uv と ffmpeg をインストールしてください。</p>'}
+      <div class="docker-status-actions">
+        <button class="btn-docker-start btn-macos-install-runtime" type="button">
+          <span class="material-symbols-outlined">download</span>
+          ${escapeHtml(installLabel)}
+        </button>
+        <button class="btn-docker-refresh" type="button">
+          <span class="material-symbols-outlined">refresh</span>
+          状態を再確認
+        </button>
+      </div>
+    </div>`;
+}
+
 export function renderDockerStatusContent(status: DockerStatus | null): string {
+  if (status?.dockerContext === "macos-native") {
+    return renderMacNativeRuntimeContent(status);
+  }
   const state = getDockerUiState(status);
 
   switch (state) {
@@ -565,32 +702,49 @@ export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?:
         </div>`;
       break;
     case "no-docker":
-      statusHtml = `
-        <div class="docker-status-row">
-          <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-error, #ef4444);">error</span>
-          <span>Dockerがインストールされていません</span>
-        </div>
-        <p class="docker-status-desc">ローカルASRを使用するには、Docker Desktopのインストールが必要です。上の「Docker Desktop」セクションを確認してください。</p>
-        <div class="docker-status-actions">
-          <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
-            <span class="material-symbols-outlined">refresh</span>
-            状態を再確認
-          </button>
-        </div>`;
-      break;
     case "docker-stopped":
-      statusHtml = `
-        <div class="docker-status-row">
-          <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-warning, #f59e0b);">warning</span>
-          <span>Docker Desktopが起動していません</span>
-        </div>
-        <p class="docker-status-desc">Docker Desktopを起動してから、状態を再確認してください。</p>
-        <div class="docker-status-actions">
-          <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
-            <span class="material-symbols-outlined">refresh</span>
-            状態を再確認
-          </button>
-        </div>`;
+      if (e.dockerContext === "macos-native") {
+        statusHtml = `
+          <div class="docker-status-row">
+            <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-error, #ef4444);">error</span>
+            <span>ランタイム（uv / ffmpeg）が見つかりません</span>
+          </div>
+          <p class="docker-status-desc">${escapeHtml(e.errorMessage ?? "uv と ffmpeg をインストールしてから、状態を再確認してください。")}</p>
+          <div class="docker-status-actions">
+            <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
+              <span class="material-symbols-outlined">refresh</span>
+              状態を再確認
+            </button>
+          </div>`;
+        break;
+      }
+      if (state === "no-docker") {
+        statusHtml = `
+          <div class="docker-status-row">
+            <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-error, #ef4444);">error</span>
+            <span>Dockerがインストールされていません</span>
+          </div>
+          <p class="docker-status-desc">ローカルASRを使用するには、Docker Desktopのインストールが必要です。上の「Docker Desktop」セクションを確認してください。</p>
+          <div class="docker-status-actions">
+            <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
+              <span class="material-symbols-outlined">refresh</span>
+              状態を再確認
+            </button>
+          </div>`;
+      } else {
+        statusHtml = `
+          <div class="docker-status-row">
+            <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-warning, #f59e0b);">warning</span>
+            <span>Docker Desktopが起動していません</span>
+          </div>
+          <p class="docker-status-desc">Docker Desktopを起動してから、状態を再確認してください。</p>
+          <div class="docker-status-actions">
+            <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
+              <span class="material-symbols-outlined">refresh</span>
+              状態を再確認
+            </button>
+          </div>`;
+      }
       break;
     case "installing":
       statusHtml = `

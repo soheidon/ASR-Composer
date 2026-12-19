@@ -253,6 +253,14 @@ html, body {
   margin: 0;
 }
 
+body.is-macos .app-header {
+  padding-left: 84px;
+}
+
+body.is-macos .header-right {
+  display: none;
+}
+
 @media (max-width: 720px) {
   .app-header {
     grid-template-columns: minmax(0, 1fr) auto;

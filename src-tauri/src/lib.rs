@@ -4,6 +4,9 @@ pub mod google_cloud;
 pub mod google_oauth;
 #[cfg(test)]
 mod google_oauth_tests;
+#[cfg(target_os = "macos")]
+pub mod local_asr_macos;
+pub mod ollama_runtime;
 pub mod process_runner;
 pub mod transcript;
 
@@ -1085,16 +1088,26 @@ fn resolve_asr_image_name(engine: &str) -> Result<&'static str, String> {
 }
 
 fn get_hf_token_value() -> Result<String, String> {
-    std::env::var("HF_TOKEN")
-        .map(|t| t.trim().to_string())
-        .map_err(|_| "HF_TOKENが設定されていません。設定画面からHuggingFaceトークンを保存してください。".to_string())
-        .and_then(|t| {
-            if t.is_empty() {
-                Err("HF_TOKENが空です。設定画面からHuggingFaceトークンを保存してください。".to_string())
-            } else {
-                Ok(t)
-            }
-        })
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(token) = local_asr_macos::get_hf_token_keychain() {
+            return Ok(token);
+        }
+        return Err("HF_TOKENが設定されていません。設定画面からHuggingFaceトークンを保存してください。".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var("HF_TOKEN")
+            .map(|t| t.trim().to_string())
+            .map_err(|_| "HF_TOKENが設定されていません。設定画面からHuggingFaceトークンを保存してください。".to_string())
+            .and_then(|t| {
+                if t.is_empty() {
+                    Err("HF_TOKENが空です。設定画面からHuggingFaceトークンを保存してください。".to_string())
+                } else {
+                    Ok(t)
+                }
+            })
+    }
 }
 
 fn validate_audio_file(audio_path: &str) -> Result<(), String> {
@@ -2249,7 +2262,7 @@ fn resolve_output_directory(output_path: String) -> Result<String, String> {
 }
 
 /// エンジンのLocalAsrEngineStatusから文字起こし実行可能性を判定する純粋関数（テスト可能）。
-fn validate_engine_status_for_transcribe(status: &LocalAsrEngineStatus) -> Result<(), String> {
+pub(crate) fn validate_engine_status_for_transcribe(status: &LocalAsrEngineStatus) -> Result<(), String> {
     if !status.docker_available {
         return Err("Dockerがインストールされていません".to_string());
     }
@@ -2386,7 +2399,15 @@ pub(crate) async fn prepare_job_with_base_dir_with_mode(
 
     // 3. Engine status validation（解決済み CLI パスと context を引き継ぎ、暗黙フォールバックしない）
     let validated_docker = if validate_docker_engine {
-        Some(validate_transcribe_engine_status(target_engine).await?)
+        #[cfg(target_os = "macos")]
+        {
+            let app = app_handle.ok_or_else(|| "AppHandle が利用できません".to_string())?;
+            Some(local_asr_macos::validate_transcribe_engine(app, target_engine).await?)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Some(validate_transcribe_engine_status(target_engine).await?)
+        }
     } else {
         None
     };
@@ -2597,8 +2618,14 @@ async fn local_asr_transcribe(
         inner.docker_context = Some(prepared.docker_context.clone());
     }
 
+    #[cfg(target_os = "macos")]
+    emit_transcribe_progress(&app, &job_id, "starting_container", "ローカルASRプロセスを起動中...");
+    #[cfg(not(target_os = "macos"))]
     emit_transcribe_progress(&app, &job_id, "starting_container", "Dockerコンテナを起動中...");
 
+    #[cfg(target_os = "macos")]
+    let runtime = local_asr_macos::MacNativeLocalAsrRuntime::from_app(&app)?;
+    #[cfg(not(target_os = "macos"))]
     let runtime = RealDockerCliRuntime {
         docker_path: prepared.docker_path.clone(),
         docker_context: prepared.docker_context.clone(),
@@ -2835,18 +2862,25 @@ pub async fn cancel_transcription_internal(job_id: &str) -> Result<String, Strin
         }
     };
 
-    let (docker_path, docker_context) = {
-        let inner = ctrl.inner.lock().await;
-        (
-            inner.docker_path.clone().unwrap_or_else(|| PathBuf::from("docker")),
-            inner.docker_context.clone().unwrap_or_default(),
-        )
+    #[cfg(target_os = "macos")]
+    let runtime = {
+        let _ = &ctrl;
+        std::sync::Arc::new(local_asr_macos::MacNativeLocalAsrRuntime::fallback_for_cancel())
     };
-
-    let runtime = std::sync::Arc::new(RealDockerCliRuntime {
-        docker_path,
-        docker_context,
-    });
+    #[cfg(not(target_os = "macos"))]
+    let runtime = {
+        let (docker_path, docker_context) = {
+            let inner = ctrl.inner.lock().await;
+            (
+                inner.docker_path.clone().unwrap_or_else(|| PathBuf::from("docker")),
+                inner.docker_context.clone().unwrap_or_default(),
+            )
+        };
+        std::sync::Arc::new(RealDockerCliRuntime {
+            docker_path,
+            docker_context,
+        })
+    };
 
     cancel_transcription_with_runtime(job_id, runtime).await
 }
@@ -3747,6 +3781,64 @@ pub struct TestLlmConnectionResult {
 #[derive(Deserialize)]
 struct OllamaVersionResponse {
     version: String,
+}
+
+#[tauri::command]
+async fn ollama_runtime_get_status(
+    base_url: Option<String>,
+) -> ollama_runtime::OllamaRuntimeStatus {
+    ollama_runtime::get_status(base_url).await
+}
+
+#[tauri::command]
+async fn ollama_runtime_start(
+    base_url: Option<String>,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    ollama_runtime::start_service(base_url).await
+}
+
+#[tauri::command]
+async fn ollama_runtime_check_update(
+    base_url: Option<String>,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    ollama_runtime::check_update(base_url).await
+}
+
+#[tauri::command]
+async fn ollama_runtime_install_or_upgrade(
+    action: String,
+    base_url: Option<String>,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    ollama_runtime::install_or_upgrade(&action, base_url).await
+}
+
+#[tauri::command]
+async fn ollama_models_get_catalog(
+    base_url: Option<String>,
+) -> ollama_runtime::OllamaModelCatalogResponse {
+    ollama_runtime::get_models_catalog(base_url).await
+}
+
+#[tauri::command]
+async fn ollama_model_pull(
+    app: tauri::AppHandle,
+    model: String,
+    base_url: Option<String>,
+) -> Result<ollama_runtime::OllamaModelPullResult, String> {
+    ollama_runtime::pull_curated_model(app, model, base_url).await
+}
+
+#[tauri::command]
+async fn ollama_model_pull_cancel(model: Option<String>) -> Result<bool, String> {
+    ollama_runtime::cancel_curated_model_pull(model).await
+}
+
+#[tauri::command]
+async fn ollama_model_delete(
+    model: String,
+    base_url: Option<String>,
+) -> Result<ollama_runtime::OllamaModelCatalogResponse, String> {
+    ollama_runtime::delete_curated_model(model, base_url).await
 }
 
 #[tauri::command]
@@ -5200,9 +5292,91 @@ async fn read_docker_server_version_with_context(
 }
 
 #[tauri::command]
+fn get_host_platform() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "other"
+    }
+}
+
+#[tauri::command]
+async fn macos_get_runtime_tools_status() -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let tools = local_asr_macos::get_runtime_tools_status().await;
+        return tools
+            .into_iter()
+            .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
+            .collect();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("このコマンドは macOS でのみ利用できます".to_string())
+    }
+}
+
+#[tauri::command]
+async fn macos_check_runtime_tool_update(tool: String) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = local_asr_macos::check_runtime_tool_update(&tool).await?;
+        return serde_json::to_value(status).map_err(|e| e.to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tool;
+        Err("このコマンドは macOS でのみ利用できます".to_string())
+    }
+}
+
+#[tauri::command]
+async fn macos_install_or_upgrade_runtime_tool(
+    tool: String,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = local_asr_macos::install_or_upgrade_runtime_tool(&tool, &action).await?;
+        return serde_json::to_value(status).map_err(|e| e.to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (tool, action);
+        Err("このコマンドは macOS でのみ利用できます".to_string())
+    }
+}
+
+#[tauri::command]
+async fn macos_install_runtime_deps() -> Result<DockerStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return local_asr_macos::install_runtime_deps().await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("このコマンドは macOS でのみ利用できます".to_string())
+    }
+}
+
+#[tauri::command]
 async fn docker_check_status() -> DockerStatus {
-    // 1. Desktop検出を先に行う
-    let desktop_path = find_docker_desktop();
+    #[cfg(target_os = "macos")]
+    {
+        return local_asr_macos::check_runtime_status().await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // 1. Desktop検出を先に行う
+        let desktop_path = find_docker_desktop();
     let desktop_found = desktop_path.is_some();
 
     // 2. CLI検出
@@ -5281,6 +5455,7 @@ async fn docker_check_status() -> DockerStatus {
         error_kind,
         error_message,
         docker_context: Some(docker_context),
+    }
     }
 }
 
@@ -5413,15 +5588,31 @@ fn mask_hf_token(token: &str) -> String {
 
 #[tauri::command]
 fn hf_token_get_status() -> HuggingFaceTokenStatus {
-    match std::env::var("HF_TOKEN") {
-        Ok(token) if !token.trim().is_empty() => HuggingFaceTokenStatus {
-            configured: true,
-            masked_value: Some(mask_hf_token(token.trim())),
-        },
-        _ => HuggingFaceTokenStatus {
-            configured: false,
-            masked_value: None,
-        },
+    #[cfg(target_os = "macos")]
+    {
+        match local_asr_macos::get_hf_token_keychain() {
+            Some(token) => HuggingFaceTokenStatus {
+                configured: true,
+                masked_value: Some(mask_hf_token(&token)),
+            },
+            None => HuggingFaceTokenStatus {
+                configured: false,
+                masked_value: None,
+            },
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match std::env::var("HF_TOKEN") {
+            Ok(token) if !token.trim().is_empty() => HuggingFaceTokenStatus {
+                configured: true,
+                masked_value: Some(mask_hf_token(token.trim())),
+            },
+            _ => HuggingFaceTokenStatus {
+                configured: false,
+                masked_value: None,
+            },
+        }
     }
 }
 
@@ -5462,7 +5653,21 @@ fn hf_token_save(input: HuggingFaceTokenSaveInput) -> HuggingFaceTokenSaveResult
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        match local_asr_macos::save_hf_token_keychain(&token) {
+            Ok(()) => HuggingFaceTokenSaveResult {
+                success: true,
+                message: "HF_TOKENをmacOS Keychainに保存しました".to_string(),
+            },
+            Err(e) => HuggingFaceTokenSaveResult {
+                success: false,
+                message: e,
+            },
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         std::env::set_var("HF_TOKEN", &token);
         HuggingFaceTokenSaveResult {
@@ -5506,7 +5711,21 @@ fn hf_token_delete() -> HuggingFaceTokenSaveResult {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        match local_asr_macos::delete_hf_token_keychain() {
+            Ok(()) => HuggingFaceTokenSaveResult {
+                success: true,
+                message: "HF_TOKENを削除しました".to_string(),
+            },
+            Err(e) => HuggingFaceTokenSaveResult {
+                success: false,
+                message: e,
+            },
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         std::env::remove_var("HF_TOKEN");
         HuggingFaceTokenSaveResult {
@@ -6285,40 +6504,72 @@ async fn resolve_single_local_asr_status_unified(engine: &str) -> Result<LocalAs
 }
 
 #[tauri::command]
-async fn local_asr_get_status() -> Vec<LocalAsrEngineStatus> {
-    resolve_local_asr_statuses_unified_with_context(None).await
+async fn local_asr_get_status(app: tauri::AppHandle) -> Vec<LocalAsrEngineStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        return local_asr_macos::resolve_statuses(&app).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        resolve_local_asr_statuses_unified_with_context(None).await
+    }
 }
 
 /// Docker daemon確認済みの場合も同一の統一状態解決を使用する。
 /// 呼び出し元（docker_check_status 等）で解決済みの context が渡された場合は同一 context を固定使用する。
 #[tauri::command]
-async fn local_asr_get_status_fast(docker_context: Option<String>) -> Vec<LocalAsrEngineStatus> {
-    resolve_local_asr_statuses_unified_with_context(docker_context).await
+async fn local_asr_get_status_fast(
+    app: tauri::AppHandle,
+    docker_context: Option<String>,
+) -> Vec<LocalAsrEngineStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (&app, &docker_context);
+        return local_asr_macos::resolve_statuses(&app).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        resolve_local_asr_statuses_unified_with_context(docker_context).await
+    }
 }
 
 #[tauri::command]
-async fn local_asr_get_engine_status(engine: String) -> Result<LocalAsrEngineStatus, String> {
-    resolve_single_local_asr_status_unified(&engine).await
+async fn local_asr_get_engine_status(
+    app: tauri::AppHandle,
+    engine: String,
+) -> Result<LocalAsrEngineStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return local_asr_macos::resolve_single_status(&app, &engine).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        resolve_single_local_asr_status_unified(&engine).await
+    }
 }
 
 // ---- Local ASR Install ----
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LocalAsrProgress {
-    engine: String,
-    stage: String,
-    message: String,
+pub(crate) struct LocalAsrProgress {
+    pub(crate) engine: String,
+    pub(crate) stage: String,
+    pub(crate) message: String,
 }
 
-fn local_asr_operation_lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn local_asr_operation_lock() -> &'static tokio::sync::Mutex<()> {
     use std::sync::OnceLock;
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// stderr/stdoutの末尾N行を返す。
-fn tail_stderr(source: &str, max_lines: usize) -> String {
+pub(crate) fn tail_stderr(source: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = source.lines().collect();
     if lines.len() <= max_lines {
         source.trim().to_string()
@@ -6443,7 +6694,14 @@ async fn local_asr_install(
     app: tauri::AppHandle,
     engine: String,
 ) -> Result<LocalAsrEngineStatus, String> {
-    use tauri::Emitter;
+    #[cfg(target_os = "macos")]
+    {
+        return local_asr_macos::install_engine(&app, engine).await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::Emitter;
 
     // 排他制御
     let _guard = local_asr_operation_lock()
@@ -6574,14 +6832,23 @@ async fn local_asr_install(
     .ok();
 
     Ok(status)
+    }
 }
 
 #[tauri::command]
 async fn local_asr_uninstall(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     engine: String,
 ) -> Result<LocalAsrEngineStatus, String> {
-    // 排他制御
+    #[cfg(target_os = "macos")]
+    {
+        return local_asr_macos::uninstall_engine(&app, engine).await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &app;
+        // 排他制御
     let _guard = local_asr_operation_lock()
         .try_lock()
         .map_err(|_| "ローカルASR環境の処理がすでに実行中です".to_string())?;
@@ -6680,6 +6947,7 @@ async fn local_asr_uninstall(
         true,
         Some(&docker_context),
     ))
+    }
 }
 
 pub fn run() {
@@ -6718,6 +6986,33 @@ pub fn run() {
             }
 
             app.manage(GoogleAuthState { manager, transport });
+
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{MenuBuilder, SubmenuBuilder};
+                let app_menu = SubmenuBuilder::new(app, "ASR Composer")
+                    .hide()
+                    .hide_others()
+                    .show_all()
+                    .separator()
+                    .quit()
+                    .build()?;
+                let edit_menu = SubmenuBuilder::new(app, "編集")
+                    .undo()
+                    .redo()
+                    .separator()
+                    .cut()
+                    .copy()
+                    .paste()
+                    .select_all()
+                    .build()?;
+                let menu = MenuBuilder::new(app)
+                    .item(&app_menu)
+                    .item(&edit_menu)
+                    .build()?;
+                app.set_menu(menu)?;
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -6731,6 +7026,14 @@ pub fn run() {
             save_multi_asr_settings,
             fetch_models,
             test_connection_ollama,
+            ollama_runtime_get_status,
+            ollama_runtime_start,
+            ollama_runtime_check_update,
+            ollama_runtime_install_or_upgrade,
+            ollama_models_get_catalog,
+            ollama_model_pull,
+            ollama_model_pull_cancel,
+            ollama_model_delete,
             call_ollama_chat,
             call_correction_llm,
             test_llm_connection,
@@ -6752,6 +7055,11 @@ pub fn run() {
             xiaomi_mimo_asr_run_builtin_test,
             docker_check_status,
             docker_start_desktop,
+            macos_install_runtime_deps,
+            macos_get_runtime_tools_status,
+            macos_check_runtime_tool_update,
+            macos_install_or_upgrade_runtime_tool,
+            get_host_platform,
             hf_token_get_status,
             hf_token_save,
             hf_token_delete,

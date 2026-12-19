@@ -1393,6 +1393,7 @@ pub fn run_antigravity_cli_command_bounded(
     }
     let out_res = out_rx.recv_timeout(Duration::from_millis(500));
     let err_res = err_rx.recv_timeout(Duration::from_millis(500));
+    let drain_completed = out_res.is_ok() && err_res.is_ok();
     AntigravityProcessOutcome {
         exit_code,
         stdout: out_res.unwrap_or_default(),
@@ -1400,7 +1401,7 @@ pub fn run_antigravity_cli_command_bounded(
         timed_out,
         overflowed,
         termination_confirmed,
-        drain_completed: out_res.is_ok() && err_res.is_ok(),
+        drain_completed,
     }
 }
 

@@ -90,7 +90,7 @@ jobs:
             Remove-Item -LiteralPath 'oauth-client.dev.json' -Force
           }
 
-      - name: Stage release artifacts and generate latest.json
+      - name: Stage Windows release artifacts
         shell: pwsh
         run: |
           $v = $env:RELEASE_VERSION
@@ -101,14 +101,153 @@ jobs:
             throw "Expected NSIS updater artifacts missing in $nsisDir"
           }
           New-Item -ItemType Directory -Force -Path 'release-staging' | Out-Null
-          $normSetup = "release-staging/ASR-Composer_${v}_x64-setup.exe"
-          $normSig = "${normSetup}.sig"
-          Copy-Item -LiteralPath $rawSetup -Destination $normSetup -Force
-          Copy-Item -LiteralPath $rawSig -Destination $normSig -Force
-          node scripts/generate-updater-manifest.mjs `
-            --version $v `
-            --installer $normSetup `
-            --sig $normSig `
+          Copy-Item -LiteralPath $rawSetup -Destination "release-staging/ASR-Composer_${v}_x64-setup.exe" -Force
+          Copy-Item -LiteralPath $rawSig -Destination "release-staging/ASR-Composer_${v}_x64-setup.exe.sig" -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: |
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_x64-setup.exe
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_x64-setup.exe.sig
+
+  release-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release tag and version consistency
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+          REF_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$DISPATCH_TAG"
+          else
+            tag="$REF_TAG"
+          fi
+          if ! [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag '$tag'; expected vX.Y.Z" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          pkg_ver="$(node -p "require('./package.json').version")"
+          mac_ver="$(node -p "require('./src-tauri/tauri.macos.conf.json').version ?? ''")"
+          if [ "$pkg_ver" != "$version" ] || { [ -n "$mac_ver" ] && [ "$mac_ver" != "$version" ]; }; then
+            echo "Version mismatch for tag ${tag}: package.json=${pkg_ver}, tauri.macos.conf.json=${mac_ver}" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Validate signing secrets
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD}" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets must be configured." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build signed macOS app, DMG, and updater artifacts
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri:build:macos
+
+      - name: Stage macOS release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${RELEASE_VERSION}"
+          dmg_raw="src-tauri/target/release/bundle/dmg/ASR Composer_${v}_aarch64.dmg"
+          tar_raw="src-tauri/target/release/bundle/macos/ASR Composer.app.tar.gz"
+          sig_raw="${tar_raw}.sig"
+          if [ ! -f "$dmg_raw" ] || [ ! -f "$tar_raw" ] || [ ! -f "$sig_raw" ]; then
+            echo "Expected macOS release/updater artifacts missing" >&2
+            exit 1
+          fi
+          mkdir -p release-staging
+          cp "$dmg_raw" "release-staging/ASR-Composer_${v}_aarch64.dmg"
+          cp "$tar_raw" "release-staging/ASR-Composer_${v}_aarch64.app.tar.gz"
+          cp "$sig_raw" "release-staging/ASR-Composer_${v}_aarch64.app.tar.gz.sig"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-artifacts
+          path: |
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_aarch64.dmg
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_aarch64.app.tar.gz
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_aarch64.app.tar.gz.sig
+
+  publish-release:
+    needs: [release-windows, release-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+          REF_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$DISPATCH_TAG"
+          else
+            tag="$REF_TAG"
+          fi
+          if ! [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag '$tag'; expected vX.Y.Z" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+
+      - name: Download Windows and macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+          merge-multiple: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate multi-platform latest.json
+        run: |
+          v="${RELEASE_VERSION}"
+          node scripts/generate-updater-manifest.mjs \
+            --version "$v" \
+            --installer "release-staging/ASR-Composer_${v}_x64-setup.exe" \
+            --sig "release-staging/ASR-Composer_${v}_x64-setup.exe.sig" \
+            --mac-installer "release-staging/ASR-Composer_${v}_aarch64.app.tar.gz" \
+            --mac-sig "release-staging/ASR-Composer_${v}_aarch64.app.tar.gz.sig" \
             --output release-staging/latest.json
 
       - name: Publish GitHub Release
@@ -118,4 +257,7 @@ jobs:
           files: |
             release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_x64-setup.exe
             release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_x64-setup.exe.sig
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_aarch64.dmg
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_aarch64.app.tar.gz
+            release-staging/ASR-Composer_${{ env.RELEASE_VERSION }}_aarch64.app.tar.gz.sig
             release-staging/latest.json

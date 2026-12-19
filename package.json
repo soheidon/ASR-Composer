@@ -1,13 +1,15 @@
 {
   "name": "asr-composer",
   "private": true,
-  "version": "0.10.1",
+  "version": "0.11.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "tauri:dev:macos": "tauri dev --config src-tauri/tauri.macos.conf.json",
+    "tauri:build:macos": "tauri build --config src-tauri/tauri.macos.conf.json",
     "test": "vitest run"
   },
   "dependencies": {

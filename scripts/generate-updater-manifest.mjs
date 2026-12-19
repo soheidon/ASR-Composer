@@ -48,22 +48,35 @@ export function validateSignatureText(rawSignature) {
   return normalized;
 }
 
-export function buildStableAssetUrl(version, assetFileName) {
+const PLATFORM_ASSET_NAMES = {
+  "windows-x86_64": (version) => `ASR-Composer_${version}_x64-setup.exe`,
+  "darwin-aarch64": (version) => `ASR-Composer_${version}_aarch64.app.tar.gz`,
+};
+
+export function buildStableAssetUrl(version, assetFileName, platform = "windows-x86_64") {
   if (!SEMVER_RE.test(version ?? "")) {
     throw new Error(`Invalid version '${version}'; expected X.Y.Z`);
   }
-  const expectedName = `ASR-Composer_${version}_x64-setup.exe`;
+  const makeExpectedName = PLATFORM_ASSET_NAMES[platform];
+  if (!makeExpectedName) {
+    throw new Error(`Unsupported updater platform '${platform}'`);
+  }
+  const expectedName = makeExpectedName(version);
   if (assetFileName !== expectedName) {
     throw new Error(`Asset filename must be '${expectedName}', got '${assetFileName}'`);
   }
   const urlString = `https://github.com/soheidon/ASR-Composer/releases/download/v${version}/${expectedName}`;
-  validateReleaseAssetUrl(version, urlString);
+  validateReleaseAssetUrl(version, urlString, platform);
   return urlString;
 }
 
-export function validateReleaseAssetUrl(version, assetUrl) {
+export function validateReleaseAssetUrl(version, assetUrl, platform = "windows-x86_64") {
   if (!SEMVER_RE.test(version ?? "")) {
     throw new Error(`Invalid version '${version}'; expected X.Y.Z`);
+  }
+  const makeExpectedName = PLATFORM_ASSET_NAMES[platform];
+  if (!makeExpectedName) {
+    throw new Error(`Unsupported updater platform '${platform}'`);
   }
   let url;
   try {
@@ -77,29 +90,53 @@ export function validateReleaseAssetUrl(version, assetUrl) {
   if (/%2f|%5c|(?:^|\/)(?:\.|%2e){2}(?:\/|%2f|%5c|$)/i.test(assetUrl)) {
     throw new Error("Asset URL must not contain path traversal or encoded separators");
   }
-  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedName = makeExpectedName(version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const expectedRe = new RegExp(
-    `^https://github\\.com/soheidon/ASR-Composer/releases/download/v${escaped}/ASR-Composer_${escaped}_x64-setup\\.exe$`,
+    `^https://github\\.com/soheidon/ASR-Composer/releases/download/v${escapedVersion}/${escapedName}$`,
   );
   if (!expectedRe.test(assetUrl)) {
     throw new Error("Asset URL does not match fixed GitHub Release asset path for this version");
   }
 }
 
-export function generateManifestObject({ version, assetFileName, signatureText, notes, pubDate }) {
+export function generateManifestObject({
+  version,
+  assetFileName,
+  signatureText,
+  macAssetFileName,
+  macSignatureText,
+  notes,
+  pubDate,
+}) {
   const normalizedSignature = validateSignatureText(signatureText);
   const signature = Buffer.from(normalizedSignature, "utf8").toString("base64");
-  const url = buildStableAssetUrl(version, assetFileName);
+  const url = buildStableAssetUrl(version, assetFileName, "windows-x86_64");
+  const platforms = {
+    "windows-x86_64": {
+      signature,
+      url,
+    },
+  };
+
+  if (Boolean(macAssetFileName) !== Boolean(macSignatureText)) {
+    throw new Error("Both macAssetFileName and macSignatureText must be provided together");
+  }
+  if (macAssetFileName && macSignatureText) {
+    const normalizedMacSig = validateSignatureText(macSignatureText);
+    const macSignature = Buffer.from(normalizedMacSig, "utf8").toString("base64");
+    const macUrl = buildStableAssetUrl(version, macAssetFileName, "darwin-aarch64");
+    platforms["darwin-aarch64"] = {
+      signature: macSignature,
+      url: macUrl,
+    };
+  }
+
   return {
     version,
     notes: notes ?? `ASR Composer v${version}`,
     pub_date: pubDate ?? new Date().toISOString(),
-    platforms: {
-      "windows-x86_64": {
-        signature,
-        url,
-      },
-    },
+    platforms,
   };
 }
 
@@ -120,20 +157,30 @@ async function runCli() {
   const version = args.version;
   const installerPath = args.installer;
   const sigPath = args.sig;
+  const macInstallerPath = args["mac-installer"];
+  const macSigPath = args["mac-sig"];
   const outputPath = args.output;
   const notes = args.notes;
 
   if (!version || !installerPath || !sigPath || !outputPath) {
-    console.error("Usage: node generate-updater-manifest.mjs --version <X.Y.Z> --installer <path> --sig <path> --output <path> [--notes <text>]");
+    console.error("Usage: node generate-updater-manifest.mjs --version <X.Y.Z> --installer <path> --sig <path> [--mac-installer <path> --mac-sig <path>] --output <path> [--notes <text>]");
+    process.exitCode = 1;
+    return;
+  }
+  if (Boolean(macInstallerPath) !== Boolean(macSigPath)) {
+    console.error("Both --mac-installer and --mac-sig must be provided together");
     process.exitCode = 1;
     return;
   }
 
   const rawSig = await readFile(resolve(sigPath), "utf8");
+  const rawMacSig = macSigPath ? await readFile(resolve(macSigPath), "utf8") : undefined;
   const manifest = generateManifestObject({
     version,
     assetFileName: basename(installerPath),
     signatureText: rawSig,
+    macAssetFileName: macInstallerPath ? basename(macInstallerPath) : undefined,
+    macSignatureText: rawMacSig,
     notes,
   });
 

@@ -86,6 +86,8 @@ import {
 } from "./google-auth";
 import {
   renderDockerStatusContent,
+  renderMacRuntimeToolsContent,
+  renderMacRuntimeToolCard,
   renderHuggingFaceTokenSection,
   renderLocalAsrSection,
   renderLocalAsrInstallCache,
@@ -96,7 +98,14 @@ import {
   resolveLocalAsrState,
   escapeHtml,
 } from "./docker";
-import type { DockerStatus, HuggingFaceTokenStatus, HuggingFaceTokenSaveResult, LocalAsrEngineStatus, LocalAsrProgress, LocalAsrInstallState } from "./docker";
+import type { DockerStatus, MacRuntimeToolStatus, HuggingFaceTokenStatus, HuggingFaceTokenSaveResult, LocalAsrEngineStatus, LocalAsrProgress, LocalAsrInstallState } from "./docker";
+import { renderOllamaRuntimeCard, type OllamaRuntimeStatus } from "./ollama-runtime";
+import {
+  renderOllamaModelsSection,
+  type OllamaModelCatalogResponse,
+  type OllamaModelPullProgress,
+  type OllamaModelPullResult,
+} from "./ollama-models";
 import {
   renderEditorPage,
   renderEditor,
@@ -170,6 +179,88 @@ type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
 let tauriWindow: any = null;
 let invokeFn: InvokeFn | null = null;
+let isMacOsPlatform = false;
+
+function renderMacUnsupportedNotice(featureTitle: string): string {
+  return `
+    <div class="docker-status-card docker-status-warning" style="margin: 16px 0;">
+      <div class="docker-status-row">
+        <span class="material-symbols-outlined" style="color: var(--color-warning, #f59e0b);">info</span>
+        <span>${featureTitle} は Mac 版 v0.11.0 では未対応です</span>
+      </div>
+      <p class="docker-status-desc">
+        現在の Apple Silicon Mac 版（v0.11.0）はローカルASRモデルの実行を先行対応しています。
+        クラウドASR・LLM/API補正・外部CLI連携は今後のバージョンで順次対応予定です。
+      </p>
+    </div>`;
+}
+
+function applyMacOsLocalOnlyGuards(): void {
+  if (!isMacOsPlatform) return;
+  document.body.classList.add("is-macos");
+
+  const modeSelectIds = [
+    "asrModeSelect",
+    "multiAsrFirstSourceModeSelect",
+    "multiAsrSecondSourceModeSelect",
+  ];
+  for (const id of modeSelectIds) {
+    const select = document.getElementById(id) as HTMLSelectElement | null;
+    if (!select) continue;
+    const cloudOption = select.querySelector<HTMLOptionElement>('option[value="cloud"]');
+    if (cloudOption) {
+      cloudOption.disabled = true;
+      cloudOption.textContent = "API (Mac版未対応)";
+    }
+    if (select.value === "cloud") {
+      select.value = "local";
+    }
+  }
+
+  const dockerSubpage = document.getElementById("subpage-settings-docker");
+  if (dockerSubpage && !dockerSubpage.dataset.macCustomized) {
+    dockerSubpage.dataset.macCustomized = "true";
+    const pageTitle = dockerSubpage.querySelector<HTMLElement>(".settings-content-title");
+    if (pageTitle) pageTitle.textContent = "ローカルASR環境設定";
+    const firstSection = dockerSubpage.querySelector<HTMLElement>(".api-section");
+    const firstTitle = firstSection?.querySelector<HTMLElement>(".api-section-title");
+    const firstDesc = firstSection?.querySelector<HTMLElement>(".api-section-desc");
+    if (firstTitle) firstTitle.textContent = "Apple Silicon ランタイム (uv / ffmpeg)";
+    if (firstDesc) {
+      firstDesc.remove();
+    }
+  }
+
+  const correctionProviderSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
+  if (correctionProviderSelect) {
+    for (const [value, label] of [
+      ["api", "API (Mac版未対応)"],
+      ["cli", "CLI (Mac版未対応)"],
+    ] as const) {
+      const option = correctionProviderSelect.querySelector<HTMLOptionElement>(`option[value="${value}"]`);
+      if (option) {
+        option.disabled = true;
+        option.textContent = label;
+      }
+    }
+    if (correctionProviderSelect.value === "api" || correctionProviderSelect.value === "cli") {
+      correctionProviderSelect.value = "ollama";
+    }
+  }
+
+  const guardedSubpages: Array<{ id: string; title: string }> = [
+    { id: "subpage-settings", title: "クラウドASR API設定" },
+    { id: "subpage-settings-llm-api", title: "補正LLM用API連携" },
+    { id: "subpage-settings-cli", title: "CLI設定" },
+  ];
+  for (const item of guardedSubpages) {
+    const subEl = document.getElementById(item.id);
+    if (!subEl || subEl.dataset.macGuarded === "true") continue;
+    subEl.dataset.macGuarded = "true";
+    const inner = subEl.querySelector<HTMLElement>(".settings-content-inner") ?? subEl;
+    inner.innerHTML = renderMacUnsupportedNotice(item.title);
+  }
+}
 
 async function initializeTauri(): Promise<void> {
   if (!("__TAURI_INTERNALS__" in window)) {
@@ -179,6 +270,15 @@ async function initializeTauri(): Promise<void> {
   const core = await import("@tauri-apps/api/core");
   tauriWindow = getCurrentWindow();
   invokeFn = core.invoke;
+  try {
+    const platform = await core.invoke<string>("get_host_platform");
+    isMacOsPlatform = platform === "macos";
+    if (isMacOsPlatform) {
+      document.body.classList.add("is-macos");
+    }
+  } catch {
+    isMacOsPlatform = false;
+  }
   setEditorInvoke(invokeFn);
   await setupWindowCloseGuard();
 }
@@ -639,6 +739,13 @@ const settingsOllamaPage = `
         <div class="settings-content-inner">
           <div class="api-section">
             <div class="api-section-header">
+              <h4 class="api-section-title">Ollama ランタイム</h4>
+              <p class="api-section-desc">Ollama のインストール状態・起動状態・更新を管理します。</p>
+            </div>
+            <div id="ollamaRuntimeContainer"></div>
+          </div>
+          <div class="api-section">
+            <div class="api-section-header">
               <h4 class="api-section-title">OllamaローカルLLM</h4>
               <p class="api-section-desc">ローカルで動作するOllamaモデルの接続先と既定モデルを設定します。</p>
             </div>
@@ -672,14 +779,12 @@ const settingsOllamaPage = `
                     <div class="model-select-row">
                       <select class="model-select" id="ollamaModelSelect" data-field="model">
                         <option value="">モデルを選択...</option>
-                        <option value="__manual__">モデルIDを直接入力...</option>
                       </select>
                       <button class="btn-fetch-models" type="button" data-provider-id="ollama">
                         <span class="material-symbols-outlined">refresh</span>
                         モデル一覧を取得
                       </button>
                     </div>
-                    <input type="text" class="model-manual-input" id="ollamaModelManual" placeholder="モデルIDを入力" style="display:none;" data-field="model-manual" />
                   </div>
                   <div class="api-actions">
                     <button class="btn-test-send" type="button">
@@ -690,6 +795,13 @@ const settingsOllamaPage = `
                 </div>
               </div>
             </div>
+          </div>
+          <div class="api-section">
+            <div class="api-section-header">
+              <h4 class="api-section-title">推奨ローカルLLMモデル</h4>
+              <p class="api-section-desc">文字起こし補正向けの推奨モデルを GUI からダウンロード・管理できます。</p>
+            </div>
+            <div id="ollamaModelsContainer"></div>
           </div>
         </div>
       </div>
@@ -1272,7 +1384,7 @@ async function restoreAsrSelection(): Promise<void> {
   if (!modeSelect || !engineSelect) {
     return;
   }
-  const savedMode = settings.asr_mode === "local" ? "local" : "cloud";
+  const savedMode = isMacOsPlatform ? "local" : (settings.asr_mode === "local" ? "local" : "cloud");
   modeSelect.value = savedMode;
 
   if (savedMode === "local") {
@@ -2886,6 +2998,8 @@ async function mountSettingsSubpage(
     bindModelSelects(subContainer);
     bindOllamaFetchButton(subContainer);
     bindOllamaTestButton(subContainer);
+    void loadAndRenderOllamaRuntimeStatus(subContainer);
+    void loadAndRenderOllamaModels(subContainer);
     return "mounted";
   } else if (subpageKey === "settings:docker") {
     void loadAndRenderHuggingFaceToken();
@@ -3471,13 +3585,17 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
   }
 
   if (page === "settings-cli") {
-    mountCliToolsSettings();
+    if (!isMacOsPlatform) {
+      mountCliToolsSettings();
+    }
   } else {
     unmountCliToolsSettings();
   }
 
   if (page === "settings-llm-api") {
-    mountLlmApiSettings();
+    if (!isMacOsPlatform) {
+      mountLlmApiSettings();
+    }
   } else {
     unmountLlmApiSettings();
   }
@@ -3532,6 +3650,8 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
   if (page === "transcribe") {
     syncMultiAsrUiFromState();
   }
+
+  applyMacOsLocalOnlyGuards();
 
   return "completed";
 }
@@ -7176,15 +7296,17 @@ async function loadOllamaSettings(navGeneration?: number, container: ParentNode 
       if (modelSelect) {
         const options = Array.from(modelSelect.options);
         const match = options.find(o => o.value === saved.default_model);
-        if (match) {
-          modelSelect.value = saved.default_model;
-        } else if (modelManualInput) {
-          modelSelect.value = "__manual__";
-          modelManualInput.style.display = "";
-          modelManualInput.value = saved.default_model;
+        if (!match) {
+          const opt = document.createElement("option");
+          opt.value = saved.default_model;
+          opt.textContent = saved.default_model;
+          modelSelect.appendChild(opt);
         }
-      } else if (modelManualInput) {
+        modelSelect.value = saved.default_model;
+      }
+      if (modelManualInput) {
         modelManualInput.value = saved.default_model;
+        modelManualInput.style.display = "none";
       }
     }
 
@@ -7318,6 +7440,432 @@ function bindOllamaTestButton(container: ParentNode = document) {
   });
 }
 
+let ollamaRuntimeRequestRevision = 0;
+
+function getOllamaBaseUrlValue(container: ParentNode = document): string {
+  const input =
+    container.querySelector<HTMLInputElement>("#ollamaBaseUrl") ??
+    document.querySelector<HTMLInputElement>("#ollamaBaseUrl");
+  return input?.value.trim() || "http://localhost:11434";
+}
+
+function renderAndBindOllamaRuntime(
+  runtimeContainer: HTMLElement,
+  rootContainer: ParentNode,
+  status: OllamaRuntimeStatus,
+): void {
+  runtimeContainer.innerHTML = renderOllamaRuntimeCard(status);
+  bindOllamaRuntimeButtons(runtimeContainer, rootContainer);
+}
+
+async function loadAndRenderOllamaRuntimeStatus(container: ParentNode = document): Promise<OllamaRuntimeStatus | null> {
+  const runtimeContainer =
+    container.querySelector<HTMLElement>("#ollamaRuntimeContainer") ??
+    document.getElementById("ollamaRuntimeContainer");
+  if (!runtimeContainer) return null;
+
+  const reqRevision = ++ollamaRuntimeRequestRevision;
+  const baseUrl = getOllamaBaseUrlValue(container);
+
+  if (!invokeFn) {
+    runtimeContainer.innerHTML = "";
+    return null;
+  }
+
+  runtimeContainer.innerHTML = renderOllamaRuntimeCard(null);
+  try {
+    const status = await invokeTauri<OllamaRuntimeStatus>("ollama_runtime_get_status", { baseUrl });
+    if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return null;
+    renderAndBindOllamaRuntime(runtimeContainer, container, status);
+    return status;
+  } catch (e) {
+    if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return null;
+    console.warn("ollama_runtime_get_status error:", e);
+    runtimeContainer.innerHTML = "";
+    return null;
+  }
+}
+
+function bindOllamaRuntimeButtons(runtimeContainer: HTMLElement, rootContainer: ParentNode): void {
+  const setBusy = (btn: HTMLButtonElement, label: string): (() => void) => {
+    const originalHtml = btn.innerHTML;
+    const buttons = Array.from(runtimeContainer.querySelectorAll<HTMLButtonElement>("button"));
+    const prevDisabled = buttons.map((b) => b.disabled);
+    buttons.forEach((b) => {
+      b.disabled = true;
+    });
+    btn.innerHTML = `<span class="material-symbols-outlined spin">progress_activity</span> ${label}`;
+    return () => {
+      if (btn.isConnected) {
+        btn.innerHTML = originalHtml;
+      }
+      buttons.forEach((b, idx) => {
+        if (b.isConnected) {
+          b.disabled = prevDisabled[idx];
+        }
+      });
+    };
+  };
+
+  runtimeContainer.querySelector<HTMLButtonElement>("[data-ollama-runtime-refresh]")?.addEventListener(
+    "click",
+    () => {
+      void loadAndRenderOllamaRuntimeStatus(rootContainer);
+    },
+    { once: true },
+  );
+
+  runtimeContainer.querySelector<HTMLButtonElement>("[data-ollama-runtime-check-update]")?.addEventListener(
+    "click",
+    async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement;
+      const reqRevision = ++ollamaRuntimeRequestRevision;
+      const restore = setBusy(btn, "確認中…");
+      try {
+        const status = await invokeTauri<OllamaRuntimeStatus>("ollama_runtime_check_update", {
+          baseUrl: getOllamaBaseUrlValue(rootContainer),
+        });
+        if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+        renderAndBindOllamaRuntime(runtimeContainer, rootContainer, status);
+      } catch (e) {
+        if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+        restore();
+        await showAppDialog({
+          title: "Ollama 更新確認",
+          message: `更新確認に失敗しました: ${e}`,
+          type: "error",
+        });
+        void loadAndRenderOllamaRuntimeStatus(rootContainer);
+      }
+    },
+    { once: true },
+  );
+
+  const bindInstallOrUpgrade = (selector: string, action: "install" | "upgrade", busyLabel: string, title: string) => {
+    runtimeContainer.querySelector<HTMLButtonElement>(selector)?.addEventListener(
+      "click",
+      async (ev) => {
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const reqRevision = ++ollamaRuntimeRequestRevision;
+        const restore = setBusy(btn, busyLabel);
+        try {
+          const status = await invokeTauri<OllamaRuntimeStatus>("ollama_runtime_install_or_upgrade", {
+            action,
+            baseUrl: getOllamaBaseUrlValue(rootContainer),
+          });
+          if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+          renderAndBindOllamaRuntime(runtimeContainer, rootContainer, status);
+        } catch (e) {
+          if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+          restore();
+          await showAppDialog({
+            title,
+            message: `${action === "install" ? "インストール" : "更新"}に失敗しました: ${e}`,
+            type: "error",
+          });
+          void loadAndRenderOllamaRuntimeStatus(rootContainer);
+        }
+      },
+      { once: true },
+    );
+  };
+
+  bindInstallOrUpgrade("[data-ollama-runtime-install]", "install", "インストール中…", "Ollama インストール");
+  bindInstallOrUpgrade("[data-ollama-runtime-upgrade]", "upgrade", "更新中…", "Ollama 更新");
+
+  runtimeContainer.querySelector<HTMLButtonElement>("[data-ollama-runtime-start]")?.addEventListener(
+    "click",
+    async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement;
+      const reqRevision = ++ollamaRuntimeRequestRevision;
+      const restore = setBusy(btn, "起動中…");
+      const baseUrl = getOllamaBaseUrlValue(rootContainer);
+      try {
+        let status = await invokeTauri<OllamaRuntimeStatus>("ollama_runtime_start", { baseUrl });
+        if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+        renderAndBindOllamaRuntime(runtimeContainer, rootContainer, status);
+
+        if (!status.serviceRunning) {
+          const maxAttempts = 10;
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+            status = await invokeTauri<OllamaRuntimeStatus>("ollama_runtime_get_status", { baseUrl });
+            if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+            renderAndBindOllamaRuntime(runtimeContainer, rootContainer, status);
+            if (status.serviceRunning) break;
+          }
+        }
+
+        if (status.serviceRunning) {
+          void loadAndRenderOllamaModels(rootContainer);
+          const item =
+            rootContainer.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']") ??
+            document.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']");
+          const fetchBtn = item?.querySelector<HTMLElement>(".btn-fetch-models[data-provider-id='ollama']");
+          if (item && fetchBtn && item.isConnected) {
+            void fetchProviderModels("ollama", item, fetchBtn);
+          }
+        }
+      } catch (e) {
+        if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
+        restore();
+        await showAppDialog({
+          title: "Ollama 起動",
+          message: `Ollamaの起動に失敗しました: ${e}`,
+          type: "error",
+        });
+        void loadAndRenderOllamaRuntimeStatus(rootContainer);
+      }
+    },
+    { once: true },
+  );
+}
+
+let ollamaModelsRequestRevision = 0;
+let ollamaModelsCatalogCache: OllamaModelCatalogResponse | null = null;
+const ollamaModelPullProgressCache = new Map<string, OllamaModelPullProgress>();
+const ollamaLatestPullIdByModel = new Map<string, number>();
+let ollamaModelPullListenerPromise: Promise<void> | null = null;
+
+async function ensureOllamaModelPullListener(): Promise<void> {
+  if (ollamaModelPullListenerPromise || !invokeFn) return;
+  ollamaModelPullListenerPromise = (async () => {
+    try {
+      const { listen } = await import("@tauri-apps/api/event");
+      await listen<OllamaModelPullProgress>("ollama-model-pull-progress", (event) => {
+        const payload = event.payload;
+        if (!payload?.model) return;
+        const lastSeenId = ollamaLatestPullIdByModel.get(payload.model) ?? 0;
+        if (payload.pullId < lastSeenId) {
+          return;
+        }
+        ollamaLatestPullIdByModel.set(payload.model, payload.pullId);
+        const isTerminal =
+          payload.phase === "completed" ||
+          payload.phase === "cancelled" ||
+          payload.phase === "error";
+        if (isTerminal) {
+          ollamaModelPullProgressCache.delete(payload.model);
+          if (
+            ollamaModelsCatalogCache &&
+            ollamaModelsCatalogCache.activePullId === payload.pullId
+          ) {
+            ollamaModelsCatalogCache = {
+              ...ollamaModelsCatalogCache,
+              activePullId: null,
+              activePullModel: null,
+            };
+          }
+        } else {
+          ollamaModelPullProgressCache.set(payload.model, payload);
+          if (ollamaModelsCatalogCache) {
+            ollamaModelsCatalogCache = {
+              ...ollamaModelsCatalogCache,
+              activePullId: payload.pullId,
+              activePullModel: payload.model,
+            };
+          }
+        }
+
+        const modelsContainer = document.getElementById("ollamaModelsContainer");
+        const ollamaSubpage = document.getElementById("subpage-settings-ollama") ?? document;
+        if (modelsContainer && modelsContainer.isConnected && ollamaModelsCatalogCache) {
+          renderAndBindOllamaModels(modelsContainer, ollamaSubpage, ollamaModelsCatalogCache);
+        }
+      });
+    } catch (error) {
+      ollamaModelPullListenerPromise = null;
+      console.warn("Failed to install ollama-model-pull-progress listener:", error);
+    }
+  })();
+  await ollamaModelPullListenerPromise;
+}
+
+function renderAndBindOllamaModels(
+  modelsContainer: HTMLElement,
+  rootContainer: ParentNode,
+  catalog: OllamaModelCatalogResponse,
+): void {
+  ollamaModelsCatalogCache = catalog;
+  modelsContainer.innerHTML = renderOllamaModelsSection(catalog, ollamaModelPullProgressCache);
+  bindOllamaModelButtons(modelsContainer, rootContainer);
+}
+
+function refreshOllamaModelSelect(rootContainer: ParentNode): void {
+  const item =
+    rootContainer.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']") ??
+    document.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']");
+  const fetchBtn = item?.querySelector<HTMLElement>(".btn-fetch-models[data-provider-id='ollama']");
+  if (item && fetchBtn && item.isConnected) {
+    void fetchProviderModels("ollama", item, fetchBtn);
+  }
+}
+
+async function loadAndRenderOllamaModels(
+  container: ParentNode = document,
+): Promise<OllamaModelCatalogResponse | null> {
+  const modelsContainer =
+    container.querySelector<HTMLElement>("#ollamaModelsContainer") ??
+    document.getElementById("ollamaModelsContainer");
+  if (!modelsContainer) return null;
+
+  const reqRevision = ++ollamaModelsRequestRevision;
+  const baseUrl = getOllamaBaseUrlValue(container);
+
+  if (!invokeFn) {
+    modelsContainer.innerHTML = "";
+    return null;
+  }
+
+  void ensureOllamaModelPullListener();
+  modelsContainer.innerHTML = renderOllamaModelsSection(
+    ollamaModelsCatalogCache,
+    ollamaModelPullProgressCache,
+  );
+  try {
+    const catalog = await invokeTauri<OllamaModelCatalogResponse>("ollama_models_get_catalog", {
+      baseUrl,
+    });
+    if (reqRevision !== ollamaModelsRequestRevision || !modelsContainer.isConnected) return null;
+    if (!catalog.activePullModel) {
+      ollamaModelPullProgressCache.clear();
+    } else if (catalog.activePullId != null) {
+      for (const [tag, p] of ollamaModelPullProgressCache.entries()) {
+        if (tag !== catalog.activePullModel || p.pullId < catalog.activePullId) {
+          ollamaModelPullProgressCache.delete(tag);
+        }
+      }
+    }
+    renderAndBindOllamaModels(modelsContainer, container, catalog);
+    return catalog;
+  } catch (e) {
+    if (reqRevision !== ollamaModelsRequestRevision || !modelsContainer.isConnected) return null;
+    console.warn("ollama_models_get_catalog error:", e);
+    modelsContainer.innerHTML = "";
+    return null;
+  }
+}
+
+function bindOllamaModelButtons(modelsContainer: HTMLElement, rootContainer: ParentNode): void {
+  modelsContainer.querySelectorAll<HTMLButtonElement>("[data-ollama-model-pull]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      async () => {
+        const model = btn.dataset.ollamaModelPull;
+        if (!model) return;
+        const baseUrl = getOllamaBaseUrlValue(rootContainer);
+        await ensureOllamaModelPullListener();
+        if (ollamaModelsCatalogCache) {
+          ollamaModelsCatalogCache = {
+            ...ollamaModelsCatalogCache,
+            activePullModel: model,
+          };
+          renderAndBindOllamaModels(modelsContainer, rootContainer, ollamaModelsCatalogCache);
+        } else {
+          btn.disabled = true;
+        }
+        try {
+          const result = await invokeTauri<OllamaModelPullResult>("ollama_model_pull", {
+            model,
+            baseUrl,
+          });
+          ollamaModelPullProgressCache.delete(model);
+          if (modelsContainer.isConnected) {
+            renderAndBindOllamaModels(modelsContainer, rootContainer, result.catalog);
+          }
+          if (result.outcome === "completed") {
+            refreshOllamaModelSelect(rootContainer);
+            await showAppDialog({
+              title: "モデルダウンロード",
+              message: `${model} のダウンロードが完了しました。`,
+              type: "success",
+            });
+          }
+        } catch (e) {
+          ollamaModelPullProgressCache.delete(model);
+          await showAppDialog({
+            title: "モデルダウンロード",
+            message: `${model} のダウンロードに失敗しました: ${e}`,
+            type: "error",
+          });
+          void loadAndRenderOllamaModels(rootContainer);
+        }
+      },
+      { once: true },
+    );
+  });
+
+  modelsContainer.querySelectorAll<HTMLButtonElement>("[data-ollama-model-cancel]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      async () => {
+        const model = btn.dataset.ollamaModelCancel;
+        if (!model) return;
+        btn.disabled = true;
+        try {
+          await invokeTauri<boolean>("ollama_model_pull_cancel", { model });
+        } catch (e) {
+          if (btn.isConnected) btn.disabled = false;
+          await showAppDialog({
+            title: "ダウンロードキャンセル",
+            message: `キャンセル要求に失敗しました: ${e}`,
+            type: "error",
+          });
+        }
+      },
+      { once: true },
+    );
+  });
+
+  modelsContainer.querySelectorAll<HTMLButtonElement>("[data-ollama-model-delete]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      async () => {
+        const model = btn.dataset.ollamaModelDelete;
+        if (!model) return;
+        const confirmed = await showAppConfirm({
+          title: "モデルの削除",
+          message: `${model} をローカルの Ollama から削除します。よろしいですか？`,
+          confirmText: "削除",
+          variant: "danger",
+        });
+        if (!confirmed) {
+          if (modelsContainer.isConnected && ollamaModelsCatalogCache) {
+            renderAndBindOllamaModels(modelsContainer, rootContainer, ollamaModelsCatalogCache);
+          }
+          return;
+        }
+        const baseUrl = getOllamaBaseUrlValue(rootContainer);
+        btn.disabled = true;
+        try {
+          const catalog = await invokeTauri<OllamaModelCatalogResponse>("ollama_model_delete", {
+            model,
+            baseUrl,
+          });
+          if (modelsContainer.isConnected) {
+            renderAndBindOllamaModels(modelsContainer, rootContainer, catalog);
+          }
+          refreshOllamaModelSelect(rootContainer);
+          await showAppDialog({
+            title: "モデルの削除",
+            message: `${model} を削除しました。`,
+            type: "success",
+          });
+        } catch (e) {
+          await showAppDialog({
+            title: "モデルの削除",
+            message: `${model} の削除に失敗しました: ${e}`,
+            type: "error",
+          });
+          void loadAndRenderOllamaModels(rootContainer);
+        }
+      },
+      { once: true },
+    );
+  });
+}
+
 // ---- Docker Event Handlers ----
 
 let dockerStatusRequestRevision = 0;
@@ -7338,10 +7886,23 @@ export async function loadAndRenderDockerStatus(): Promise<DockerStatus | null> 
     const status = await invokeTauri<DockerStatus>("docker_check_status");
     if (reqRevision !== dockerStatusRequestRevision) return null;
     if (!container.isConnected) return null;
-    container.innerHTML = renderDockerStatusContent(status);
-    bindDockerRefreshBtn();
-    bindDockerStartBtn();
-    bindDockerDownloadBtn();
+    if (status.dockerContext === "macos-native") {
+      try {
+        const tools = await invokeTauri<MacRuntimeToolStatus[]>("macos_get_runtime_tools_status");
+        if (reqRevision !== dockerStatusRequestRevision || !container.isConnected) return null;
+        container.innerHTML = renderMacRuntimeToolsContent(tools);
+      } catch {
+        container.innerHTML = renderDockerStatusContent(status);
+      }
+      bindDockerRefreshBtn();
+      bindMacRuntimeToolButtons();
+    } else {
+      container.innerHTML = renderDockerStatusContent(status);
+      bindDockerRefreshBtn();
+      bindDockerStartBtn();
+      bindDockerDownloadBtn();
+      bindMacosInstallRuntimeBtn();
+    }
     return status;
   } catch (e) {
     console.error("docker_check_status error:", e);
@@ -7365,7 +7926,7 @@ export async function loadAndRenderDockerStatus(): Promise<DockerStatus | null> 
 }
 
 function bindDockerRefreshBtn(): void {
-  document.querySelectorAll<HTMLButtonElement>(".btn-docker-refresh").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>(".btn-docker-refresh:not([data-mac-tool-check-update]):not([data-ollama-runtime-refresh]):not([data-ollama-runtime-check-update]):not([data-ollama-model-cancel]):not([data-ollama-model-delete])").forEach((btn) => {
     btn.addEventListener("click", () => {
       void loadAndRenderDockerStatus();
     }, { once: true });
@@ -7373,7 +7934,7 @@ function bindDockerRefreshBtn(): void {
 }
 
 function bindDockerStartBtn(): void {
-  document.querySelectorAll<HTMLButtonElement>(".btn-docker-start").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>(".btn-docker-start:not(.btn-macos-install-runtime):not(.btn-macos-tool-action):not(.btn-ollama-runtime-action):not(.btn-ollama-model-action)").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const originalHtml = btn.innerHTML;
       btn.innerHTML = '<span class="material-symbols-outlined spin">progress_activity</span> 起動中…';
@@ -7424,6 +7985,95 @@ async function openDockerDownloadPage(): Promise<void> {
     console.error("openUrl failed, falling back to window.open:", e);
     window.open("https://www.docker.com/products/docker-desktop/", "_blank");
   }
+}
+
+function bindMacRuntimeToolButtons(): void {
+  const container = document.getElementById("dockerStatusContainer");
+  if (!container) return;
+
+  container.querySelectorAll<HTMLButtonElement>("[data-mac-tool-check-update]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tool = btn.dataset.macToolCheckUpdate;
+      if (!tool) return;
+      const originalHtml = btn.innerHTML;
+      btn.innerHTML = '<span class="material-symbols-outlined spin">progress_activity</span> 確認中…';
+      btn.disabled = true;
+      try {
+        const updated = await invokeTauri<MacRuntimeToolStatus>("macos_check_runtime_tool_update", { tool });
+        const card = container.querySelector<HTMLElement>(`[data-mac-runtime-tool="${CSS.escape(tool)}"]`);
+        if (card?.isConnected) {
+          card.outerHTML = renderMacRuntimeToolCard(updated);
+          bindDockerRefreshBtn();
+          bindMacRuntimeToolButtons();
+        }
+      } catch (e) {
+        await showAppDialog({
+          title: `${tool} 更新確認`,
+          message: `更新確認に失敗しました: ${e}`,
+          type: "error",
+        });
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.innerHTML = originalHtml;
+        }
+      }
+    }, { once: true });
+  });
+
+  const handleInstallOrUpgrade = (selector: string, attr: "macToolInstall" | "macToolUpgrade", action: "install" | "upgrade") => {
+    container.querySelectorAll<HTMLButtonElement>(selector).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tool = btn.dataset[attr];
+        if (!tool) return;
+        const originalHtml = btn.innerHTML;
+        btn.innerHTML = `<span class="material-symbols-outlined spin">progress_activity</span> ${action === "install" ? "インストール中…" : "更新中…"}`;
+        btn.disabled = true;
+        try {
+          await invokeTauri<MacRuntimeToolStatus>("macos_install_or_upgrade_runtime_tool", { tool, action });
+          if (!container.isConnected) return;
+          await loadDockerPageStatuses();
+        } catch (e) {
+          await showAppDialog({
+            title: `${tool} ${action === "install" ? "インストール" : "更新"}`,
+            message: `${action === "install" ? "インストール" : "更新"}に失敗しました: ${e}`,
+            type: "error",
+          });
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.innerHTML = originalHtml;
+          }
+        }
+      }, { once: true });
+    });
+  };
+
+  handleInstallOrUpgrade("[data-mac-tool-install]", "macToolInstall", "install");
+  handleInstallOrUpgrade("[data-mac-tool-upgrade]", "macToolUpgrade", "upgrade");
+}
+
+function bindMacosInstallRuntimeBtn(): void {
+  document.querySelectorAll<HTMLButtonElement>(".btn-macos-install-runtime").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const originalHtml = btn.innerHTML;
+      btn.innerHTML = '<span class="material-symbols-outlined spin">progress_activity</span> インストール中…';
+      btn.disabled = true;
+      try {
+        await invokeTauri<DockerStatus>("macos_install_runtime_deps");
+        if (!btn.isConnected) return;
+        await loadDockerPageStatuses();
+      } catch (e) {
+        console.error("macos_install_runtime_deps error:", e);
+        if (!btn.isConnected) return;
+        await showAppDialog({
+          title: "ランタイムインストール",
+          message: `インストールに失敗しました: ${e}`,
+          type: "error",
+        });
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
+      }
+    }, { once: true });
+  });
 }
 
 function bindDockerDownloadBtn(): void {
@@ -7675,7 +8325,9 @@ async function handleLocalAsrUninstall(
 
   const confirmed = await showAppConfirm({
     title: `${displayName}環境を削除`,
-    message: "Dockerイメージを削除します。モデルキャッシュや出力ファイルは削除されません。",
+    message: isMacOsPlatform
+      ? "ローカルASR仮想環境（Python venv）を削除します。モデルキャッシュや出力ファイルは削除されません。"
+      : "Dockerイメージを削除します。モデルキャッシュや出力ファイルは削除されません。",
     confirmText: "削除する",
     cancelText: "キャンセル",
     variant: "danger",
@@ -7885,21 +8537,36 @@ async function loadDockerPageStatuses(): Promise<void> {
   if (!dockerStatus) {
     container.innerHTML = renderLocalAsrSection({
       kind: "load-error",
-      message: "Dockerの状態を取得できませんでした。",
+      message: isMacOsPlatform
+        ? "ローカルASRランタイムの状態を取得できませんでした。"
+        : "Dockerの状態を取得できませんでした。",
     });
     return;
   }
 
-  if (!dockerStatus.cliFound) {
-    invalidateLocalAsrStatusCache();
-    container.innerHTML = renderLocalAsrSection({ kind: "docker-unavailable" });
-    return;
-  }
+  if (dockerStatus.dockerContext === "macos-native") {
+    if (!dockerStatus.daemonRunning) {
+      invalidateLocalAsrStatusCache();
+      container.innerHTML = renderLocalAsrSection({
+        kind: "load-error",
+        message:
+          dockerStatus.errorMessage ??
+          "uv と ffmpeg をインストールしてから再確認してください（例: brew install uv ffmpeg）。",
+      });
+      return;
+    }
+  } else {
+    if (!dockerStatus.cliFound) {
+      invalidateLocalAsrStatusCache();
+      container.innerHTML = renderLocalAsrSection({ kind: "docker-unavailable" });
+      return;
+    }
 
-  if (!dockerStatus.daemonRunning) {
-    invalidateLocalAsrStatusCache();
-    container.innerHTML = renderLocalAsrSection({ kind: "docker-stopped" });
-    return;
+    if (!dockerStatus.daemonRunning) {
+      invalidateLocalAsrStatusCache();
+      container.innerHTML = renderLocalAsrSection({ kind: "docker-stopped" });
+      return;
+    }
   }
 
   // 3. Local ASR状態を取得し、キャッシュ更新 + ストアと統合（docker_check_statusで解決した同一contextを引き継ぐ）

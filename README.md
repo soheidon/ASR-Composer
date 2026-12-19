@@ -150,6 +150,31 @@ npx vitest run
 cd src-tauri && cargo test
 ```
 
+## Apple Silicon Mac 版（v0.11.0 ローカルASR先行対応）
+
+Apple Silicon（arm64）搭載 Mac では Docker を使用せず、`uv` で管理された Python 3.11.18 仮想環境と `ffmpeg` を用いてローカル ASR を実行します。
+
+- **対応スコープ（v0.11.0）**: ローカル ASR（文字起こし・編集・6形式出力・話者分離）先行対応。クラウド ASR（Google STT / API）・LLM/API 補正・Google OAuth・外部 CLI 管理は今後のバージョンで順次対応予定です。
+- **動作環境**: macOS 14.0 以降（Apple Silicon arm64）、メモリ 16GB 以上推奨（Qwen3 ASR 使用時は特に 16GB 以上推奨）
+- **前提ツール**:
+  ```bash
+  brew install uv ffmpeg
+  ```
+- **ローカル ASR エンジン対応状況**:
+  | エンジン | 実行デバイス | 備考 |
+  |---|---|---|
+  | Kotoba Whisper v2.2 | MPS（Apple Silicon GPU） | 対応（float32 実行） |
+  | Qwen3 ASR (1.7B) | MPS（Apple Silicon GPU） | 対応（モデル約 4.7GB、メモリ余裕推奨） |
+  | ReazonSpeech (ESPnet v2) | CPU フォールバック | 対応（ESPnet が float64 を使用するため自動 CPU 実行） |
+- **Mac 向け開発 / ビルドコマンド**:
+  ```bash
+  # 開発起動（macOS オーバーレイ設定）
+  npm run tauri:dev:macos
+
+  # .app / .dmg ビルド
+  npm run tauri:build:macos
+  ```
+
 ## ライセンス
 
 [MIT License](LICENSE)

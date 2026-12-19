@@ -1,0 +1,35 @@
+{
+  "version": "0.11.0",
+  "bundle": {
+    "createUpdaterArtifacts": true,
+    "targets": ["app", "dmg"],
+    "resources": [
+      "resources/google-stt-test-ja.wav",
+      "resources/xiaomi-mimo-asr-test-en.wav",
+      "resources/local-asr-macos/**/*"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "14.0"
+    }
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ASR Composer",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 16, "y": 24 },
+        "resizable": true,
+        "maximizable": true,
+        "minimizable": true,
+        "closable": true
+      }
+    ]
+  }
+}

@@ -61,4 +61,37 @@ describe("generate-updater-manifest", () => {
       /path traversal/,
     );
   });
+
+  it("supports multi-platform manifest generation with darwin-aarch64", () => {
+    const sigB64 = Buffer.from(SAMPLE_SIG_RAW, "utf8").toString("base64");
+    const manifest = generateManifestObject({
+      version: "0.11.0",
+      assetFileName: "ASR-Composer_0.11.0_x64-setup.exe",
+      signatureText: sigB64,
+      macAssetFileName: "ASR-Composer_0.11.0_aarch64.app.tar.gz",
+      macSignatureText: sigB64,
+      pubDate: "2026-12-19T00:00:00.000Z",
+    });
+
+    assert.equal(
+      manifest.platforms["windows-x86_64"].url,
+      "https://github.com/soheidon/ASR-Composer/releases/download/v0.11.0/ASR-Composer_0.11.0_x64-setup.exe",
+    );
+    assert.equal(
+      manifest.platforms["darwin-aarch64"].url,
+      "https://github.com/soheidon/ASR-Composer/releases/download/v0.11.0/ASR-Composer_0.11.0_aarch64.app.tar.gz",
+    );
+    assert.equal(manifest.platforms["darwin-aarch64"].signature, sigB64);
+
+    assert.throws(
+      () =>
+        generateManifestObject({
+          version: "0.11.0",
+          assetFileName: "ASR-Composer_0.11.0_x64-setup.exe",
+          signatureText: sigB64,
+          macAssetFileName: "ASR-Composer_0.11.0_aarch64.app.tar.gz",
+        }),
+      /Both macAssetFileName and macSignatureText/,
+    );
+  });
 });
