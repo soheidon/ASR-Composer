@@ -150,10 +150,11 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OAUTH_CLIENT_DEV_JSON: ${{ secrets.OAUTH_CLIENT_DEV_JSON }}
         run: |
           set -euo pipefail
-          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD}" ]; then
-            echo "TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets must be configured." >&2
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD}" ] || [ -z "${OAUTH_CLIENT_DEV_JSON}" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and OAUTH_CLIENT_DEV_JSON secrets must be configured." >&2
             exit 1
           fi
 
@@ -169,11 +170,24 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Write OAuth client config for release build
+        shell: bash
+        env:
+          OAUTH_CLIENT_DEV_JSON: ${{ secrets.OAUTH_CLIENT_DEV_JSON }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${OAUTH_CLIENT_DEV_JSON}" > oauth-client.dev.json
+
       - name: Build signed macOS app, DMG, and updater artifacts
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri:build:macos
+
+      - name: Cleanup OAuth client config
+        if: always()
+        shell: bash
+        run: rm -f oauth-client.dev.json
 
       - name: Stage macOS release artifacts
         shell: bash

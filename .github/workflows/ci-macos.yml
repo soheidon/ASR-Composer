@@ -55,5 +55,22 @@ jobs:
           cargo check --manifest-path src-tauri/Cargo.toml
           cargo test --manifest-path src-tauri/Cargo.toml --lib local_asr_macos
 
+      - name: Write OAuth client config for release build
+        shell: bash
+        env:
+          OAUTH_CLIENT_DEV_JSON: ${{ secrets.OAUTH_CLIENT_DEV_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OAUTH_CLIENT_DEV_JSON}" ]; then
+            echo "OAUTH_CLIENT_DEV_JSON secret must be configured for macOS release build." >&2
+            exit 1
+          fi
+          printf '%s' "${OAUTH_CLIENT_DEV_JSON}" > oauth-client.dev.json
+
       - name: Build macOS Tauri app with overlay config
         run: npx tauri build --config src-tauri/tauri.macos.conf.json --bundles app
+
+      - name: Cleanup OAuth client config
+        if: always()
+        shell: bash
+        run: rm -f oauth-client.dev.json
