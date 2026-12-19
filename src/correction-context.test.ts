@@ -704,12 +704,19 @@ ADHD,注意欠如多動症,medical,`;
       ]);
     });
 
-    it(".sample/glossary/glossary_utazu.csv passes validation and includes strengthened misrecognition variants", async () => {
-      const { validateDictionaryCsvDetailed, parseDictionaryCsv } = await import("./correction-context");
-      const builtinFs = (globalThis as any).process?.getBuiltinModule?.("fs") as {
-        readFileSync: (path: string, encoding: string) => string;
-      };
-      const csvText = builtinFs.readFileSync(".sample/glossary/glossary_utazu.csv", "utf8");
+    const sampleGlossaryPath = ".sample/glossary/glossary_utazu.csv";
+    const sampleGlossaryFs = (globalThis as any).process?.getBuiltinModule?.("fs") as
+      | {
+          existsSync: (path: string) => boolean;
+          readFileSync: (path: string, encoding: string) => string;
+        }
+      | undefined;
+
+    it.skipIf(!sampleGlossaryFs?.existsSync(sampleGlossaryPath))(
+      ".sample/glossary/glossary_utazu.csv passes validation and includes strengthened misrecognition variants",
+      async () => {
+        const { validateDictionaryCsvDetailed, parseDictionaryCsv } = await import("./correction-context");
+        const csvText = sampleGlossaryFs!.readFileSync(sampleGlossaryPath, "utf8");
       const validation = validateDictionaryCsvDetailed(csvText);
       expect(validation.status).toBe("passed");
 
