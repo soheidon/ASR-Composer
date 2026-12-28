@@ -2085,6 +2085,27 @@ function closeCorrectionModeTooltip(dismissed: boolean): void {
   btn?.blur();
 }
 
+function isCorrectionModelMenuOpen(): boolean {
+  const menu = document.getElementById("correctionModelMenu") as HTMLElement | null;
+  return !!menu && menu.style.display === "block";
+}
+
+export function syncDashboardOllamaModelsCache(models: string[]): void {
+  ollamaDashboardFetchGeneration++;
+  ollamaDashboardFetchInFlightGen = null;
+  cachedOllamaModels = models;
+  const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
+  const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  if (!modelSelect || (providerSelect?.value || "ollama") !== "ollama") return;
+  const currentVal = savedCorrectionModel || modelSelect.value || "";
+  populateCorrectionModelSelect(modelSelect, models, currentVal);
+  void updateCorrectionReasoningSelector();
+  syncCorrectionModelDropdownUi();
+  if (isCorrectionModelMenuOpen()) {
+    openCorrectionModelMenu();
+  }
+}
+
 export async function fetchCorrectionModelsForSelect(
   selectedModel?: string,
   forceRefresh = false,
@@ -2238,22 +2259,43 @@ export async function fetchCorrectionModelsForSelect(
     return;
   }
 
-  if (!forceRefresh && cachedOllamaModels && cachedOllamaModels.length > 0) {
+  if (!forceRefresh && cachedOllamaModels !== null) {
     populateCorrectionModelSelect(modelSelect, cachedOllamaModels, modelToPreserve);
     await updateCorrectionReasoningSelector();
     syncCorrectionModelDropdownUi();
     return;
   }
 
+  if (!forceRefresh && ollamaDashboardFetchInFlightGen === ollamaDashboardFetchGeneration) {
+    return;
+  }
+
+  const myGen = ++ollamaDashboardFetchGeneration;
+  ollamaDashboardFetchInFlightGen = myGen;
+
   modelSelect.innerHTML = '<option value="">（モデル一覧を取得中...）</option>';
   syncCorrectionModelDropdownUi();
+  if (isCorrectionModelMenuOpen()) {
+    openCorrectionModelMenu();
+  }
 
   try {
     const models = await invokeTauri<string[]>("fetch_models", { providerId: "ollama" });
+    const currentProvider =
+      (document.getElementById("correctionProviderSelect") as HTMLSelectElement | null)?.value || "ollama";
+    if (myGen !== ollamaDashboardFetchGeneration || currentProvider !== "ollama") {
+      return;
+    }
     cachedOllamaModels = models;
     populateCorrectionModelSelect(modelSelect, models, modelToPreserve);
   } catch (e) {
+    const currentProvider =
+      (document.getElementById("correctionProviderSelect") as HTMLSelectElement | null)?.value || "ollama";
+    if (myGen !== ollamaDashboardFetchGeneration || currentProvider !== "ollama") {
+      return;
+    }
     console.error("fetch_models (ollama) error for correction:", e);
+    cachedOllamaModels = null;
     modelSelect.innerHTML = "";
     if (modelToPreserve) {
       const defaultOpt = document.createElement("option");
@@ -2273,9 +2315,16 @@ export async function fetchCorrectionModelsForSelect(
       defaultOpt.selected = true;
       modelSelect.appendChild(defaultOpt);
     }
+  } finally {
+    if (ollamaDashboardFetchInFlightGen === myGen) {
+      ollamaDashboardFetchInFlightGen = null;
+    }
   }
   await updateCorrectionReasoningSelector();
   syncCorrectionModelDropdownUi();
+  if (isCorrectionModelMenuOpen()) {
+    openCorrectionModelMenu();
+  }
 }
 
 function selectAppendSafe(select: HTMLSelectElement, opt: HTMLOptionElement): void {
@@ -2463,6 +2512,15 @@ function bindCorrectionSelection(): void {
       closeCorrectionModelMenu();
     } else {
       openCorrectionModelMenu();
+      const currentProvider =
+        (document.getElementById("correctionProviderSelect") as HTMLSelectElement | null)?.value || "ollama";
+      if (
+        currentProvider === "ollama" &&
+        cachedOllamaModels === null &&
+        ollamaDashboardFetchInFlightGen !== ollamaDashboardFetchGeneration
+      ) {
+        void fetchCorrectionModelsForSelect(savedCorrectionModel, true);
+      }
     }
   });
 
@@ -3604,6 +3662,15 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
       await refreshTranscribeLocalEnginesIfActive(navId);
     }
     await refreshTranscribeGoogleSttSelectors();
+    const corrProvider =
+      (document.getElementById("correctionProviderSelect") as HTMLSelectElement | null)?.value || "ollama";
+    if (
+      corrProvider === "ollama" &&
+      cachedOllamaModels === null &&
+      ollamaDashboardFetchInFlightGen !== ollamaDashboardFetchGeneration
+    ) {
+      void fetchCorrectionModelsForSelect(savedCorrectionModel, true);
+    }
   }
 
   updateHeaderActiveNav(page);
@@ -4955,6 +5022,8 @@ let pendingCorrectionResult: StagedCorrectionResult | null = null;
 let activeAutoCorrectionRunId: string | null = null;
 let activeAutoCorrectionGeneration = 0;
 let cachedOllamaModels: string[] | null = null;
+let ollamaDashboardFetchGeneration = 0;
+let ollamaDashboardFetchInFlightGen: number | null = null;
 let lastTranscriptionDocument: TranscriptDocument | null = null;
 let lastSavedOutputContext: { document: TranscriptDocument; files: SavedOutputFile[] } | null = null;
 
@@ -4991,6 +5060,8 @@ export function resetCorrectionStateForTest(): void {
   activeAutoCorrectionRunId = null;
   activeAutoCorrectionGeneration = 0;
   cachedOllamaModels = null;
+  ollamaDashboardFetchGeneration = 0;
+  ollamaDashboardFetchInFlightGen = null;
   lastTranscriptionDocument = null;
   savedCorrectionModel = "";
   correctionModelExplicitlySelected = false;
@@ -5957,6 +6028,10 @@ async function fetchProviderModels(providerId: string, item: Element, btn: HTMLE
         currentModel,
         provider?.allowManualModel ?? true,
       );
+    }
+
+    if (providerId === "ollama") {
+      syncDashboardOllamaModelsCache(models);
     }
 
     btn.innerHTML = '<span class="material-symbols-outlined">refresh</span> 一覧を再取得';
@@ -7595,13 +7670,7 @@ function bindOllamaRuntimeButtons(runtimeContainer: HTMLElement, rootContainer: 
 
         if (status.serviceRunning) {
           void loadAndRenderOllamaModels(rootContainer);
-          const item =
-            rootContainer.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']") ??
-            document.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']");
-          const fetchBtn = item?.querySelector<HTMLElement>(".btn-fetch-models[data-provider-id='ollama']");
-          if (item && fetchBtn && item.isConnected) {
-            void fetchProviderModels("ollama", item, fetchBtn);
-          }
+          invalidateAndRefreshOllamaModels(rootContainer);
         }
       } catch (e) {
         if (reqRevision !== ollamaRuntimeRequestRevision || !runtimeContainer.isConnected) return;
@@ -7688,14 +7757,27 @@ function renderAndBindOllamaModels(
   bindOllamaModelButtons(modelsContainer, rootContainer);
 }
 
-function refreshOllamaModelSelect(rootContainer: ParentNode): void {
+function invalidateAndRefreshOllamaModels(rootContainer: ParentNode): void {
+  cachedOllamaModels = null;
+  ollamaDashboardFetchGeneration++;
+  ollamaDashboardFetchInFlightGen = null;
   const item =
     rootContainer.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']") ??
     document.querySelector<HTMLElement>(".accordion-item[data-provider-id='ollama']");
   const fetchBtn = item?.querySelector<HTMLElement>(".btn-fetch-models[data-provider-id='ollama']");
   if (item && fetchBtn && item.isConnected) {
     void fetchProviderModels("ollama", item, fetchBtn);
+    return;
   }
+  const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement | null;
+  const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement | null;
+  if (modelSelect && (providerSelect?.value || "ollama") === "ollama") {
+    void fetchCorrectionModelsForSelect(savedCorrectionModel, true);
+  }
+}
+
+function refreshOllamaModelSelect(rootContainer: ParentNode): void {
+  invalidateAndRefreshOllamaModels(rootContainer);
 }
 
 async function loadAndRenderOllamaModels(

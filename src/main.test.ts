@@ -25,6 +25,8 @@ import {
   parseCompositeCorrectionSelection,
   toCorrectionUiSelection,
   restoreCorrectionSelection,
+  fetchCorrectionModelsForSelect,
+  syncDashboardOllamaModelsCache,
   computeCenteredDropdownPosition,
   closeCorrectionModelMenu,
   getCorrectionThinkingAndEffortConfig,
@@ -7950,6 +7952,182 @@ describe("Persistent Workspace DOM Retention", () => {
       setFileSaveDialogForTest(null);
       resetMultiAsrUiStateForTest();
     }
+  });
+
+  it("Section 19: retries dashboard Ollama model fetch on navigateTo('transcribe') after initial failure", async () => {
+    const { resetCorrectionStateForTest } = await import("./main");
+    resetMountedPagesForTest();
+    resetCorrectionStateForTest();
+
+    let ollamaFetchCalls = 0;
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_enabled: true,
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          providers: { ollama: { base_url: "http://localhost:11434" } },
+        };
+      }
+      if (cmd === "fetch_models" && args?.providerId === "ollama") {
+        ollamaFetchCalls += 1;
+        if (ollamaFetchCalls === 1) {
+          throw { kind: "connection_error", message: "Ollama未起動" };
+        }
+        return ["hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M", "gemma4:26b"];
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const select = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    expect(ollamaFetchCalls).toBe(1);
+    expect(Array.from(select.options).some((o) => o.textContent?.includes("一覧取得失敗・未確認"))).toBe(true);
+
+    await navigateTo("settings-ollama");
+    await navigateTo("transcribe");
+
+    await vi.waitFor(() => {
+      expect(ollamaFetchCalls).toBe(2);
+      expect(Array.from(select.options).map((o) => o.value)).toContain(
+        "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+      );
+    });
+    expect(select.value).toBe("gemma4:26b");
+  });
+
+  it("Section 19: refreshes open correctionModelMenu when modelTrigger retry finishes", async () => {
+    const { resetCorrectionStateForTest } = await import("./main");
+    resetMountedPagesForTest();
+    resetCorrectionStateForTest();
+
+    let resolveRetry!: (models: string[]) => void;
+    let ollamaFetchCalls = 0;
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_enabled: true,
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          providers: {},
+        };
+      }
+      if (cmd === "fetch_models" && args?.providerId === "ollama") {
+        ollamaFetchCalls += 1;
+        if (ollamaFetchCalls === 1) {
+          throw new Error("timeout");
+        }
+        return new Promise<string[]>((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    expect(ollamaFetchCalls).toBe(1);
+
+    const trigger = document.getElementById("correctionModelTrigger") as HTMLButtonElement;
+    trigger.click();
+    const menu = document.getElementById("correctionModelMenu") as HTMLElement;
+    expect(menu.style.display).toBe("block");
+
+    await vi.waitFor(() => expect(ollamaFetchCalls).toBe(2));
+    resolveRetry(["hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M", "gemma4:26b"]);
+
+    await vi.waitFor(() => {
+      expect(menu.textContent).toContain("hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M");
+    });
+  });
+
+  it("Section 19: syncs Settings Ollama fetch result to dashboard and preserves cache on Settings failure", async () => {
+    const { resetCorrectionStateForTest } = await import("./main");
+    resetMountedPagesForTest();
+    resetCorrectionStateForTest();
+
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_enabled: true,
+          correction_provider: "ollama",
+          correction_model: "gemma4:26b",
+          providers: {},
+        };
+      }
+      if (cmd === "fetch_models" && args?.providerId === "ollama") {
+        throw new Error("not ready");
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const select = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    expect(Array.from(select.options).some((o) => o.textContent?.includes("一覧取得失敗・未確認"))).toBe(true);
+
+    // Settings fetch succeeds -> helper syncs directly to dashboard
+    syncDashboardOllamaModelsCache(["hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M", "gemma4:26b"]);
+    expect(Array.from(select.options).map((o) => o.value)).toContain(
+      "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+    );
+
+    // Cached result is preserved without re-fetching when forceRefresh is false
+    let extraCalls = 0;
+    setTauriInvokeForTest((async (cmd: string) => {
+      if (cmd === "fetch_models") {
+        extraCalls += 1;
+        throw new Error("offline");
+      }
+      return undefined;
+    }) as any);
+    await fetchCorrectionModelsForSelect("gemma4:26b", false);
+    expect(extraCalls).toBe(0);
+    expect(Array.from(select.options).map((o) => o.value)).toContain(
+      "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+    );
+  });
+
+  it("Section 19: drops stale Ollama response if provider changes before completion", async () => {
+    const { resetCorrectionStateForTest } = await import("./main");
+    resetMountedPagesForTest();
+    resetCorrectionStateForTest();
+
+    let resolveSlowOllama!: (models: string[]) => void;
+    let ollamaCallCount = 0;
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          correction_enabled: true,
+          correction_provider: "ollama",
+          correction_model: "",
+          providers: {},
+        };
+      }
+      if (cmd === "fetch_models" && args?.providerId === "ollama") {
+        ollamaCallCount += 1;
+        if (ollamaCallCount === 1) {
+          return [];
+        }
+        return new Promise<string[]>((resolve) => {
+          resolveSlowOllama = resolve;
+        });
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("transcribe");
+    const providerSelect = document.getElementById("correctionProviderSelect") as HTMLSelectElement;
+    const modelSelect = document.getElementById("correctionModelSelect") as HTMLSelectElement;
+    const pendingFetch = fetchCorrectionModelsForSelect("", true);
+
+    providerSelect.value = "cli";
+    await fetchCorrectionModelsForSelect("", false);
+    const cliOptionsSnapshot = Array.from(modelSelect.options).map((o) => o.value);
+
+    resolveSlowOllama(["stale-ollama-model"]);
+    await pendingFetch;
+
+    expect(Array.from(modelSelect.options).map((o) => o.value)).toEqual(cliOptionsSnapshot);
+    expect(Array.from(modelSelect.options).map((o) => o.value)).not.toContain("stale-ollama-model");
   });
 });
 
