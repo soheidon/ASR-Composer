@@ -142,4 +142,61 @@ describe("renderOllamaModelsSection", () => {
     expect(html).not.toContain("<img src=x");
     expect(html).toContain("&lt;script&gt;");
   });
+
+  it("renders LLM-jp-4.2 8B card with HF GGUF tag and without unverified speed claims", () => {
+    const llmJp = baseModel({
+      id: "llm-jp-4.2-8b",
+      modelTag: "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+      displayName: "LLM-jp-4.2 8B",
+      quantization: "4bit (Q4_K_M)",
+      description:
+        "国立情報学研究所が開発した日本語重視のローカルモデル。GPUを搭載していないPCでの利用候補です。CPU実行時は処理に時間がかかる場合があります（推奨システムメモリはアプリ側の目安で、文脈長などに応じて追加メモリを使用します）。",
+      approxSizeLabel: "約 5.5 GB",
+      recommendedRamLabel: "16 GB 以上",
+      gpuNote: "必須ではありません",
+      installed: false,
+    });
+    const uninstalledHtml = renderOllamaModelCard(llmJp, {
+      serviceRunning: true,
+      isRemoteEndpoint: false,
+      activePullModel: null,
+      progress: null,
+    });
+    expect(uninstalledHtml).toContain("LLM-jp-4.2 8B");
+    expect(uninstalledHtml).toContain("4bit (Q4_K_M)");
+    expect(uninstalledHtml).toContain("hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M");
+    expect(uninstalledHtml).toContain("約 5.5 GB");
+    expect(uninstalledHtml).toContain("推奨システムメモリ: 16 GB 以上");
+    expect(uninstalledHtml).toContain("GPU: 必須ではありません");
+    expect(uninstalledHtml).toContain("文脈長などに応じて追加メモリを使用します");
+    expect(uninstalledHtml).toContain("CPU実行時は処理に時間がかかる場合があります");
+    expect(uninstalledHtml).toContain(
+      'data-ollama-model-pull="hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M"',
+    );
+    expect(uninstalledHtml).not.toContain("高速");
+    expect(uninstalledHtml).not.toContain("CPUでも快適");
+
+    const withoutGpuNoteHtml = renderOllamaModelCard(baseModel(), {
+      serviceRunning: true,
+      isRemoteEndpoint: false,
+      activePullModel: null,
+      progress: null,
+    });
+    expect(withoutGpuNoteHtml).toContain("推奨システムメモリ: 16 GB 以上");
+    expect(withoutGpuNoteHtml).not.toContain("GPU:");
+
+    const installedHtml = renderOllamaModelCard(
+      { ...llmJp, installed: true },
+      {
+        serviceRunning: true,
+        isRemoteEndpoint: false,
+        activePullModel: null,
+        progress: null,
+      },
+    );
+    expect(installedHtml).toContain("インストール済み");
+    expect(installedHtml).toContain(
+      'data-ollama-model-delete="hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M"',
+    );
+  });
 });

@@ -4492,7 +4492,8 @@ describe("Persistent Workspace DOM Retention", () => {
       expect(llmSubpage!.querySelector('[data-testid="gateway-api-key-panel"]')).toBeTruthy();
     });
     expect(llmSubpage!.querySelector('[data-testid="gateway-api-provider-row-deepseek"]')).toBeTruthy();
-    expect(llmSubpage!.querySelector('[data-testid="gateway-api-provider-row-kimi-code"]')).toBeTruthy();
+    expect(llmSubpage!.querySelector('[data-testid="gateway-api-provider-row-kimi"]')).toBeTruthy();
+    expect(llmSubpage!.querySelector('[data-testid="gateway-api-provider-row-kimi-code"]')).toBeNull();
     expect(llmSubpage!.querySelector('input[type="checkbox"]')).toBeNull();
   });
 
@@ -4572,9 +4573,9 @@ describe("Persistent Workspace DOM Retention", () => {
     });
     expect(Array.from(modelSelect.options).map((o) => o.textContent)).not.toContain("API（プロバイダー未選択）");
     expect(Array.from(modelSelect.options).some((o) => (o.textContent || "").includes("既定モデルを使用"))).toBe(false);
-    expect(Array.from(modelSelect.querySelectorAll("optgroup")).map((g) => g.label)).toEqual(
-      expect.arrayContaining(["DeepSeek", "Kimi Code", "OpenRouter"]),
-    );
+    const optgroupLabels = Array.from(modelSelect.querySelectorAll("optgroup")).map((g) => g.label);
+    expect(optgroupLabels).toEqual(expect.arrayContaining(["DeepSeek", "Kimi", "OpenRouter"]));
+    expect(optgroupLabels).not.toContain("Kimi Code");
     expect(modelSelect.value).toBe(deepseekFirstVal);
     expect(savedCorrectionPayloads[savedCorrectionPayloads.length - 1]).toEqual(
       expect.objectContaining({

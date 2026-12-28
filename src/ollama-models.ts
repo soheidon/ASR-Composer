@@ -8,6 +8,7 @@ export interface OllamaCuratedModelStatus {
   description: string;
   approxSizeLabel: string;
   recommendedRamLabel: string;
+  gpuNote?: string | null;
   installed: boolean;
   installedSizeBytes: number | null;
   parameterSize: string | null;
@@ -110,8 +111,11 @@ export function renderOllamaModelCard(
     `タグ: ${model.modelTag}`,
     `量子化: ${model.quantizationLevel ?? model.quantization}`,
     `サイズ目安: ${installedSizeLabel ?? model.approxSizeLabel}`,
-    `推奨メモリ: ${model.recommendedRamLabel}`,
+    `推奨システムメモリ: ${model.recommendedRamLabel}`,
   ];
+  if (model.gpuNote) {
+    metaParts.push(`GPU: ${model.gpuNote}`);
+  }
 
   const progressHtml =
     isPullingThis && options.progress

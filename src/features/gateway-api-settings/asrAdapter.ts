@@ -50,14 +50,6 @@ export const LLM_API_KEY_PROVIDERS: readonly ApiKeyProviderItem[] = [
     preferredModels: getProviderModels("kimi"),
   },
   {
-    id: "kimi-code",
-    asrProviderId: "kimi_code",
-    displayName: "Kimi Code",
-    apiKeyEnv: "KIMI_CODE_API_KEY",
-    defaultBaseUrl: "https://api.kimi.com/coding/v1",
-    preferredModels: getProviderModels("kimi-code"),
-  },
-  {
     id: "anthropic",
     asrProviderId: "anthropic",
     displayName: "Anthropic",

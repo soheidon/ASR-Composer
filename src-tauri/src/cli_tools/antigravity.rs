@@ -106,6 +106,34 @@ where
     classify_credential_read_result(success, credential, last_error, ERROR_NOT_FOUND, free)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn query_macos_antigravity_token_presence_at(
+    home_dir: Option<&Path>,
+) -> AntigravityStoredCredentialStatus {
+    let Some(home) = home_dir else {
+        return AntigravityStoredCredentialStatus::Unknown;
+    };
+    let token_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    match std::fs::symlink_metadata(&token_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                AntigravityStoredCredentialStatus::Unknown
+            } else if meta.len() > 0 {
+                AntigravityStoredCredentialStatus::Present
+            } else {
+                AntigravityStoredCredentialStatus::NotFound
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            AntigravityStoredCredentialStatus::NotFound
+        }
+        Err(_) => AntigravityStoredCredentialStatus::Unknown,
+    }
+}
+
 pub fn query_antigravity_stored_credential_presence() -> AntigravityStoredCredentialStatus {
     #[cfg(windows)]
     {
@@ -132,7 +160,13 @@ pub fn query_antigravity_stored_credential_presence() -> AntigravityStoredCreden
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        return query_macos_antigravity_token_presence_at(home.as_deref());
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         AntigravityStoredCredentialStatus::Unknown
     }
@@ -227,14 +261,28 @@ pub struct AntigravityCliAuthLaunchPlan {
 pub(super) const ANTIGRAVITY_AUTH_TEMP_PREFIX: &str = "poverello-agy-auth-";
 pub(super) const WINDOWS_CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
+#[cfg(windows)]
+pub(super) const ANTIGRAVITY_CLI_EXE_NAME: &str = "agy.exe";
+#[cfg(not(windows))]
+pub(super) const ANTIGRAVITY_CLI_EXE_NAME: &str = "agy";
+
 pub fn default_antigravity_cli_exe_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("agy").join("bin").join("agy.exe"))
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("agy").join("bin").join(ANTIGRAVITY_CLI_EXE_NAME))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join(".local").join("bin").join(ANTIGRAVITY_CLI_EXE_NAME))
+    }
 }
 
 /// Resolve Antigravity CLI from its documented install location first, then
-/// from exact `agy.exe` entries in the current process PATH.
+/// from exact executable entries (`agy.exe` on Windows, `agy` on Unix) in the current process PATH.
 pub(super) const ANTIGRAVITY_PATH_CANDIDATE_LIMIT: usize = 128;
 
 pub fn resolve_antigravity_cli_exe_path() -> Option<PathBuf> {
@@ -262,7 +310,7 @@ pub(super) fn resolve_antigravity_cli_exe_path_from(
                 continue;
             }
         }
-        let candidate = directory.join("agy.exe");
+        let candidate = directory.join(ANTIGRAVITY_CLI_EXE_NAME);
         if let Ok(path) = validate_antigravity_cli_exe_path(Some(&candidate)) {
             return Some(path);
         }
@@ -278,11 +326,11 @@ pub fn validate_antigravity_cli_exe_path(agy_path: Option<&Path>) -> Result<Path
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let exe = agy_path.ok_or_else(|| {
-        "agy.exe was not found at the default install path or in PATH.".to_string()
+        format!("{ANTIGRAVITY_CLI_EXE_NAME} was not found at the default install path or in PATH.")
     })?;
 
     let meta = std::fs::symlink_metadata(exe)
-        .map_err(|_| "agy.exe was not found at the default install path or in PATH.".to_string())?;
+        .map_err(|_| format!("{ANTIGRAVITY_CLI_EXE_NAME} was not found at the default install path or in PATH."))?;
 
     #[cfg(windows)]
     let is_reparse =
@@ -291,10 +339,10 @@ pub fn validate_antigravity_cli_exe_path(agy_path: Option<&Path>) -> Result<Path
     let is_reparse = meta.file_type().is_symlink();
 
     if is_reparse {
-        return Err("agy.exe path is a symbolic link or reparse point.".to_string());
+        return Err(format!("{ANTIGRAVITY_CLI_EXE_NAME} path is a symbolic link or reparse point."));
     }
     if !meta.is_file() {
-        return Err("agy.exe path is not a regular file.".to_string());
+        return Err(format!("{ANTIGRAVITY_CLI_EXE_NAME} path is not a regular file."));
     }
     Ok(exe.to_path_buf())
 }
@@ -344,26 +392,54 @@ pub fn prepare_antigravity_cli_auth_launch(
 }
 
 pub(super) fn spawn_antigravity_cli_auth_with_plan(plan: AntigravityCliAuthLaunchPlan) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(&plan.exe_path);
-    cmd.current_dir(&plan.working_dir);
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(plan.creation_flags);
+        let exe_str = plan.exe_path.to_string_lossy();
+        let script = super::codex_dsh::build_macos_terminal_auth_script(
+            &plan.working_dir,
+            &exe_str,
+            &[],
+        )?;
+        let status = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .status()
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&plan.working_dir);
+                format!("Failed to open Terminal.app for Antigravity CLI: {e}")
+            })?;
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&plan.working_dir);
+            return Err(format!(
+                "Failed to open Terminal.app for Antigravity CLI (osascript exited with {status})."
+            ));
+        }
+        return Ok(());
     }
 
-    match cmd.spawn() {
-        Ok(mut child) => {
-            let working_dir = plan.working_dir;
-            std::thread::spawn(move || {
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&working_dir);
-            });
-            Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = std::process::Command::new(&plan.exe_path);
+        cmd.current_dir(&plan.working_dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(plan.creation_flags);
         }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&plan.working_dir);
-            Err(format!("Failed to launch Antigravity CLI console: {e}"))
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let working_dir = plan.working_dir;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    let _ = std::fs::remove_dir_all(&working_dir);
+                });
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&plan.working_dir);
+                Err(format!("Failed to launch Antigravity CLI console: {e}"))
+            }
         }
     }
 }
@@ -1296,14 +1372,50 @@ pub(super) fn run_antigravity_cli_command_bounded_with_faults(
 }
 
 #[cfg(not(windows))]
-pub fn run_antigravity_cli_command_bounded(
+fn read_pipe_bounded_or_drain<R: std::io::Read>(
+    mut reader: R,
+    max_output_bytes: usize,
+    discard_after_limit: bool,
+    overflow_flag: &AtomicBool,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_output_bytes {
+                    let remaining = max_output_bytes - buf.len();
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&scratch[..take]);
+                    if n > take {
+                        overflow_flag.store(true, Ordering::SeqCst);
+                        if !discard_after_limit {
+                            break;
+                        }
+                    }
+                } else {
+                    overflow_flag.store(true, Ordering::SeqCst);
+                    if !discard_after_limit {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+#[cfg(not(windows))]
+fn run_antigravity_cli_command_bounded_unix(
     exe: &Path,
     args: &[&str],
     working_dir: Option<&Path>,
     timeout: Duration,
     max_output_bytes: usize,
+    discard_after_limit: bool,
 ) -> AntigravityProcessOutcome {
-    use std::io::Read;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -1333,26 +1445,20 @@ pub fn run_antigravity_cli_command_bounded(
     let stderr_pipe = child.stderr.take();
     let ov_out = overflow_flag.clone();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout_pipe {
-            let _ = s.take((max_output_bytes + 1) as u64).read_to_end(&mut buf);
-            if buf.len() > max_output_bytes {
-                ov_out.store(true, Ordering::SeqCst);
-                buf.truncate(max_output_bytes);
-            }
-        }
+        let buf = if let Some(s) = stdout_pipe {
+            read_pipe_bounded_or_drain(s, max_output_bytes, discard_after_limit, &ov_out)
+        } else {
+            Vec::new()
+        };
         let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
     let ov_err = overflow_flag.clone();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr_pipe {
-            let _ = s.take((max_output_bytes + 1) as u64).read_to_end(&mut buf);
-            if buf.len() > max_output_bytes {
-                ov_err.store(true, Ordering::SeqCst);
-                buf.truncate(max_output_bytes);
-            }
-        }
+        let buf = if let Some(s) = stderr_pipe {
+            read_pipe_bounded_or_drain(s, max_output_bytes, discard_after_limit, &ov_err)
+        } else {
+            Vec::new()
+        };
         let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
 
@@ -1362,7 +1468,7 @@ pub fn run_antigravity_cli_command_bounded(
     let mut overflowed = false;
     let mut termination_confirmed = false;
     loop {
-        if overflow_flag.load(Ordering::SeqCst) {
+        if !discard_after_limit && overflow_flag.load(Ordering::SeqCst) {
             overflowed = true;
             let _ = child.kill();
             termination_confirmed = child.wait().is_ok();
@@ -1391,18 +1497,29 @@ pub fn run_antigravity_cli_command_bounded(
             }
         }
     }
-    let out_res = out_rx.recv_timeout(Duration::from_millis(500));
-    let err_res = err_rx.recv_timeout(Duration::from_millis(500));
+    let out_res = out_rx.recv_timeout(Duration::from_millis(1000));
+    let err_res = err_rx.recv_timeout(Duration::from_millis(1000));
     let drain_completed = out_res.is_ok() && err_res.is_ok();
     AntigravityProcessOutcome {
         exit_code,
         stdout: out_res.unwrap_or_default(),
         stderr: err_res.unwrap_or_default(),
         timed_out,
-        overflowed,
+        overflowed: overflowed || overflow_flag.load(Ordering::SeqCst),
         termination_confirmed,
         drain_completed,
     }
+}
+
+#[cfg(not(windows))]
+pub fn run_antigravity_cli_command_bounded(
+    exe: &Path,
+    args: &[&str],
+    working_dir: Option<&Path>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> AntigravityProcessOutcome {
+    run_antigravity_cli_command_bounded_unix(exe, args, working_dir, timeout, max_output_bytes, false)
 }
 
 #[cfg(not(windows))]
@@ -1413,7 +1530,7 @@ pub fn run_antigravity_cli_command_bounded_drain_tail(
     timeout: Duration,
     max_output_bytes: usize,
 ) -> AntigravityProcessOutcome {
-    run_antigravity_cli_command_bounded(exe, args, working_dir, timeout, max_output_bytes)
+    run_antigravity_cli_command_bounded_unix(exe, args, working_dir, timeout, max_output_bytes, true)
 }
 
 pub fn probe_antigravity_cli_latest_version_at(
@@ -1938,7 +2055,7 @@ pub async fn check_antigravity_cli_latest_version() -> AntigravityCliPreflightSt
         },
     )
     .await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !status.auth_check_supported && status.is_dev_channel && status.installed {
         apply_windows_stored_credential_auth_status_with(
             &mut status,
@@ -1994,7 +2111,7 @@ pub async fn get_antigravity_cli_status(refresh: Option<bool>) -> AntigravityCli
         },
     )
     .await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !go_gate.enabled && status.is_dev_channel && status.installed {
         apply_windows_stored_credential_auth_status_with(
             &mut status,

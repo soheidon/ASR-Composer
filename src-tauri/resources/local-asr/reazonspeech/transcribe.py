@@ -17,10 +17,10 @@ def main():
     import torch
     from reazonspeech.espnet.asr import load_model, transcribe, audio_from_path
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("音声認識に必要なCUDA GPUを利用できません")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[INFO] 音声認識デバイス: {device}", flush=True)
 
-    model = load_model(device="cuda")
+    model = load_model(device=device)
 
     wav_path = os.path.join(args.tmp, "input_16k.wav")
     audio = AudioSegment.from_wav(wav_path)

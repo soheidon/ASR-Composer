@@ -8,10 +8,11 @@ def check_gpu():
     print(f"[OK] Python {sys.version.split()[0]}")
     print(f"[OK] numpy {numpy.__version__}")
     print(f"[OK] torch {torch.__version__}")
-    print(f"[OK] torch CUDA {torch.version.cuda}")
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDAを利用できません")
-    print(f"[OK] CUDA device: {torch.cuda.get_device_name(0)}")
+    if torch.cuda.is_available():
+        print(f"[OK] torch CUDA {torch.version.cuda}")
+        print(f"[OK] CUDA device: {torch.cuda.get_device_name(0)}")
+    else:
+        print("[OK] CPU mode (CUDA not available)")
 
 
 def check_diarization():
@@ -34,30 +35,35 @@ def check_diarization():
         print("[SKIP] HF_TOKEN not set, skipping model load test")
         return
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("話者分離環境からCUDAを利用できません")
+    use_cuda = torch.cuda.is_available()
+    device = torch.device("cuda" if use_cuda else "cpu")
 
     from pyannote.audio import Pipeline
     p = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
-    p.to(torch.device("cuda"))
-    print("[OK] speaker-diarization-3.1 loaded on CUDA")
+    p.to(device)
+    print(f"[OK] speaker-diarization-3.1 loaded on {device}")
     del p
-    torch.cuda.empty_cache()
+    if use_cuda:
+        torch.cuda.empty_cache()
 
 
 def check_asr():
     import torch
-    if not torch.cuda.is_available():
-        raise RuntimeError("ASR環境からCUDAを利用できません")
+    use_cuda = torch.cuda.is_available()
+    device = "cuda" if use_cuda else "cpu"
     print(f"[OK] ASR torch {torch.__version__}")
-    print(f"[OK] ASR CUDA {torch.version.cuda}")
-    print(f"[OK] ASR device {torch.cuda.get_device_name(0)}")
+    if use_cuda:
+        print(f"[OK] ASR CUDA {torch.version.cuda}")
+        print(f"[OK] ASR device {torch.cuda.get_device_name(0)}")
+    else:
+        print("[OK] ASR device cpu")
 
     from reazonspeech.espnet.asr import load_model
-    model = load_model(device="cuda")
-    print("[OK] ReazonSpeech ESPnet loaded on CUDA")
+    model = load_model(device=device)
+    print(f"[OK] ReazonSpeech ESPnet loaded on {device}")
     del model
-    torch.cuda.empty_cache()
+    if use_cuda:
+        torch.cuda.empty_cache()
 
 
 def main():

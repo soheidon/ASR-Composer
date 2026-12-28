@@ -712,12 +712,6 @@ function ProviderRow({ provider, keyStatus, client, onRefresh }: ProviderRowProp
       {expanded && (
         <div className="accordion-detail">
           <div className="accordion-detail-inner">
-            {provider.id === "kimi-code" && (
-              <p className="model-hint" style={{ marginTop: 0, marginBottom: 12 }}>
-                {t("apiKeyPanel.kimiCodeNote")} {t("modelPricing.notes.kimiCodeSubscription")}
-              </p>
-            )}
-
             <div className="api-field-group">
               <label className="api-field-label">環境変数 / APIキー</label>
               <div className="api-key-row">

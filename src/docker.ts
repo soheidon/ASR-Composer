@@ -1,3 +1,5 @@
+import { renderHomebrewInstallGuide, renderWingetMissingGuide } from "./runtime-prereq-ui";
+
 // ---- Docker Types & Pure Functions ----
 
 export interface DockerStatus {
@@ -11,6 +13,28 @@ export interface DockerStatus {
   errorKind: string | null;
   errorMessage: string | null;
   dockerContext?: string | null;
+  wingetAvailable?: boolean;
+}
+
+export type DockerDesktopInstallOutcome =
+  | "installed"
+  | "reboot_required"
+  | "already_installed"
+  | "cancelled"
+  | "elevation_required"
+  | "winget_missing"
+  | "failed";
+
+export interface DockerDesktopInstallResult {
+  outcome: DockerDesktopInstallOutcome | string;
+  message: string;
+  detectedAfterInstall: boolean;
+  status: DockerStatus;
+}
+
+export interface DockerStatusRenderOptions {
+  installing?: boolean;
+  lastInstallResult?: DockerDesktopInstallResult | null;
 }
 
 export type DockerUiState = "checking" | "not-installed" | "cli-missing" | "stopped" | "ready" | "error";
@@ -99,6 +123,7 @@ export function renderMacRuntimeToolCard(t: MacRuntimeToolStatus): string {
         <span>${statusText}</span>
       </div>
       ${detailsHtml}
+      ${!t.installed && !t.brewAvailable ? renderHomebrewInstallGuide() : ""}
       <div class="docker-status-actions">
         ${actionsHtml}
         <button class="btn-docker-refresh" type="button">
@@ -166,11 +191,48 @@ export function renderMacNativeRuntimeContent(status: DockerStatus): string {
     </div>`;
 }
 
-export function renderDockerStatusContent(status: DockerStatus | null): string {
+function renderDockerInstallResultBanner(result: DockerDesktopInstallResult): string {
+  let bannerClass = "docker-install-banner-error";
+  let icon = "error";
+  switch (result.outcome) {
+    case "installed":
+    case "already_installed":
+      bannerClass = result.detectedAfterInstall ? "docker-install-banner-success" : "docker-install-banner-warning";
+      icon = result.detectedAfterInstall ? "check_circle" : "warning";
+      break;
+    case "reboot_required":
+    case "elevation_required":
+      bannerClass = "docker-install-banner-warning";
+      icon = "warning";
+      break;
+    case "cancelled":
+      bannerClass = "docker-install-banner-neutral";
+      icon = "info";
+      break;
+    default:
+      bannerClass = "docker-install-banner-error";
+      icon = "error";
+      break;
+  }
+  return `
+    <div class="docker-install-banner ${bannerClass}" data-docker-install-result="${escapeHtml(result.outcome)}">
+      <span class="material-symbols-outlined">${icon}</span>
+      <span>${escapeHtml(result.message)}</span>
+    </div>`;
+}
+
+export function renderDockerStatusContent(
+  status: DockerStatus | null,
+  options?: DockerStatusRenderOptions,
+): string {
   if (status?.dockerContext === "macos-native") {
     return renderMacNativeRuntimeContent(status);
   }
   const state = getDockerUiState(status);
+  const installBannerHtml =
+    options?.lastInstallResult && state !== "ready"
+      ? renderDockerInstallResultBanner(options.lastInstallResult)
+      : "";
 
   switch (state) {
     case "checking":
@@ -182,7 +244,14 @@ export function renderDockerStatusContent(status: DockerStatus | null): string {
           </div>
         </div>`;
 
-    case "not-installed":
+    case "not-installed": {
+      const wingetAvailable = status?.wingetAvailable === true;
+      const isInstalling = options?.installing === true;
+      const installBtnDisabled = isInstalling || !wingetAvailable ? " disabled" : "";
+      const installBtnContent = isInstalling
+        ? `<span class="material-symbols-outlined spin">progress_activity</span> インストール中…`
+        : `<span class="material-symbols-outlined">download</span> Docker Desktopをインストール`;
+      const wingetGuideHtml = !wingetAvailable ? renderWingetMissingGuide() : "";
       return `
         <div class="docker-status-card docker-status-error">
           <div class="docker-status-row">
@@ -190,15 +259,19 @@ export function renderDockerStatusContent(status: DockerStatus | null): string {
             <span>Docker Desktopが見つかりません</span>
           </div>
           <p class="docker-status-desc">ローカルASRを使用するには、Docker Desktop for Windowsのインストールが必要です。</p>
+          ${installBannerHtml}
+          ${wingetGuideHtml}
           <ol class="docker-install-steps">
-            <li>「Docker Desktop公式ページを開く」を押します</li>
-            <li>Windows版のDocker Desktopをダウンロードします</li>
-            <li>ダウンロードしたインストーラーを実行します</li>
-            <li>インストール後、Docker Desktopを起動します</li>
+            <li>「Docker Desktopをインストール」を押すと WinGet 経由で自動導入できます</li>
+            <li>自動導入できない場合は「Docker Desktop公式ページを開く」から手動で導入してください</li>
+            <li>インストール後、必要に応じて PC を再起動し、Docker Desktop を起動します</li>
             <li>この画面に戻り「状態を再確認」を押します</li>
           </ol>
-          <p class="docker-install-note">※ インストール中にWindowsの確認画面や再起動の案内が表示される場合があります。</p>
+          <p class="docker-install-note">※ インストール中にWindowsの確認画面（UAC）や再起動の案内が表示される場合があります。</p>
           <div class="docker-status-actions">
+            <button class="btn-docker-start btn-docker-install" type="button" data-docker-install-desktop${installBtnDisabled}>
+              ${installBtnContent}
+            </button>
             <button class="btn-docker-download" type="button">
               <span class="material-symbols-outlined">open_in_new</span>
               Docker Desktop公式ページを開く
@@ -209,6 +282,7 @@ export function renderDockerStatusContent(status: DockerStatus | null): string {
             </button>
           </div>
         </div>`;
+    }
 
     case "cli-missing":
       return `
@@ -237,7 +311,8 @@ export function renderDockerStatusContent(status: DockerStatus | null): string {
             <span class="material-symbols-outlined" style="color: var(--color-warning, #f59e0b);">warning</span>
             <span>Docker Engineは起動していません</span>
           </div>
-          ${status?.errorMessage ? `<p class="docker-status-desc">${escapeHtml(status.errorMessage)}</p>` : '<p class="docker-status-desc">Docker Desktopを起動して、Docker Engineを開始してください。</p>'}
+          ${installBannerHtml}
+        ${status?.errorMessage ? `<p class="docker-status-desc">${escapeHtml(status.errorMessage)}</p>` : '<p class="docker-status-desc">Docker Desktopを起動して、Docker Engineを開始してください。</p>'}
           <div class="docker-status-actions">
             <button class="btn-docker-start" type="button">
               <span class="material-symbols-outlined">play_arrow</span>
@@ -579,12 +654,79 @@ export function getLocalAsrProgressDisplay(stage: string, engineId?: string): Lo
   return base;
 }
 
+export interface LocalAsrComputeModeInfo {
+  mode: "auto" | "cpu" | string;
+  effectiveVariant: "cu126" | "cpu" | string;
+  gpuDetected: boolean;
+  forcedByEnv: boolean;
+}
+
+export function getLocalAsrEngineVariant(e: LocalAsrEngineStatus): "cpu" | "cu126" | null {
+  if (e.dockerContext === "macos-native") return null;
+  if (e.imageName.endsWith(":cpu")) return "cpu";
+  if (e.imageName.endsWith(":cu126")) return "cu126";
+  return null;
+}
+
+export function renderLocalAsrComputeModeBanner(
+  info: LocalAsrComputeModeInfo | null,
+  options?: { saving?: boolean; errorMessage?: string | null },
+): string {
+  if (!info) return "";
+  const isCpu = info.effectiveVariant === "cpu";
+  const selectedMode = info.mode === "cpu" ? "cpu" : "auto";
+  const modeLabel = isCpu ? "CPU" : "GPU (CUDA 12.6)";
+  const badgeClass = isCpu ? "local-asr-variant-badge-cpu" : "local-asr-variant-badge-gpu";
+
+  let detailText: string;
+  if (info.forcedByEnv) {
+    detailText = "環境変数 ASR_COMPOSER_FORCE_CPU により CPU モードが強制されています。";
+  } else if (selectedMode === "cpu") {
+    detailText = "手動設定により CPU 版イメージを使用します。GPU より処理に時間がかかります。";
+  } else if (info.gpuDetected) {
+    detailText = "NVIDIA GPU を検出したため CUDA 版イメージを使用します。";
+  } else {
+    detailText = "NVIDIA GPU が検出されないため CPU 版イメージを使用します。GPU より処理に時間がかかります。";
+  }
+
+  const disabledAttr = info.forcedByEnv || options?.saving ? " disabled" : "";
+  const errorHtml = options?.errorMessage
+    ? `<p class="local-asr-compute-error">${escapeHtml(options.errorMessage)}</p>`
+    : "";
+
+  return `
+    <div class="local-asr-compute-banner" data-local-asr-compute-banner>
+      <div class="local-asr-compute-banner-top">
+        <div class="local-asr-compute-banner-summary">
+          <span class="local-asr-variant-badge ${badgeClass}">${escapeHtml(modeLabel)}</span>
+          <span class="local-asr-compute-banner-title">実行モード: ${escapeHtml(modeLabel)}</span>
+        </div>
+        <div class="local-asr-compute-banner-control">
+          <label class="local-asr-compute-select-label" for="localAsrComputeModeSelect">モード切替</label>
+          <select id="localAsrComputeModeSelect" class="local-asr-compute-select" data-local-asr-compute-mode${disabledAttr}>
+            <option value="auto"${selectedMode === "auto" ? " selected" : ""}>自動判定（推奨）</option>
+            <option value="cpu"${selectedMode === "cpu" ? " selected" : ""}>CPU版を強制</option>
+          </select>
+        </div>
+      </div>
+      <p class="local-asr-compute-banner-desc">${escapeHtml(detailText)}</p>
+      ${errorHtml}
+    </div>`;
+}
+
 export type LocalAsrSectionState =
   | { kind: "loading" }
   | { kind: "docker-unavailable" }
   | { kind: "docker-stopped" }
   | { kind: "load-error"; message: string }
-  | { kind: "engines"; statuses: LocalAsrEngineStatus[]; installStates?: ReadonlyMap<string, LocalAsrInstallState> };
+  | {
+      kind: "engines";
+      statuses: LocalAsrEngineStatus[];
+      installStates?: ReadonlyMap<string, LocalAsrInstallState>;
+      computeModeInfo?: LocalAsrComputeModeInfo | null;
+      computeModeSaving?: boolean;
+      computeModeError?: string | null;
+    };
 
 export function renderLocalAsrSection(state: LocalAsrSectionState): string {
   switch (state.kind) {
@@ -654,7 +796,14 @@ export function renderLocalAsrSection(state: LocalAsrSectionState): string {
             </div>
           </div>`;
       }
-      return state.statuses.map(e =>
+      const isMacNative = state.statuses.some(e => e.dockerContext === "macos-native");
+      const bannerHtml = !isMacNative && state.computeModeInfo
+        ? renderLocalAsrComputeModeBanner(state.computeModeInfo, {
+            saving: state.computeModeSaving,
+            errorMessage: state.computeModeError,
+          })
+        : "";
+      return bannerHtml + state.statuses.map(e =>
         renderLocalAsrEngineCard(e, state.installStates?.get(e.engine))
       ).join("");
     }
@@ -691,6 +840,35 @@ export function renderLocalAsrProgressBar(percent: number, message: string): str
 
 export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?: LocalAsrInstallState): string {
   const state = getLocalAsrUiState(e, installState);
+  const variant = getLocalAsrEngineVariant(e);
+  const installBtnLabel =
+    variant === "cpu"
+      ? "CPU版をインストール"
+      : variant === "cu126"
+        ? "GPU版をインストール"
+        : "インストール";
+  const updateBtnLabel =
+    variant === "cpu"
+      ? "CPU版に更新"
+      : variant === "cu126"
+        ? "GPU版に更新"
+        : "更新";
+  const installedLabel =
+    variant === "cpu"
+      ? "インストール済み（CPU）"
+      : variant === "cu126"
+        ? "インストール済み（GPU / CUDA）"
+        : "インストール済み";
+  const variantBadgeHtml =
+    variant === "cpu"
+      ? `<span class="local-asr-variant-badge local-asr-variant-badge-cpu">CPU</span>`
+      : variant === "cu126"
+        ? `<span class="local-asr-variant-badge local-asr-variant-badge-gpu">GPU (CUDA)</span>`
+        : "";
+  const cpuNoteHtml =
+    variant === "cpu"
+      ? `<p class="docker-status-desc">NVIDIA GPU が使用できない（または手動で CPU 版を選択中の）ため、CPU 版で動作します。処理に時間がかかる場合があります。</p>`
+      : "";
 
   let statusHtml: string;
   switch (state) {
@@ -783,10 +961,11 @@ export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?:
           <span class="material-symbols-outlined" style="font-size: 18px; color: var(--outline);">info</span>
           <span>未インストール</span>
         </div>
+        ${cpuNoteHtml}
         <div class="docker-status-actions">
           <button class="btn-docker-start btn-local-asr-install" type="button" data-install-engine="${escapeHtml(e.engine)}">
             <span class="material-symbols-outlined">download</span>
-            インストール
+            ${escapeHtml(installBtnLabel)}
           </button>
           <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
             <span class="material-symbols-outlined">refresh</span>
@@ -808,7 +987,7 @@ export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?:
         <div class="docker-status-actions">
           <button class="btn-docker-start btn-local-asr-install" type="button" data-install-engine="${escapeHtml(e.engine)}">
             <span class="material-symbols-outlined">update</span>
-            更新
+            ${escapeHtml(updateBtnLabel)}
           </button>
           <button class="btn-docker-refresh" type="button" data-local-asr-refresh>
             <span class="material-symbols-outlined">refresh</span>
@@ -827,7 +1006,7 @@ export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?:
       statusHtml = `
         <div class="docker-status-row">
           <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-success, #22c55e);">check_circle</span>
-          <span>インストール済み</span>
+          <span>${escapeHtml(installedLabel)}</span>
         </div>
         ${details.length > 0 ? `<div class="local-asr-details">${details.map(d => `<p class="docker-detail-item">${d}</p>`).join("")}</div>` : ""}
         <div class="docker-status-actions">
@@ -881,6 +1060,7 @@ export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?:
     <div class="local-asr-engine-card" data-local-asr-engine="${escapeHtml(e.engine)}">
       <div class="local-asr-engine-header">
         <span class="local-asr-engine-name">${escapeHtml(e.displayName)}</span>
+        ${variantBadgeHtml}
         <span class="local-asr-engine-desc">日本語音声認識</span>
       </div>
       <div class="local-asr-engine-status">

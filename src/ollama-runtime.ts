@@ -1,4 +1,5 @@
 import { escapeHtml } from "./docker";
+import { renderHomebrewInstallGuide, renderWingetMissingGuide } from "./runtime-prereq-ui";
 
 export interface OllamaRuntimeStatus {
   installed: boolean;
@@ -40,6 +41,14 @@ export function renderOllamaRuntimeCard(status: OllamaRuntimeStatus | null): str
       ? `「インストール」ボタンから ${pmLabel} 経由で Ollama を導入できます。リモート Ollama サーバーを使う場合は下のエンドポイントURLを設定してください。`
       : `${pmLabel} が見つかりません。公式サイト（https://ollama.com）から導入するか、リモート Ollama サーバーのURLを設定してください。`;
 
+    const prereqGuideHtml = !status.packageManagerAvailable
+      ? status.packageManager === "homebrew"
+        ? renderHomebrewInstallGuide()
+        : status.packageManager === "winget"
+          ? renderWingetMissingGuide()
+          : ""
+      : "";
+
     return `
       <div class="docker-status-card docker-status-error">
         <div class="docker-status-row">
@@ -47,6 +56,7 @@ export function renderOllamaRuntimeCard(status: OllamaRuntimeStatus | null): str
           <span>Ollama がインストールされていません</span>
         </div>
         <p class="docker-status-desc">${escapeHtml(desc)}</p>
+        ${prereqGuideHtml}
         <div class="docker-status-actions">
           <button class="btn-docker-start btn-ollama-runtime-action" type="button" data-ollama-runtime-install ${!status.packageManagerAvailable ? "disabled" : ""}>
             <span class="material-symbols-outlined">download</span>

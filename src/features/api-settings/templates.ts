@@ -360,7 +360,7 @@ export function buildAsrApiSettingsPage(sidebarHtml: string): string {
     ${sidebarHtml}
     <div class="settings-content">
       <div class="settings-content-header">
-        <h2 class="settings-content-title">API設定</h2>
+        <h2 class="settings-content-title">ASR用API連携</h2>
       </div>
       <div class="settings-content-body">
         <div class="settings-content-inner">

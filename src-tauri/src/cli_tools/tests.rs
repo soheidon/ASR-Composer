@@ -268,6 +268,7 @@ use super::types::*;
         assert_eq!(res.status, "busy");
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_resolve_koffi_module_path_resolves_dev_and_staged_resource() {
         // Dev node_modules (asserted when koffi is installed in the host repo)
@@ -615,7 +616,8 @@ use super::types::*;
         assert!(auth_list.iter().all(|a| a.name != "gemini"));
 
         let codex_auth = auth_list.iter().find(|a| a.name == "codex").unwrap();
-        assert!(codex_auth.can_launch_login);
+        let expected_can_launch_login = resolve_cli_path("codex").is_some();
+        assert_eq!(codex_auth.can_launch_login, expected_can_launch_login);
 
         let dsh_auth = auth_list.iter().find(|a| a.name == "dsh").unwrap();
         assert_eq!(dsh_auth.status, "unknown");
@@ -1525,12 +1527,12 @@ use super::types::*;
         let path_dir = temp.path().join("path-entry");
         let later_path_dir = temp.path().join("later-path-entry");
         std::fs::create_dir_all(&default_dir).unwrap();
-        std::fs::create_dir_all(invalid_dir.join("agy.exe")).unwrap();
+        std::fs::create_dir_all(invalid_dir.join(ANTIGRAVITY_CLI_EXE_NAME)).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
         std::fs::create_dir_all(&later_path_dir).unwrap();
-        let default_exe = default_dir.join("agy.exe");
-        let path_exe = path_dir.join("agy.exe");
-        let later_path_exe = later_path_dir.join("agy.exe");
+        let default_exe = default_dir.join(ANTIGRAVITY_CLI_EXE_NAME);
+        let path_exe = path_dir.join(ANTIGRAVITY_CLI_EXE_NAME);
+        let later_path_exe = later_path_dir.join(ANTIGRAVITY_CLI_EXE_NAME);
         std::fs::write(&default_exe, b"default binary").unwrap();
         std::fs::write(&path_exe, b"PATH binary").unwrap();
         std::fs::write(&later_path_exe, b"later PATH binary").unwrap();
@@ -1556,7 +1558,7 @@ use super::types::*;
 
         let beyond_limit_dir = temp.path().join("beyond-limit");
         std::fs::create_dir_all(&beyond_limit_dir).unwrap();
-        let beyond_limit_exe = beyond_limit_dir.join("agy.exe");
+        let beyond_limit_exe = beyond_limit_dir.join(ANTIGRAVITY_CLI_EXE_NAME);
         std::fs::write(&beyond_limit_exe, b"beyond limit binary").unwrap();
         let mut many_path_dirs = (0..ANTIGRAVITY_PATH_CANDIDATE_LIMIT)
             .map(|index| temp.path().join(format!("missing-{index}")))
@@ -1624,6 +1626,13 @@ use super::types::*;
         // 5. Spawn failure immediately cleans up working_dir
         let failed_dir = plan.working_dir.clone();
         let spawn_err = spawn_antigravity_cli_auth_with_plan(plan).unwrap_err();
+        #[cfg(target_os = "macos")]
+        assert!(
+            spawn_err.contains("Failed to open Terminal.app")
+                || spawn_err.contains("Failed to launch"),
+            "unexpected macOS spawn error: {spawn_err}"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert!(spawn_err.contains("Failed to launch"));
         assert!(!failed_dir.exists());
 
@@ -4060,6 +4069,7 @@ Node.js (LTS)    OpenJS.NodeJS.LTS  24.17.0 winget
         assert!(parse_msiexec_product_code_with_sysroot(r#"msiexec.exe /I{12345678-1234-1234-1234-1234567890AB} /X{12345678-1234-1234-1234-1234567890AC}"#, Some(r"C:\Windows")).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_validate_and_select_msi_entry_strict_checks() {
         let valid_guid = "{11111111-2222-3333-4444-555555555555}";
@@ -4134,6 +4144,7 @@ Node.js (LTS)    OpenJS.NodeJS.LTS  24.17.0 winget
         assert_eq!(err.0, NodeNpmUninstallOutcome::AmbiguousInstall);
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn test_run_node_npm_uninstall_winget_msi_and_guards() {
         let lock = std::sync::atomic::AtomicBool::new(false);
@@ -4418,4 +4429,93 @@ Node.js (LTS)    OpenJS.NodeJS.LTS  24.17.0 winget
         assert!(!warning.contains(secret));
         assert!(warning.contains("[REDACTED_SECRET]"));
         assert_eq!(effective_dsh_api_key_env_var(), "CUSTOM_DSH_KEY");
+    }
+
+    #[test]
+    fn test_collect_unix_search_path_dirs_prefers_existing_and_appends_homebrew_and_nvm_desc() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_dir = dir.path().join("existing-bin");
+        let brew_root = dir.path().join("homebrew");
+        let brew_bin = brew_root.join("bin");
+        let brew_node20 = brew_root.join("opt").join("node@20").join("bin");
+        let brew_node24 = brew_root.join("opt").join("node@24").join("bin");
+        let home = dir.path().join("home");
+        let local_bin = home.join(".local").join("bin");
+        let nvm_v20 = home.join(".nvm").join("versions").join("node").join("v20.11.0").join("bin");
+        let nvm_v24 = home.join(".nvm").join("versions").join("node").join("v24.2.0").join("bin");
+
+        for p in [
+            &existing_dir,
+            &brew_bin,
+            &brew_node20,
+            &brew_node24,
+            &local_bin,
+            &nvm_v20,
+            &nvm_v24,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        let existing_path = std::env::join_paths([&existing_dir, &brew_bin]).unwrap();
+        let resolved = collect_unix_search_path_dirs(
+            Some(existing_path.as_os_str()),
+            Some(&home),
+            &[brew_root],
+        );
+
+        // Existing PATH entries keep top precedence and are deduplicated
+        assert_eq!(resolved[0], existing_dir);
+        assert_eq!(resolved[1], brew_bin);
+        assert_eq!(resolved.iter().filter(|p| *p == &brew_bin).count(), 1);
+
+        // Versioned Homebrew node@* formulas are appended descending (node@24 before node@20)
+        let pos_24 = resolved.iter().position(|p| p == &brew_node24).unwrap();
+        let pos_20 = resolved.iter().position(|p| p == &brew_node20).unwrap();
+        assert!(pos_24 < pos_20);
+
+        // Home-relative dirs and nvm versions (descending) are included
+        assert!(resolved.contains(&local_bin));
+        let nvm_pos_24 = resolved.iter().position(|p| p == &nvm_v24).unwrap();
+        let nvm_pos_20 = resolved.iter().position(|p| p == &nvm_v20).unwrap();
+        assert!(nvm_pos_24 < nvm_pos_20);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_query_macos_antigravity_token_presence_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(
+            query_macos_antigravity_token_presence_at(None),
+            AntigravityStoredCredentialStatus::Unknown
+        );
+        assert_eq!(
+            query_macos_antigravity_token_presence_at(Some(home)),
+            AntigravityStoredCredentialStatus::NotFound
+        );
+
+        let token_dir = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&token_dir).unwrap();
+        let token_path = token_dir.join("antigravity-oauth-token");
+
+        std::fs::write(&token_path, b"").unwrap();
+        assert_eq!(
+            query_macos_antigravity_token_presence_at(Some(home)),
+            AntigravityStoredCredentialStatus::NotFound
+        );
+
+        std::fs::write(&token_path, b"placeholder").unwrap();
+        assert_eq!(
+            query_macos_antigravity_token_presence_at(Some(home)),
+            AntigravityStoredCredentialStatus::Present
+        );
+
+        std::fs::remove_file(&token_path).unwrap();
+        let target = dir.path().join("other");
+        std::fs::write(&target, b"placeholder").unwrap();
+        std::os::unix::fs::symlink(&target, &token_path).unwrap();
+        assert_eq!(
+            query_macos_antigravity_token_presence_at(Some(home)),
+            AntigravityStoredCredentialStatus::Unknown
+        );
     }

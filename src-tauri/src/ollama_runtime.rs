@@ -576,7 +576,7 @@ mod macos {
 // ---- Windows Implementation ----
 
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use super::*;
     use crate::{new_hidden_std_command, new_hidden_tokio_command};
 
@@ -608,7 +608,7 @@ mod windows {
         }
     }
 
-    fn find_winget_exe() -> Option<PathBuf> {
+    pub(crate) fn find_winget_exe() -> Option<PathBuf> {
         if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             let candidate = la
                 .join("Microsoft")
@@ -818,6 +818,7 @@ struct CuratedOllamaModelSpec {
     description: &'static str,
     approx_size_label: &'static str,
     recommended_ram_label: &'static str,
+    gpu_note: Option<&'static str>,
 }
 
 const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
@@ -829,6 +830,7 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         description: "MoE（総パラメータ 26B / 活性 ~4B）。高精度・長文対応のローカル補正モデル。",
         approx_size_label: "約 16〜18 GB",
         recommended_ram_label: "24 GB 以上",
+        gpu_note: None,
     },
     CuratedOllamaModelSpec {
         id: "gpt-oss-20b",
@@ -838,6 +840,7 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         description: "OpenAI オープンウェイト MoE。推論と構造化処理に優れた標準 4bit モデル。",
         approx_size_label: "約 14 GB",
         recommended_ram_label: "16 GB 以上",
+        gpu_note: None,
     },
     CuratedOllamaModelSpec {
         id: "qwen3.5-27b",
@@ -847,6 +850,7 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         description: "日本語精度重視の大型 4bit 量子化モデル。高品質な文字起こし補正向け。",
         approx_size_label: "約 17〜20 GB",
         recommended_ram_label: "24 GB 以上",
+        gpu_note: None,
     },
     CuratedOllamaModelSpec {
         id: "qwen3.5-9b",
@@ -856,6 +860,17 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         description: "軽量・高速モデル。省メモリ環境や日常的な文字起こし補正向け。",
         approx_size_label: "約 6.6〜7.6 GB",
         recommended_ram_label: "16 GB 以上",
+        gpu_note: None,
+    },
+    CuratedOllamaModelSpec {
+        id: "llm-jp-4.2-8b",
+        model_tag: "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+        display_name: "LLM-jp-4.2 8B",
+        quantization: "4bit (Q4_K_M)",
+        description: "国立情報学研究所が開発した日本語重視のローカルモデル。GPUを搭載していないPCでの利用候補です。CPU実行時は処理に時間がかかる場合があります（推奨システムメモリはアプリ側の目安で、文脈長などに応じて追加メモリを使用します）。",
+        approx_size_label: "約 5.5 GB",
+        recommended_ram_label: "16 GB 以上",
+        gpu_note: Some("必須ではありません"),
     },
 ];
 
@@ -869,6 +884,8 @@ pub struct OllamaCuratedModelStatus {
     pub description: String,
     pub approx_size_label: String,
     pub recommended_ram_label: String,
+    #[serde(default)]
+    pub gpu_note: Option<String>,
     pub installed: bool,
     pub installed_size_bytes: Option<u64>,
     pub parameter_size: Option<String>,
@@ -1069,6 +1086,7 @@ fn build_catalog_from_tags(
                 description: spec.description.to_string(),
                 approx_size_label: spec.approx_size_label.to_string(),
                 recommended_ram_label: spec.recommended_ram_label.to_string(),
+                gpu_note: spec.gpu_note.map(|s| s.to_string()),
                 installed: info.is_some(),
                 installed_size_bytes: info.and_then(|i| i.size),
                 parameter_size: info.and_then(|i| i.parameter_size.clone()),
@@ -2040,8 +2058,37 @@ mod tests {
         assert!(validate_curated_model_tag("qwen3.5:27b-q4_K_M").is_ok());
         assert!(validate_curated_model_tag("qwen3.5:27b").is_err());
         assert!(validate_curated_model_tag("qwen3.5:9b").is_ok());
+        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M").is_ok());
+        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-gguf:q4_k_m").is_ok());
         assert!(validate_curated_model_tag("llama3:8b").is_err());
         assert!(validate_curated_model_tag("gemma4:26b; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn normalize_and_match_hf_llm_jp_4_2_tag() {
+        let raw = "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M";
+        let norm = normalize_ollama_tag(raw);
+        assert_eq!(norm, "hf.co/llm-jp/llm-jp-4.2-8b-thinking-gguf:q4_k_m");
+        assert!(!norm.ends_with(":latest"));
+
+        let json = serde_json::json!({
+            "models": [
+                {
+                    "name": raw,
+                    "size": 5499921408u64,
+                    "details": { "parameter_size": "8.6B", "quantization_level": "Q4_K_M" }
+                }
+            ]
+        });
+        let map = parse_ollama_tags_map(&json).unwrap();
+        let catalog = build_catalog_from_tags(true, false, None, None, &map, None);
+        let llm_jp = catalog.models.iter().find(|m| m.id == "llm-jp-4.2-8b").unwrap();
+        assert!(llm_jp.installed);
+        assert_eq!(llm_jp.installed_size_bytes, Some(5499921408u64));
+        assert_eq!(llm_jp.quantization_level.as_deref(), Some("Q4_K_M"));
+        assert_eq!(llm_jp.gpu_note.as_deref(), Some("必須ではありません"));
+        let qwen = catalog.models.iter().find(|m| m.id == "qwen3.5-9b").unwrap();
+        assert!(qwen.gpu_note.is_none());
     }
 
     #[test]

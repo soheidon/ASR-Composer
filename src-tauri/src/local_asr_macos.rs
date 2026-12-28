@@ -506,6 +506,7 @@ pub async fn check_runtime_status() -> DockerStatus {
         },
         error_message,
         docker_context: Some("macos-native".to_string()),
+        winget_available: false,
     }
 }
 

@@ -701,13 +701,16 @@ pub(super) async fn request_dsh_auth_status_refresh() {
 
 pub async fn query_cli_version(path: &Path) -> Result<String, String> {
     let runner = ProcessRunner::new();
+    let env_allowlist = get_cli_tools_env_allowlist();
     let res = runner
-        .run(
+        .run_with_stdin_in_environment(
             &path.to_string_lossy(),
             &["--version".to_string()],
             None,
+            None,
             Duration::from_secs(5),
             None,
+            &env_allowlist,
         )
         .await?;
 
@@ -2174,9 +2177,14 @@ fn persist_windows_user_env_var(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn persist_windows_user_env_var(name: &str, value: &str) -> Result<(), String> {
+    super::host::persist_macos_keychain_env_var(name, value)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn persist_windows_user_env_var(_name: &str, _value: &str) -> Result<(), String> {
-    Err("Persistent user environment variable storage is supported only on Windows.".to_string())
+    Err("Persistent user environment variable storage is supported only on Windows and macOS.".to_string())
 }
 
 pub fn save_dsh_api_key_with<FPersist, FSetEnv>(
@@ -2338,6 +2346,61 @@ pub fn launch_cli_auth(tool_name: &str) -> Result<(), String> {
     launch_cli_auth_with_resource_dir(tool_name, None)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn build_macos_terminal_auth_script(
+    launch_dir: &Path,
+    cmd: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    fn sh_single_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    fn applescript_escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    let dir_str = launch_dir.to_string_lossy();
+    if dir_str.chars().any(|c| c.is_control()) {
+        return Err("Launch directory contains unsupported control characters".to_string());
+    }
+    let shell_cmd = if args.is_empty() {
+        format!("cd {} && {}", sh_single_quote(&dir_str), sh_single_quote(cmd))
+    } else {
+        let quoted_args: Vec<String> = args.iter().map(|a| sh_single_quote(a)).collect();
+        format!(
+            "cd {} && {} {}",
+            sh_single_quote(&dir_str),
+            sh_single_quote(cmd),
+            quoted_args.join(" ")
+        )
+    };
+    Ok(format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+        applescript_escape(&shell_cmd)
+    ))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_terminal_auth_tests {
+    use super::build_macos_terminal_auth_script;
+    use std::path::Path;
+
+    #[test]
+    fn escapes_quotes_apostrophes_and_backslashes_safely() {
+        let dir = Path::new(r#"/tmp/o'brien "dir" \test"#);
+        let script = build_macos_terminal_auth_script(dir, "codex", &["login"]).unwrap();
+        assert!(script.contains(r#"cd '/tmp/o'\\''brien \"dir\" \\test' && 'codex' 'login'"#));
+    }
+
+    #[test]
+    fn rejects_control_characters_in_launch_dir() {
+        for bad in ["/tmp/a\nb", "/tmp/a\rb", "/tmp/a\0b"] {
+            let err = build_macos_terminal_auth_script(Path::new(bad), "codex", &["login"]);
+            assert!(err.is_err(), "expected error for {bad:?}");
+        }
+    }
+}
+
 pub fn launch_cli_auth_with_resource_dir(
     tool_name: &str,
     resource_dir: Option<&Path>,
@@ -2409,7 +2472,17 @@ pub fn launch_cli_auth_with_resource_dir(
             .spawn()
             .map_err(|e| format!("Failed to launch visible console for {cmd}: {e}"))?;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // `cmd` and `args` are strictly allowlisted above (`codex login` or `dsh web`).
+        let script = build_macos_terminal_auth_script(&temp_launch_dir, cmd, &args)?;
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .spawn()
+            .map_err(|e| format!("Failed to open Terminal.app for {cmd}: {e}"))?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         std::process::Command::new(cmd)
             .args(&args)

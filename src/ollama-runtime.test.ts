@@ -60,6 +60,25 @@ describe("renderOllamaRuntimeCard", () => {
       }),
     );
     expect(html).toContain("Homebrew が見つかりません");
+    expect(html).toContain("data-homebrew-install-guide");
+    expect(html).toContain("data-copy-homebrew-cmd");
+    expect(html).toMatch(/data-ollama-runtime-install\s+disabled/);
+  });
+
+  it("renders WinGet missing guide when winget is unavailable", () => {
+    const html = renderOllamaRuntimeCard(
+      baseStatus({
+        installed: false,
+        cliPath: null,
+        cliVersion: null,
+        serviceRunning: false,
+        serverVersion: null,
+        packageManager: "winget",
+        packageManagerAvailable: false,
+        managedByPackageManager: false,
+      }),
+    );
+    expect(html).toContain("data-winget-missing-guide");
     expect(html).toMatch(/data-ollama-runtime-install\s+disabled/);
   });
 

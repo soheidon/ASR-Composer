@@ -17,11 +17,11 @@ describe("features/gateway-api-settings", () => {
     cleanup();
   });
 
-  it("renders the 8 API key rows without dashboard visibility checkboxes, Gateway profiles, or Ollama section", async () => {
+  it("renders the 7 API key rows without Kimi Code, dashboard visibility checkboxes, Gateway profiles, or Ollama section", async () => {
     const client: GatewayApiKeysClient = {
       checkAllApiKeys: vi.fn().mockResolvedValue({
         deepseek: { set: true, env_var: "DEEPSEEK_API_KEY" },
-        "kimi-code": { set: false, env_var: "KIMI_CODE_API_KEY" },
+        kimi: { set: false, env_var: "MOONSHOT_API_KEY" },
       }),
       setEnvApiKey: vi.fn().mockResolvedValue(undefined),
       updateProviderApiKeyEnv: vi.fn().mockResolvedValue(undefined),
@@ -42,6 +42,8 @@ describe("features/gateway-api-settings", () => {
     for (const p of LLM_API_KEY_PROVIDERS) {
       expect(screen.getByTestId(`gateway-api-provider-row-${p.id}`)).toBeInTheDocument();
     }
+    expect(LLM_API_KEY_PROVIDERS).toHaveLength(7);
+    expect(screen.queryByTestId("gateway-api-provider-row-kimi-code")).not.toBeInTheDocument();
 
     expect(screen.queryByText("ダッシュボードに表示")).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
@@ -53,7 +55,7 @@ describe("features/gateway-api-settings", () => {
     const client: GatewayApiKeysClient = {
       checkAllApiKeys: vi.fn().mockResolvedValue({
         deepseek: { set: true, env_var: "DEEPSEEK_API_KEY" },
-        "kimi-code": { set: false, env_var: "KIMI_CODE_API_KEY" },
+        kimi: { set: false, env_var: "MOONSHOT_API_KEY" },
       }),
       setEnvApiKey: vi.fn().mockResolvedValue(undefined),
       updateProviderApiKeyEnv: vi.fn().mockResolvedValue(undefined),
@@ -91,20 +93,16 @@ describe("features/gateway-api-settings", () => {
       );
     });
 
-    // Expand Kimi Code row and save API key
-    const kimiCodeRow = screen.getByTestId("gateway-api-provider-row-kimi-code");
-    fireEvent.click(kimiCodeRow.querySelector("button.accordion-header")!);
+    // Expand Kimi row and save API key
+    const kimiRow = screen.getByTestId("gateway-api-provider-row-kimi");
+    fireEvent.click(kimiRow.querySelector("button.accordion-header")!);
 
-    expect(
-      screen.getByText(/Kimi Code subscription用。通常のKimi APIとは別のAPIキーが必要です。/),
-    ).toBeInTheDocument();
-
-    const keyInput = kimiCodeRow.querySelector('input[type="password"]') as HTMLInputElement;
+    const keyInput = kimiRow.querySelector('input[type="password"]') as HTMLInputElement;
     fireEvent.change(keyInput, { target: { value: "sk-kimi-test-123" } });
-    fireEvent.click(within(kimiCodeRow).getByRole("button", { name: "キーを保存" }));
+    fireEvent.click(within(kimiRow).getByRole("button", { name: "キーを保存" }));
 
     await waitFor(() => {
-      expect(client.setEnvApiKey).toHaveBeenCalledWith("sk-kimi-test-123", "KIMI_CODE_API_KEY");
+      expect(client.setEnvApiKey).toHaveBeenCalledWith("sk-kimi-test-123", "MOONSHOT_API_KEY");
     });
   });
 

@@ -98,7 +98,8 @@ import {
   resolveLocalAsrState,
   escapeHtml,
 } from "./docker";
-import type { DockerStatus, MacRuntimeToolStatus, HuggingFaceTokenStatus, HuggingFaceTokenSaveResult, LocalAsrEngineStatus, LocalAsrProgress, LocalAsrInstallState } from "./docker";
+import type { DockerStatus, DockerDesktopInstallResult, MacRuntimeToolStatus, HuggingFaceTokenStatus, HuggingFaceTokenSaveResult, LocalAsrEngineStatus, LocalAsrProgress, LocalAsrInstallState, LocalAsrComputeModeInfo } from "./docker";
+import { HOMEBREW_INSTALL_COMMAND } from "./runtime-prereq-ui";
 import { renderOllamaRuntimeCard, type OllamaRuntimeStatus } from "./ollama-runtime";
 import {
   renderOllamaModelsSection,
@@ -186,10 +187,10 @@ function renderMacUnsupportedNotice(featureTitle: string): string {
     <div class="docker-status-card docker-status-warning" style="margin: 16px 0;">
       <div class="docker-status-row">
         <span class="material-symbols-outlined" style="color: var(--color-warning, #f59e0b);">info</span>
-        <span>${featureTitle} は Mac 版 v0.11.0 では未対応です</span>
+        <span>${featureTitle} は Mac 版 v${escapeHtml(packageJson.version)} では未対応です</span>
       </div>
       <p class="docker-status-desc">
-        現在の Apple Silicon Mac 版（v0.11.0）はローカルASRモデルの実行を先行対応しています。
+        現在の Apple Silicon Mac 版（v${escapeHtml(packageJson.version)}）はローカルASRモデルの実行を先行対応しています。
         クラウドASR・LLM/API補正・外部CLI連携は今後のバージョンで順次対応予定です。
       </p>
     </div>`;
@@ -235,7 +236,6 @@ function applyMacOsLocalOnlyGuards(): void {
   if (correctionProviderSelect) {
     for (const [value, label] of [
       ["api", "API (Mac版未対応)"],
-      ["cli", "CLI (Mac版未対応)"],
     ] as const) {
       const option = correctionProviderSelect.querySelector<HTMLOptionElement>(`option[value="${value}"]`);
       if (option) {
@@ -243,7 +243,7 @@ function applyMacOsLocalOnlyGuards(): void {
         option.textContent = label;
       }
     }
-    if (correctionProviderSelect.value === "api" || correctionProviderSelect.value === "cli") {
+    if (correctionProviderSelect.value === "api") {
       correctionProviderSelect.value = "ollama";
     }
   }
@@ -251,7 +251,6 @@ function applyMacOsLocalOnlyGuards(): void {
   const guardedSubpages: Array<{ id: string; title: string }> = [
     { id: "subpage-settings", title: "クラウドASR API設定" },
     { id: "subpage-settings-llm-api", title: "補正LLM用API連携" },
-    { id: "subpage-settings-cli", title: "CLI設定" },
   ];
   for (const item of guardedSubpages) {
     const subEl = document.getElementById(item.id);
@@ -677,7 +676,7 @@ function buildSettingsSidebar(activePage: SettingsPageId): string {
     <aside class="settings-sidebar">
       <h2 class="settings-sidebar-title">設定</h2>
       <nav class="settings-nav">
-        <button class="settings-nav-item${generalActive}" type="button" data-settings-page="general">
+        <button class="settings-nav-item${generalActive}" type="button" data-settings-page="general" hidden>
           <span class="material-symbols-outlined">tune</span>
           <span>基本設定</span>
         </button>
@@ -689,25 +688,25 @@ function buildSettingsSidebar(activePage: SettingsPageId): string {
           <span class="material-symbols-outlined">info</span>
           <span>背景情報</span>
         </button>
-        <button class="settings-nav-item${apiActive}" type="button" data-settings-page="api">
-          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "api" ? "1" : "0"};">key</span>
-          <span>API設定</span>
-        </button>
-        <button class="settings-nav-item${llmApiActive}" type="button" data-settings-page="llm-api">
-          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "llm-api" ? "1" : "0"};">auto_awesome</span>
-          <span>補正LLM用API連携</span>
+        <button class="settings-nav-item${dockerActive}" type="button" data-settings-page="docker">
+          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "docker" ? "1" : "0"};">terminal</span>
+          <span>ローカルASR環境</span>
         </button>
         <button class="settings-nav-item${ollamaActive}" type="button" data-settings-page="ollama">
           <span class="material-symbols-outlined">smart_toy</span>
           <span>Ollama設定</span>
         </button>
-        <button class="settings-nav-item${dockerActive}" type="button" data-settings-page="docker">
-          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "docker" ? "1" : "0"};">terminal</span>
-          <span>ローカルASR環境</span>
-        </button>
         <button class="settings-nav-item${cliActive}" type="button" data-settings-page="cli">
           <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "cli" ? "1" : "0"};">manufacturing</span>
           <span>CLI設定</span>
+        </button>
+        <button class="settings-nav-item${apiActive}" type="button" data-settings-page="api">
+          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "api" ? "1" : "0"};">key</span>
+          <span>ASR用API連携</span>
+        </button>
+        <button class="settings-nav-item${llmApiActive}" type="button" data-settings-page="llm-api">
+          <span class="material-symbols-outlined" style="font-variation-settings: 'FILL' ${activePage === "llm-api" ? "1" : "0"};">auto_awesome</span>
+          <span>補正LLM用API連携</span>
         </button>
       </nav>
     </aside>`;
@@ -749,7 +748,7 @@ const settingsOllamaPage = `
               <h4 class="api-section-title">OllamaローカルLLM</h4>
               <p class="api-section-desc">ローカルで動作するOllamaモデルの接続先と既定モデルを設定します。</p>
             </div>
-            <div class="accordion-item" data-provider-id="ollama">
+            <div class="accordion-item ollama-config-card" data-provider-id="ollama">
               <div class="accordion-header accordion-header-expanded" style="cursor:default;">
                 <div class="accordion-header-left">
                   <div class="accordion-icon-circle">
@@ -1029,7 +1028,7 @@ function renderHeader(activePage: PageName): string {
       <nav class="header-nav">
         <a class="nav-link ${transcribeActive}" href="#" data-page="transcribe"${transcribeActive ? ' aria-current="page"' : ""}>文字起こし</a>
         <a class="nav-link ${editorActive}" href="#" data-page="editor"${editorActive ? ' aria-current="page"' : ""}>正本編集</a>
-        <a class="nav-link ${settingsActive}" href="#" data-page="settings-general"${settingsActive ? ' aria-current="page"' : ""}>設定</a>
+        <a class="nav-link ${settingsActive}" href="#" data-page="settings-dictionary"${settingsActive ? ' aria-current="page"' : ""}>設定</a>
       </nav>
       <div class="header-updater" data-testid="header-updater">
         ${appUpdater.renderHtml()}
@@ -2175,7 +2174,6 @@ export async function fetchCorrectionModelsForSelect(
     if (forceRefresh) {
       await Promise.allSettled(
         LLM_API_KEY_PROVIDERS
-          .filter((p) => p.asrProviderId !== "kimi_code")
           .map(async (p) => {
             try {
               const fetched = await invokeTauri<string[]>("fetch_models", { providerId: p.asrProviderId });
@@ -3585,9 +3583,7 @@ export async function navigateTo(page: PageName): Promise<NavigationResult> {
   }
 
   if (page === "settings-cli") {
-    if (!isMacOsPlatform) {
-      mountCliToolsSettings();
-    }
+    mountCliToolsSettings();
   } else {
     unmountCliToolsSettings();
   }
@@ -7896,12 +7892,21 @@ export async function loadAndRenderDockerStatus(): Promise<DockerStatus | null> 
       }
       bindDockerRefreshBtn();
       bindMacRuntimeToolButtons();
+      bindHomebrewCopyButtons();
     } else {
-      container.innerHTML = renderDockerStatusContent(status);
+      if (status.daemonRunning) {
+        lastDockerDesktopInstallResult = null;
+      }
+      container.innerHTML = renderDockerStatusContent(status, {
+        installing: dockerDesktopInstalling,
+        lastInstallResult: lastDockerDesktopInstallResult,
+      });
       bindDockerRefreshBtn();
       bindDockerStartBtn();
       bindDockerDownloadBtn();
+      bindDockerInstallBtn();
       bindMacosInstallRuntimeBtn();
+      bindHomebrewCopyButtons();
     }
     return status;
   } catch (e) {
@@ -7925,16 +7930,101 @@ export async function loadAndRenderDockerStatus(): Promise<DockerStatus | null> 
   }
 }
 
+let dockerDesktopInstalling = false;
+let lastDockerDesktopInstallResult: DockerDesktopInstallResult | null = null;
+
+function bindHomebrewCopyButtons(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-copy-homebrew-cmd]").forEach((btn) => {
+    if (btn.dataset.copyBound === "true") return;
+    btn.dataset.copyBound = "true";
+    btn.addEventListener("click", async () => {
+      const originalHtml = btn.innerHTML;
+      try {
+        await navigator.clipboard.writeText(HOMEBREW_INSTALL_COMMAND);
+        btn.innerHTML = '<span class="material-symbols-outlined">check</span> コピーしました';
+        btn.disabled = true;
+        setTimeout(() => {
+          if (btn.isConnected) {
+            btn.innerHTML = originalHtml;
+            btn.disabled = false;
+          }
+        }, 2000);
+      } catch {
+        await showAppDialog({
+          title: "コピーに失敗しました",
+          message: "お手数ですが表示されているコマンドを選択して手動でコピーしてください。",
+          type: "info",
+        });
+      }
+    });
+  });
+}
+
+function bindDockerInstallBtn(): void {
+  document.querySelectorAll<HTMLButtonElement>(".btn-docker-install").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (dockerDesktopInstalling) return;
+      dockerDesktopInstalling = true;
+      lastDockerDesktopInstallResult = null;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="material-symbols-outlined spin">progress_activity</span> インストール中…';
+      try {
+        const result = await invokeTauri<DockerDesktopInstallResult>("docker_install_desktop");
+        lastDockerDesktopInstallResult = result;
+        const container = document.getElementById("dockerStatusContainer");
+        if (container?.isConnected) {
+          if (result.status.daemonRunning) {
+            lastDockerDesktopInstallResult = null;
+          }
+          container.innerHTML = renderDockerStatusContent(result.status, {
+            installing: false,
+            lastInstallResult: lastDockerDesktopInstallResult,
+          });
+          bindDockerRefreshBtn();
+          bindDockerStartBtn();
+          bindDockerDownloadBtn();
+          bindDockerInstallBtn();
+          bindHomebrewCopyButtons();
+        }
+      } catch (e) {
+        console.error("docker_install_desktop error:", e);
+        lastDockerDesktopInstallResult = {
+          outcome: "failed",
+          message: `Docker Desktop の自動インストールに失敗しました: ${String(e)}`,
+          detectedAfterInstall: false,
+          status: {
+            cliFound: false,
+            cliVersion: null,
+            daemonRunning: false,
+            serverVersion: null,
+            desktopFound: false,
+            cliPath: null,
+            desktopPath: null,
+            errorKind: "cli_not_found",
+            errorMessage: null,
+          },
+        };
+        await loadAndRenderDockerStatus();
+      } finally {
+        dockerDesktopInstalling = false;
+      }
+    });
+  });
+}
+
 function bindDockerRefreshBtn(): void {
-  document.querySelectorAll<HTMLButtonElement>(".btn-docker-refresh:not([data-mac-tool-check-update]):not([data-ollama-runtime-refresh]):not([data-ollama-runtime-check-update]):not([data-ollama-model-cancel]):not([data-ollama-model-delete])").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>(".btn-docker-refresh:not([data-mac-tool-check-update]):not([data-ollama-runtime-refresh]):not([data-ollama-runtime-check-update]):not([data-ollama-model-cancel]):not([data-ollama-model-delete]):not([data-copy-homebrew-cmd])").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (!dockerDesktopInstalling) {
+        lastDockerDesktopInstallResult = null;
+      }
       void loadAndRenderDockerStatus();
     }, { once: true });
   });
 }
 
 function bindDockerStartBtn(): void {
-  document.querySelectorAll<HTMLButtonElement>(".btn-docker-start:not(.btn-macos-install-runtime):not(.btn-macos-tool-action):not(.btn-ollama-runtime-action):not(.btn-ollama-model-action)").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>(".btn-docker-start:not(.btn-docker-install):not(.btn-macos-install-runtime):not(.btn-macos-tool-action):not(.btn-ollama-runtime-action):not(.btn-ollama-model-action)").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const originalHtml = btn.innerHTML;
       btn.innerHTML = '<span class="material-symbols-outlined spin">progress_activity</span> 起動中…';
@@ -8209,6 +8299,13 @@ function bindLocalAsrDelegation(container: ParentNode = document): void {
 
   if (targetContainer.dataset.delegationBound === "true") return;
   targetContainer.dataset.delegationBound = "true";
+
+  targetContainer.addEventListener("change", (e) => {
+    const select = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-local-asr-compute-mode]");
+    if (!select || !targetContainer.contains(select)) return;
+    const mode = select.value === "cpu" ? "cpu" : "auto";
+    void handleLocalAsrComputeModeChange(mode);
+  });
 
   targetContainer.addEventListener("click", (e) => {
     const target = (e.target as HTMLElement).closest<HTMLButtonElement>("button");
@@ -8508,6 +8605,61 @@ async function confirmLocalAsrInstalled(engine: string): Promise<boolean> {
 
 // ---- Docker Page Status Loading ----
 
+let cachedLocalAsrComputeMode: LocalAsrComputeModeInfo | null = null;
+let localAsrComputeModeSaving = false;
+let localAsrComputeModeError: string | null = null;
+
+async function fetchLocalAsrComputeMode(): Promise<LocalAsrComputeModeInfo | null> {
+  if (isMacOsPlatform) return null;
+  try {
+    const info = await invokeTauri<LocalAsrComputeModeInfo>("local_asr_get_compute_mode");
+    if (info && typeof info.mode === "string" && typeof info.effectiveVariant === "string") {
+      cachedLocalAsrComputeMode = info;
+      return info;
+    }
+  } catch (e) {
+    console.warn("local_asr_get_compute_mode failed:", e);
+  }
+  return cachedLocalAsrComputeMode;
+}
+
+async function handleLocalAsrComputeModeChange(mode: "auto" | "cpu"): Promise<void> {
+  if (isMacOsPlatform || localAsrComputeModeSaving) return;
+  localAsrComputeModeSaving = true;
+  localAsrComputeModeError = null;
+  const container = document.getElementById("localAsrContainer");
+  if (container?.isConnected && cachedLocalAsrStatuses.length > 0) {
+    container.innerHTML = renderLocalAsrSection({
+      kind: "engines",
+      statuses: cachedLocalAsrStatuses,
+      installStates: localAsrInstallStates,
+      computeModeInfo: cachedLocalAsrComputeMode,
+      computeModeSaving: true,
+    });
+  }
+  try {
+    const updated = await invokeTauri<LocalAsrComputeModeInfo>("local_asr_set_compute_mode", { mode });
+    cachedLocalAsrComputeMode = updated;
+    invalidateLocalAsrStatusCache();
+    await loadAndRenderLocalAsrStatus(undefined, true, null);
+  } catch (e) {
+    console.error("local_asr_set_compute_mode failed:", e);
+    localAsrComputeModeError = `実行モードの変更に失敗しました: ${String(e)}`;
+    if (container?.isConnected && cachedLocalAsrStatuses.length > 0) {
+      container.innerHTML = renderLocalAsrSection({
+        kind: "engines",
+        statuses: cachedLocalAsrStatuses,
+        installStates: localAsrInstallStates,
+        computeModeInfo: cachedLocalAsrComputeMode,
+        computeModeSaving: false,
+        computeModeError: localAsrComputeModeError,
+      });
+    }
+  } finally {
+    localAsrComputeModeSaving = false;
+  }
+}
+
 async function loadDockerPageStatuses(): Promise<void> {
   const revision = ++dockerPageLoadRevision;
   invalidateLocalAsrStatusCache();
@@ -8523,6 +8675,7 @@ async function loadDockerPageStatuses(): Promise<void> {
       kind: "engines",
       statuses: cachedLocalAsrStatuses,
       installStates: localAsrInstallStates,
+      computeModeInfo: cachedLocalAsrComputeMode,
     });
   } else if (hasActiveInstall) {
     container.innerHTML = renderLocalAsrInstallCache([...localAsrInstallStates.values()]);
@@ -8589,6 +8742,7 @@ async function loadAndRenderLocalAsrStatus(
     const engines = useFast
       ? await fetchLocalAsrStatusesFast(dockerContext, epochAtStart)
       : await fetchLocalAsrStatuses(epochAtStart);
+    const computeModeInfo = await fetchLocalAsrComputeMode();
 
     if (revision !== undefined && (revision !== dockerPageLoadRevision || currentPage !== "settings-docker")) return;
     if (!container?.isConnected) return;
@@ -8597,6 +8751,9 @@ async function loadAndRenderLocalAsrStatus(
       kind: "engines",
       statuses: engines,
       installStates: localAsrInstallStates,
+      computeModeInfo,
+      computeModeSaving: localAsrComputeModeSaving,
+      computeModeError: localAsrComputeModeError,
     });
   } catch (e) {
     console.error("local_asr_get_status error:", e);

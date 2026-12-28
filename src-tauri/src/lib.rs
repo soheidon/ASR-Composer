@@ -84,6 +84,10 @@ fn default_multi_asr_anchor_index() -> u8 {
     1
 }
 
+fn default_local_asr_compute_mode() -> String {
+    "auto".to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AppSettings {
     pub providers: HashMap<String, ProviderSettings>,
@@ -133,6 +137,8 @@ pub struct AppSettings {
     pub correction_dictionary_path: String,
     #[serde(default)]
     pub correction_background_path: String,
+    #[serde(default = "default_local_asr_compute_mode")]
+    pub local_asr_compute_mode: String, // "auto" | "cpu"
 }
 
 impl Default for AppSettings {
@@ -162,6 +168,7 @@ impl Default for AppSettings {
             multi_asr_anchor_index: default_multi_asr_anchor_index(),
             correction_dictionary_path: String::new(),
             correction_background_path: String::new(),
+            local_asr_compute_mode: default_local_asr_compute_mode(),
         }
     }
 }
@@ -1078,13 +1085,230 @@ fn qwen3_language_name(code: &str) -> Result<Option<&'static str>, String> {
     }
 }
 
-fn resolve_asr_image_name(engine: &str) -> Result<&'static str, String> {
-    match engine {
-        "reazonspeech" => Ok("asr-composer-reazonspeech:cu126"),
-        "kotoba-whisper" => Ok("asr-composer-kotoba-whisper:cu126"),
-        "qwen3-asr" => Ok("asr-composer-qwen3-asr:cu126"),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalAsrComputeVariant {
+    Cuda126,
+    Cpu,
+}
+
+impl LocalAsrComputeVariant {
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            LocalAsrComputeVariant::Cuda126 => "cu126",
+            LocalAsrComputeVariant::Cpu => "cpu",
+        }
+    }
+
+    pub(crate) fn base_image_name(self) -> &'static str {
+        match self {
+            LocalAsrComputeVariant::Cuda126 => "asr-composer-base:cu126",
+            LocalAsrComputeVariant::Cpu => "asr-composer-base:cpu",
+        }
+    }
+
+    pub(crate) fn base_dockerfile(self) -> &'static str {
+        match self {
+            LocalAsrComputeVariant::Cuda126 => "base/Dockerfile",
+            LocalAsrComputeVariant::Cpu => "base/Dockerfile.cpu",
+        }
+    }
+
+    pub(crate) fn engine_dockerfile(self, engine: &str) -> String {
+        match self {
+            LocalAsrComputeVariant::Cuda126 => format!("{engine}/Dockerfile"),
+            LocalAsrComputeVariant::Cpu => format!("{engine}/Dockerfile.cpu"),
+        }
+    }
+
+    pub(crate) fn use_gpu(self) -> bool {
+        matches!(self, LocalAsrComputeVariant::Cuda126)
+    }
+}
+
+pub(crate) fn is_force_cpu_enabled(val: Option<&str>) -> bool {
+    match val.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) => matches!(v.as_str(), "1" | "true" | "yes"),
+        None => false,
+    }
+}
+
+pub(crate) fn parse_nvidia_smi_gpu_available(success: bool, stdout: &str) -> bool {
+    if !success {
+        return false;
+    }
+    stdout.lines().any(|line| !line.trim().is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_nvidia_gpu_available() -> bool {
+    let mut cmd = new_hidden_std_command(std::path::Path::new("nvidia-smi"));
+    cmd.args(["--query-gpu=name", "--format=csv,noheader"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    match cmd.output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_nvidia_smi_gpu_available(output.status.success(), &stdout)
+        }
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAsrComputeModeInfo {
+    pub mode: String,             // "auto" | "cpu"
+    pub effective_variant: String, // "cu126" | "cpu"
+    pub gpu_detected: bool,
+    pub forced_by_env: bool,
+}
+
+pub(crate) fn normalize_local_asr_compute_mode(mode: &str) -> Result<&'static str, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto"),
+        "cpu" => Ok("cpu"),
+        other => Err(format!("未対応の実行モードです: {other}（auto または cpu を指定してください）")),
+    }
+}
+
+pub(crate) fn resolve_local_asr_compute_variant_for_mode(
+    force_cpu_env: Option<&str>,
+    configured_mode: &str,
+    gpu_detected: bool,
+) -> (LocalAsrComputeVariant, bool) {
+    if is_force_cpu_enabled(force_cpu_env) {
+        return (LocalAsrComputeVariant::Cpu, true);
+    }
+    if configured_mode.trim().eq_ignore_ascii_case("cpu") {
+        return (LocalAsrComputeVariant::Cpu, false);
+    }
+    if gpu_detected {
+        (LocalAsrComputeVariant::Cuda126, false)
+    } else {
+        (LocalAsrComputeVariant::Cpu, false)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn resolve_local_asr_compute_variant_for_settings(
+    settings: &AppSettings,
+) -> LocalAsrComputeVariant {
+    let force_cpu = std::env::var("ASR_COMPOSER_FORCE_CPU").ok();
+    let gpu_detected = if is_force_cpu_enabled(force_cpu.as_deref())
+        || settings.local_asr_compute_mode.trim().eq_ignore_ascii_case("cpu")
+    {
+        false
+    } else {
+        detect_nvidia_gpu_available()
+    };
+    resolve_local_asr_compute_variant_for_mode(
+        force_cpu.as_deref(),
+        &settings.local_asr_compute_mode,
+        gpu_detected,
+    )
+    .0
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn resolve_local_asr_compute_variant_for_app(
+    app: &tauri::AppHandle,
+) -> LocalAsrComputeVariant {
+    let settings = load_settings(app);
+    resolve_local_asr_compute_variant_for_settings(&settings)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn resolve_local_asr_compute_variant() -> LocalAsrComputeVariant {
+    let force_cpu = std::env::var("ASR_COMPOSER_FORCE_CPU").ok();
+    let gpu_detected = if is_force_cpu_enabled(force_cpu.as_deref()) {
+        false
+    } else {
+        detect_nvidia_gpu_available()
+    };
+    resolve_local_asr_compute_variant_for_mode(force_cpu.as_deref(), "auto", gpu_detected).0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_compute_mode_info(settings: &AppSettings) -> LocalAsrComputeModeInfo {
+    let mode = normalize_local_asr_compute_mode(&settings.local_asr_compute_mode)
+        .unwrap_or("auto")
+        .to_string();
+    let force_cpu = std::env::var("ASR_COMPOSER_FORCE_CPU").ok();
+    let gpu_detected = detect_nvidia_gpu_available();
+    let (variant, forced_by_env) = resolve_local_asr_compute_variant_for_mode(
+        force_cpu.as_deref(),
+        &mode,
+        gpu_detected,
+    );
+    LocalAsrComputeModeInfo {
+        mode,
+        effective_variant: variant.tag().to_string(),
+        gpu_detected,
+        forced_by_env,
+    }
+}
+
+#[tauri::command]
+async fn local_asr_get_compute_mode(
+    app: tauri::AppHandle,
+) -> Result<LocalAsrComputeModeInfo, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        return Err("macOS では Docker 実行モード切替は使用しません".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let settings = load_settings(&app);
+        Ok(build_compute_mode_info(&settings))
+    }
+}
+
+#[tauri::command]
+async fn local_asr_set_compute_mode(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<LocalAsrComputeModeInfo, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (&app, &mode);
+        return Err("macOS では Docker 実行モード切替は使用しません".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _guard = local_asr_operation_lock()
+            .try_lock()
+            .map_err(|_| "ローカルASR環境の処理が実行中のため、実行モードを変更できません".to_string())?;
+        let normalized = normalize_local_asr_compute_mode(&mode)?;
+        let mut settings = load_settings(&app);
+        settings.local_asr_compute_mode = normalized.to_string();
+        let path = settings_path(&app);
+        let json = serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("設定のシリアライズに失敗しました: {e}"))?;
+        fs::write(&path, json).map_err(|e| format!("設定の保存に失敗しました: {e}"))?;
+        Ok(build_compute_mode_info(&settings))
+    }
+}
+
+pub(crate) fn resolve_asr_image_name_for_variant(
+    engine: &str,
+    variant: LocalAsrComputeVariant,
+) -> Result<&'static str, String> {
+    match (engine, variant) {
+        ("reazonspeech", LocalAsrComputeVariant::Cuda126) => Ok("asr-composer-reazonspeech:cu126"),
+        ("kotoba-whisper", LocalAsrComputeVariant::Cuda126) => Ok("asr-composer-kotoba-whisper:cu126"),
+        ("qwen3-asr", LocalAsrComputeVariant::Cuda126) => Ok("asr-composer-qwen3-asr:cu126"),
+        ("reazonspeech", LocalAsrComputeVariant::Cpu) => Ok("asr-composer-reazonspeech:cpu"),
+        ("kotoba-whisper", LocalAsrComputeVariant::Cpu) => Ok("asr-composer-kotoba-whisper:cpu"),
+        ("qwen3-asr", LocalAsrComputeVariant::Cpu) => Ok("asr-composer-qwen3-asr:cpu"),
         _ => Err(format!("未対応のASRエンジン: {engine}")),
     }
+}
+
+#[allow(dead_code)]
+fn resolve_asr_image_name(engine: &str) -> Result<&'static str, String> {
+    resolve_asr_image_name_for_variant(engine, LocalAsrComputeVariant::Cuda126)
 }
 
 fn get_hf_token_value() -> Result<String, String> {
@@ -1728,6 +1952,44 @@ fn format_safe_docker_io_error(operation: &str, err: &std::io::Error) -> String 
 pub struct RealDockerCliRuntime {
     pub docker_path: PathBuf,
     pub docker_context: String,
+    pub use_gpu: bool,
+}
+
+pub(crate) fn build_docker_create_args(
+    docker_context: &str,
+    cname: &str,
+    image: &str,
+    mounts: &[String],
+    env_vars: &[(String, String)],
+    labels: &[(String, String)],
+    use_gpu: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if !docker_context.is_empty() {
+        args.push("--context".to_string());
+        args.push(docker_context.to_string());
+    }
+    args.push("create".to_string());
+    args.push("--name".to_string());
+    args.push(cname.to_string());
+    if use_gpu {
+        args.push("--gpus".to_string());
+        args.push("all".to_string());
+    }
+    for label in labels {
+        args.push("--label".to_string());
+        args.push(format!("{}={}", label.0, label.1));
+    }
+    for m in mounts {
+        args.push("-v".to_string());
+        args.push(m.clone());
+    }
+    for (k, v) in env_vars {
+        args.push("-e".to_string());
+        args.push(format!("{k}={v}"));
+    }
+    args.push(image.to_string());
+    args
 }
 
 impl DockerRuntime for RealDockerCliRuntime {
@@ -1741,22 +2003,16 @@ impl DockerRuntime for RealDockerCliRuntime {
     ) -> Result<String, DockerError> {
         let mut cmd = new_hidden_tokio_command(&self.docker_path);
         cmd.kill_on_drop(true);
-        if !self.docker_context.is_empty() {
-            cmd.arg("--context").arg(&self.docker_context);
-        }
-        cmd.arg("create");
-        cmd.arg("--name").arg(cname);
-        cmd.arg("--gpus").arg("all");
-        for label in labels {
-            cmd.arg("--label").arg(format!("{}={}", label.0, label.1));
-        }
-        for m in mounts {
-            cmd.arg("-v").arg(m);
-        }
-        for (k, v) in env_vars {
-            cmd.arg("-e").arg(format!("{k}={v}"));
-        }
-        cmd.arg(image);
+        let args = build_docker_create_args(
+            &self.docker_context,
+            cname,
+            image,
+            mounts,
+            env_vars,
+            labels,
+            self.use_gpu,
+        );
+        cmd.args(&args);
         let output = cmd.output().await.map_err(|e| DockerError::Io(e.to_string()))?;
         if output.status.success() {
             let cid = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2299,11 +2555,16 @@ pub(crate) fn validate_engine_status_for_transcribe(status: &LocalAsrEngineStatu
 
 /// 文字起こし開始前のエンジン状態確認（preflight guard）。
 /// 共通の Docker CLI・context 解決・状態判定ロジックを再利用し、解決済み `(docker_path, docker_context)` を返す。
-async fn validate_transcribe_engine_status(engine: &str) -> Result<(PathBuf, String), String> {
+#[cfg(not(target_os = "macos"))]
+async fn validate_transcribe_engine_status_with_variant(
+    engine: &str,
+    variant: LocalAsrComputeVariant,
+) -> Result<(PathBuf, String), String> {
     let docker_path_opt = find_docker_cli();
-    let statuses = resolve_local_asr_statuses_unified_with_cli_and_context(
+    let statuses = resolve_local_asr_statuses_unified_with_cli_context_and_variant(
         docker_path_opt.clone(),
         None,
+        variant,
     )
     .await;
     let status = statuses
@@ -2326,6 +2587,7 @@ pub(crate) struct PreparedJob {
     pub(crate) output_dir: PathBuf,
     pub(crate) output_stem: String,
     pub(crate) image_name: String,
+    pub(crate) use_gpu: bool,
     pub(crate) mounts: Vec<String>,
     pub(crate) full_env_vars: Vec<(String, String)>,
     pub(crate) labels: Vec<(String, String)>,
@@ -2398,6 +2660,11 @@ pub(crate) async fn prepare_job_with_base_dir_with_mode(
     }
 
     // 3. Engine status validation（解決済み CLI パスと context を引き継ぎ、暗黙フォールバックしない）
+    #[cfg(not(target_os = "macos"))]
+    let compute_variant = resolve_local_asr_compute_variant_for_settings(&settings);
+    #[cfg(target_os = "macos")]
+    let compute_variant = LocalAsrComputeVariant::Cuda126;
+
     let validated_docker = if validate_docker_engine {
         #[cfg(target_os = "macos")]
         {
@@ -2406,7 +2673,7 @@ pub(crate) async fn prepare_job_with_base_dir_with_mode(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Some(validate_transcribe_engine_status(target_engine).await?)
+            Some(validate_transcribe_engine_status_with_variant(target_engine, compute_variant).await?)
         }
     } else {
         None
@@ -2468,7 +2735,7 @@ pub(crate) async fn prepare_job_with_base_dir_with_mode(
             None
         };
 
-        let image_name = resolve_asr_image_name(target_engine)?;
+        let image_name = resolve_asr_image_name_for_variant(target_engine, compute_variant)?;
 
         if ctrl.is_cancel_requested().await {
             return Err("Transcription cancelled".to_string());
@@ -2509,6 +2776,7 @@ pub(crate) async fn prepare_job_with_base_dir_with_mode(
             output_dir,
             output_stem,
             image_name: image_name.to_string(),
+            use_gpu: compute_variant.use_gpu(),
             mounts,
             full_env_vars,
             labels,
@@ -2629,6 +2897,7 @@ async fn local_asr_transcribe(
     let runtime = RealDockerCliRuntime {
         docker_path: prepared.docker_path.clone(),
         docker_context: prepared.docker_context.clone(),
+        use_gpu: prepared.use_gpu,
     };
 
     let cname = container_name(&job_id);
@@ -2879,6 +3148,7 @@ pub async fn cancel_transcription_internal(job_id: &str) -> Result<String, Strin
         std::sync::Arc::new(RealDockerCliRuntime {
             docker_path,
             docker_context,
+            use_gpu: false,
         })
     };
 
@@ -5053,6 +5323,234 @@ pub struct DockerStatus {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_context: Option<String>,
+    #[serde(default)]
+    pub winget_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerDesktopInstallResult {
+    pub outcome: String, // "installed" | "reboot_required" | "already_installed" | "cancelled" | "elevation_required" | "winget_missing" | "failed"
+    pub message: String,
+    pub detected_after_install: bool,
+    pub status: DockerStatus,
+}
+
+#[allow(dead_code)]
+const DOCKER_DESKTOP_WINGET_PACKAGE_ID: &str = "Docker.DockerDesktop";
+
+#[allow(dead_code)]
+pub(crate) fn build_docker_desktop_winget_install_args(silent: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "install",
+        "--id",
+        DOCKER_DESKTOP_WINGET_PACKAGE_ID,
+        "--exact",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ];
+    if silent {
+        args.push("--silent");
+    }
+    args
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn classify_docker_winget_exit_code(exit_code: Option<i32>, timed_out: bool) -> &'static str {
+    use crate::cli_tools::{
+        HRESULT_ERROR_CANCELLED, HRESULT_E_ACCESSDENIED, MSI_EXIT_SUCCESS,
+        MSI_EXIT_SUCCESS_REBOOT_REQUIRED, MSI_EXIT_USER_CANCELLED, MSI_EXIT_USER_ELEVATION_REQUIRED,
+        WIN32_EXIT_CANCELLED, WIN32_EXIT_ELEVATION_REQUIRED, WINGET_EXIT_INSTALL_ALREADY_INSTALLED,
+        WINGET_EXIT_INSTALL_ELEVATION_REQUIRED, WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH,
+        WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL, WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH,
+        WINGET_EXIT_UPDATE_NOT_APPLICABLE,
+    };
+    if timed_out {
+        return "failed";
+    }
+    let Some(code) = exit_code else {
+        return "failed";
+    };
+    match code {
+        MSI_EXIT_SUCCESS => "installed",
+        MSI_EXIT_SUCCESS_REBOOT_REQUIRED
+        | WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL
+        | WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH
+        | WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH => "reboot_required",
+        WINGET_EXIT_INSTALL_ALREADY_INSTALLED | WINGET_EXIT_UPDATE_NOT_APPLICABLE => {
+            "already_installed"
+        }
+        MSI_EXIT_USER_CANCELLED | WIN32_EXIT_CANCELLED | HRESULT_ERROR_CANCELLED => "cancelled",
+        WIN32_EXIT_ELEVATION_REQUIRED
+        | MSI_EXIT_USER_ELEVATION_REQUIRED
+        | WINGET_EXIT_INSTALL_ELEVATION_REQUIRED
+        | HRESULT_E_ACCESSDENIED => "elevation_required",
+        _ => "failed",
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn docker_desktop_install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(target_os = "windows")]
+fn is_winget_available_on_host() -> bool {
+    ollama_runtime::windows::find_winget_exe().is_some()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_winget_available_on_host() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn docker_install_outcome_message(outcome: &str, detected_after_install: bool) -> String {
+    match outcome {
+        "installed" | "already_installed" => {
+            if detected_after_install {
+                if outcome == "already_installed" {
+                    "Docker Desktop は既にインストールされています。「Docker Desktopを起動」から起動してください。".to_string()
+                } else {
+                    "Docker Desktop のインストールが完了しました。「Docker Desktopを起動」から起動してください。".to_string()
+                }
+            } else {
+                "インストール処理は終了しましたが、まだ Docker Desktop を検出できません。PC の再起動または「状態を再確認」をお試しください。".to_string()
+            }
+        }
+        "reboot_required" => {
+            "Docker Desktop のインストールを完了するには、PC の再起動が必要です。再起動後に「状態を再確認」を押してください。".to_string()
+        }
+        "cancelled" => "インストールがキャンセルされました。".to_string(),
+        "elevation_required" => {
+            "Docker Desktop のインストールには管理者権限（UAC）の許可が必要です。許可して再度お試しいただくか、公式ページからインストールしてください。".to_string()
+        }
+        "winget_missing" => {
+            "WinGet（アプリ インストーラー）が見つかりません。Microsoft Store から導入するか、公式ページから手動でインストールしてください。".to_string()
+        }
+        _ => "Docker Desktop の自動インストールに失敗しました。公式ページから手動でインストールしてください。".to_string(),
+    }
+}
+
+#[tauri::command]
+async fn docker_install_desktop() -> Result<DockerDesktopInstallResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return Err("macOS では Docker Desktop のインストールは不要です".to_string());
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let status = docker_check_status().await;
+        return Ok(DockerDesktopInstallResult {
+            outcome: "failed".to_string(),
+            message: "このOSでは WinGet による Docker Desktop の自動インストールは利用できません。".to_string(),
+            detected_after_install: status.desktop_found || status.cli_found,
+            status,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _guard = docker_desktop_install_lock()
+            .try_lock()
+            .map_err(|_| "Docker Desktop のインストールがすでに実行中です".to_string())?;
+
+        let Some(winget_exe) = ollama_runtime::windows::find_winget_exe() else {
+            let status = docker_check_status().await;
+            return Ok(DockerDesktopInstallResult {
+                outcome: "winget_missing".to_string(),
+                message: docker_install_outcome_message("winget_missing", status.desktop_found || status.cli_found),
+                detected_after_install: status.desktop_found || status.cli_found,
+                status,
+            });
+        };
+
+        let args = build_docker_desktop_winget_install_args(true);
+        let mut cmd = new_hidden_tokio_command(&winget_exe);
+        cmd.args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+        async fn drain_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+            mut reader: R,
+            max_bytes: usize,
+        ) -> Vec<u8> {
+            use tokio::io::AsyncReadExt;
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if captured.len() < max_bytes {
+                    let remaining = max_bytes - captured.len();
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+            captured
+        }
+
+        let (exit_code, timed_out) = match cmd.spawn() {
+            Ok(mut child) => {
+                let stdout_task = child
+                    .stdout
+                    .take()
+                    .map(|r| tokio::spawn(drain_pipe_bounded(r, MAX_CAPTURE_BYTES)));
+                let stderr_task = child
+                    .stderr
+                    .take()
+                    .map(|r| tokio::spawn(drain_pipe_bounded(r, MAX_CAPTURE_BYTES)));
+
+                match tokio::time::timeout(std::time::Duration::from_secs(600), child.wait()).await {
+                    Ok(Ok(status)) => {
+                        if let Some(t) = stdout_task {
+                            let _ = t.await;
+                        }
+                        if let Some(t) = stderr_task {
+                            let _ = t.await;
+                        }
+                        (status.code(), false)
+                    }
+                    Ok(Err(_)) => {
+                        let _ = child.kill().await;
+                        if let Some(t) = stdout_task {
+                            let _ = t.await;
+                        }
+                        if let Some(t) = stderr_task {
+                            let _ = t.await;
+                        }
+                        (None, false)
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        if let Some(t) = stdout_task {
+                            t.abort();
+                        }
+                        if let Some(t) = stderr_task {
+                            t.abort();
+                        }
+                        (None, true)
+                    }
+                }
+            }
+            Err(_) => (None, false),
+        };
+
+        let outcome = classify_docker_winget_exit_code(exit_code, timed_out);
+        let status = docker_check_status().await;
+        let detected_after_install = status.desktop_found || status.cli_found;
+        let message = docker_install_outcome_message(outcome, detected_after_install);
+
+        Ok(DockerDesktopInstallResult {
+            outcome: outcome.to_string(),
+            message,
+            detected_after_install,
+            status,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5404,6 +5902,7 @@ async fn docker_check_status() -> DockerStatus {
                 Some("Docker Desktopが見つかりません。インストールしてください。".to_string())
             },
             docker_context: None,
+            winget_available: is_winget_available_on_host(),
         };
     }
 
@@ -5430,6 +5929,7 @@ async fn docker_check_status() -> DockerStatus {
                 error_kind: Some("context_error".to_string()),
                 error_message: Some(msg),
                 docker_context: None,
+                winget_available: is_winget_available_on_host(),
             };
         }
     };
@@ -5455,6 +5955,7 @@ async fn docker_check_status() -> DockerStatus {
         error_kind,
         error_message,
         docker_context: Some(docker_context),
+        winget_available: is_winget_available_on_host(),
     }
     }
 }
@@ -5771,27 +6272,34 @@ struct LocalAsrEngineDef {
     expected_environment_version: &'static str,
 }
 
-fn local_asr_engine_defs() -> Vec<LocalAsrEngineDef> {
+fn local_asr_engine_defs_for_variant(variant: LocalAsrComputeVariant) -> Vec<LocalAsrEngineDef> {
     vec![
         LocalAsrEngineDef {
             engine: "reazonspeech",
             display_name: "ReazonSpeech",
-            image_name: "asr-composer-reazonspeech:cu126",
+            image_name: resolve_asr_image_name_for_variant("reazonspeech", variant)
+                .expect("valid engine"),
             expected_environment_version: "2.1.0",
         },
         LocalAsrEngineDef {
             engine: "kotoba-whisper",
             display_name: "Kotoba Whisper v2.2",
-            image_name: "asr-composer-kotoba-whisper:cu126",
+            image_name: resolve_asr_image_name_for_variant("kotoba-whisper", variant)
+                .expect("valid engine"),
             expected_environment_version: "1.1.0",
         },
         LocalAsrEngineDef {
             engine: "qwen3-asr",
             display_name: "Qwen3 ASR",
-            image_name: "asr-composer-qwen3-asr:cu126",
+            image_name: resolve_asr_image_name_for_variant("qwen3-asr", variant)
+                .expect("valid engine"),
             expected_environment_version: "1.1.0",
         },
     ]
+}
+
+fn local_asr_engine_defs() -> Vec<LocalAsrEngineDef> {
+    local_asr_engine_defs_for_variant(LocalAsrComputeVariant::Cuda126)
 }
 
 #[derive(Debug, Deserialize)]
@@ -6123,9 +6631,8 @@ fn build_error_statuses(
         .collect()
 }
 
-fn unavailable_local_asr_statuses() -> Vec<LocalAsrEngineStatus> {
-    local_asr_engine_defs()
-        .iter()
+fn unavailable_local_asr_statuses_for_defs(defs: &[LocalAsrEngineDef]) -> Vec<LocalAsrEngineStatus> {
+    defs.iter()
         .map(|d| evaluate_engine_image_status_with_context(
             DockerImageInspectResult::NotFound,
             d,
@@ -6134,6 +6641,12 @@ fn unavailable_local_asr_statuses() -> Vec<LocalAsrEngineStatus> {
             None,
         ))
         .collect()
+}
+
+#[allow(dead_code)]
+fn unavailable_local_asr_statuses() -> Vec<LocalAsrEngineStatus> {
+    let defs = local_asr_engine_defs();
+    unavailable_local_asr_statuses_for_defs(&defs)
 }
 
 /// 現在のDocker contextを取得する。
@@ -6401,10 +6914,28 @@ async fn resolve_local_asr_statuses_unified_with_cli_and_context(
     docker_path_opt: Option<PathBuf>,
     preferred_context: Option<String>,
 ) -> Vec<LocalAsrEngineStatus> {
-    let defs = local_asr_engine_defs();
+    #[cfg(not(target_os = "macos"))]
+    let variant = resolve_local_asr_compute_variant();
+    #[cfg(target_os = "macos")]
+    let variant = LocalAsrComputeVariant::Cuda126;
+
+    resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+        docker_path_opt,
+        preferred_context,
+        variant,
+    )
+    .await
+}
+
+async fn resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+    docker_path_opt: Option<PathBuf>,
+    preferred_context: Option<String>,
+    variant: LocalAsrComputeVariant,
+) -> Vec<LocalAsrEngineStatus> {
+    let defs = local_asr_engine_defs_for_variant(variant);
     let docker_path = match docker_path_opt {
         Some(p) => p,
-        None => return unavailable_local_asr_statuses(),
+        None => return unavailable_local_asr_statuses_for_defs(&defs),
     };
 
     // 1. 呼び出し元が解決済みのDocker contextを渡した場合はそれを固定使用し、空値時はフォールバックせず失敗する
@@ -6465,10 +6996,10 @@ async fn resolve_local_asr_statuses_unified_with_cli_and_context(
     };
 
     let mut results = Vec::with_capacity(defs.len());
+    let tag = variant.tag();
     for def in defs {
         let repo = format!("asr-composer-{}", def.engine);
-        let tag = "cu126".to_string();
-        let matched = images.iter().find(|(r, t, _)| r == &repo && t == &tag);
+        let matched = images.iter().find(|(r, t, _)| r == &repo && t == tag);
 
         match matched {
             Some((_, _, image_id)) => {
@@ -6512,8 +7043,13 @@ async fn local_asr_get_status(app: tauri::AppHandle) -> Vec<LocalAsrEngineStatus
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = &app;
-        resolve_local_asr_statuses_unified_with_context(None).await
+        let variant = resolve_local_asr_compute_variant_for_app(&app);
+        resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+            find_docker_cli(),
+            None,
+            variant,
+        )
+        .await
     }
 }
 
@@ -6531,8 +7067,13 @@ async fn local_asr_get_status_fast(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = &app;
-        resolve_local_asr_statuses_unified_with_context(docker_context).await
+        let variant = resolve_local_asr_compute_variant_for_app(&app);
+        resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+            find_docker_cli(),
+            docker_context,
+            variant,
+        )
+        .await
     }
 }
 
@@ -6547,8 +7088,17 @@ async fn local_asr_get_engine_status(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = &app;
-        resolve_single_local_asr_status_unified(&engine).await
+        let variant = resolve_local_asr_compute_variant_for_app(&app);
+        let statuses = resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+            find_docker_cli(),
+            None,
+            variant,
+        )
+        .await;
+        statuses
+            .into_iter()
+            .find(|s| s.engine == engine)
+            .ok_or_else(|| format!("不明なローカルASRエンジンです: {engine}"))
     }
 }
 
@@ -6708,8 +7258,9 @@ async fn local_asr_install(
         .try_lock()
         .map_err(|_| "ローカルASR環境の処理がすでに実行中です".to_string())?;
 
-    // engine検証
-    let def = local_asr_engine_defs()
+    // engine検証（解決済みvariantで一貫管理）
+    let compute_variant = resolve_local_asr_compute_variant_for_app(&app);
+    let def = local_asr_engine_defs_for_variant(compute_variant)
         .into_iter()
         .find(|d| d.engine == engine)
         .ok_or_else(|| format!("未対応のエンジンです: {}", engine))?;
@@ -6760,8 +7311,8 @@ async fn local_asr_install(
     run_docker_build(
         &docker_path,
         &docker_context,
-        "asr-composer-base:cu126",
-        "base/Dockerfile",
+        compute_variant.base_image_name(),
+        compute_variant.base_dockerfile(),
         &local_asr_root,
         &app,
         &engine,
@@ -6772,11 +7323,12 @@ async fn local_asr_install(
     .map_err(|detail| format!("ベース環境の構築に失敗しました\n{detail}"))?;
 
     // engine build
+    let engine_dockerfile = compute_variant.engine_dockerfile(&engine);
     run_docker_build(
         &docker_path,
         &docker_context,
         &def.image_name,
-        &format!("{}/Dockerfile", engine),
+        &engine_dockerfile,
         &local_asr_root,
         &app,
         &engine,
@@ -6853,8 +7405,9 @@ async fn local_asr_uninstall(
         .try_lock()
         .map_err(|_| "ローカルASR環境の処理がすでに実行中です".to_string())?;
 
-    // engine検証
-    let def = local_asr_engine_defs()
+    // engine検証（解決済みvariantで一貫管理）
+    let compute_variant = resolve_local_asr_compute_variant_for_app(&app);
+    let def = local_asr_engine_defs_for_variant(compute_variant)
         .into_iter()
         .find(|d| d.engine == engine)
         .ok_or_else(|| format!("未対応のエンジンです: {}", engine))?;
@@ -6950,7 +7503,135 @@ async fn local_asr_uninstall(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_API_KEY_KEYCHAIN_SERVICE: &str = "com.asrcomposer.app.api-keys";
+
+#[cfg(target_os = "macos")]
+fn escape_macos_security_token(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\\' || ch == '"' {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn build_macos_keychain_add_stdin(
+    service: &str,
+    account: &str,
+    value: &str,
+) -> Result<String, String> {
+    if service.trim().is_empty() || account.trim().is_empty() {
+        return Err("Keychain service and account name cannot be empty.".to_string());
+    }
+    if value.is_empty() {
+        return Err("API key cannot be empty.".to_string());
+    }
+    if value.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+        || account.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+        || service.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+    {
+        return Err("Keychain fields cannot contain newline or NUL characters.".to_string());
+    }
+    Ok(format!(
+        "add-generic-password -U -s \"{}\" -a \"{}\" -w \"{}\"\n",
+        escape_macos_security_token(service),
+        escape_macos_security_token(account),
+        escape_macos_security_token(value),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn persist_macos_keychain_env_var_in_service(
+    service: &str,
+    var_name: &str,
+    value: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let stdin_script = build_macos_keychain_add_stdin(service, var_name, value)?;
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to invoke macOS Keychain tool: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_script.as_bytes())
+            .map_err(|e| format!("Failed to send API key to macOS Keychain tool: {e}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for macOS Keychain tool: {e}"))?;
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        return Err(format!(
+            "Failed to save API key to macOS Keychain (exit code {code})."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn persist_macos_keychain_env_var(var_name: &str, value: &str) -> Result<(), String> {
+    persist_macos_keychain_env_var_in_service(MACOS_API_KEY_KEYCHAIN_SERVICE, var_name, value)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_keychain_env_var_in_service(
+    service: &str,
+    var_name: &str,
+) -> Option<String> {
+    let trimmed_name = var_name.trim();
+    if service.trim().is_empty() || trimmed_name.is_empty() {
+        return None;
+    }
+    let output = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            service,
+            "-a",
+            trimmed_name,
+            "-w",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_keychain_env_var(var_name: &str) -> Option<String> {
+    read_macos_keychain_env_var_in_service(MACOS_API_KEY_KEYCHAIN_SERVICE, var_name)
+}
+
 pub fn run() {
+    #[cfg(not(windows))]
+    cli_tools::ensure_unix_process_path();
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -7055,6 +7736,7 @@ pub fn run() {
             xiaomi_mimo_asr_run_builtin_test,
             docker_check_status,
             docker_start_desktop,
+            docker_install_desktop,
             macos_install_runtime_deps,
             macos_get_runtime_tools_status,
             macos_check_runtime_tool_update,
@@ -7066,6 +7748,8 @@ pub fn run() {
             local_asr_get_status,
             local_asr_get_status_fast,
             local_asr_get_engine_status,
+            local_asr_get_compute_mode,
+            local_asr_set_compute_mode,
             local_asr_install,
             local_asr_uninstall,
             local_asr_transcribe,
@@ -9720,6 +10404,7 @@ mod tests {
             error_kind: None,
             error_message: None,
             docker_context: Some("desktop-linux".to_string()),
+            winget_available: true,
         };
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.contains("cliFound"));
@@ -9746,10 +10431,74 @@ mod tests {
             error_kind: Some("cli_not_found".to_string()),
             error_message: Some("not found".to_string()),
             docker_context: None,
+            winget_available: false,
         };
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.contains("errorKind"));
         assert!(json.contains("errorMessage"));
+    }
+
+    #[test]
+    fn docker_status_winget_available_defaults_false_for_legacy_json() {
+        let legacy = r#"{"cliFound":false,"cliVersion":null,"daemonRunning":false,"serverVersion":null,"desktopFound":false,"cliPath":null,"desktopPath":null,"errorKind":"cli_not_found","errorMessage":"missing"}"#;
+        let parsed: DockerStatus = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.winget_available);
+    }
+
+    #[test]
+    fn test_build_docker_desktop_winget_install_args() {
+        let silent = build_docker_desktop_winget_install_args(true);
+        assert_eq!(
+            silent,
+            vec![
+                "install",
+                "--id",
+                "Docker.DockerDesktop",
+                "--exact",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--silent",
+            ]
+        );
+        let interactive = build_docker_desktop_winget_install_args(false);
+        assert!(!interactive.contains(&"--silent"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_classify_docker_winget_exit_code_matrix() {
+        use crate::cli_tools::{
+            HRESULT_ERROR_CANCELLED, HRESULT_E_ACCESSDENIED, MSI_EXIT_SUCCESS,
+            MSI_EXIT_SUCCESS_REBOOT_REQUIRED, MSI_EXIT_USER_CANCELLED,
+            MSI_EXIT_USER_ELEVATION_REQUIRED, WIN32_EXIT_CANCELLED, WIN32_EXIT_ELEVATION_REQUIRED,
+            WINGET_EXIT_INSTALL_ALREADY_INSTALLED, WINGET_EXIT_INSTALL_ELEVATION_REQUIRED,
+            WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH, WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL,
+            WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH, WINGET_EXIT_UPDATE_NOT_APPLICABLE,
+        };
+        assert_eq!(classify_docker_winget_exit_code(Some(MSI_EXIT_SUCCESS), false), "installed");
+        assert_eq!(classify_docker_winget_exit_code(Some(MSI_EXIT_SUCCESS_REBOOT_REQUIRED), false), "reboot_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL), false), "reboot_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH), false), "reboot_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH), false), "reboot_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(WINGET_EXIT_INSTALL_ALREADY_INSTALLED), false), "already_installed");
+        assert_eq!(classify_docker_winget_exit_code(Some(WINGET_EXIT_UPDATE_NOT_APPLICABLE), false), "already_installed");
+        assert_eq!(classify_docker_winget_exit_code(Some(MSI_EXIT_USER_CANCELLED), false), "cancelled");
+        assert_eq!(classify_docker_winget_exit_code(Some(WIN32_EXIT_CANCELLED), false), "cancelled");
+        assert_eq!(classify_docker_winget_exit_code(Some(HRESULT_ERROR_CANCELLED), false), "cancelled");
+        assert_eq!(classify_docker_winget_exit_code(Some(WIN32_EXIT_ELEVATION_REQUIRED), false), "elevation_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(MSI_EXIT_USER_ELEVATION_REQUIRED), false), "elevation_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(WINGET_EXIT_INSTALL_ELEVATION_REQUIRED), false), "elevation_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(HRESULT_E_ACCESSDENIED), false), "elevation_required");
+        assert_eq!(classify_docker_winget_exit_code(Some(999), false), "failed");
+        assert_eq!(classify_docker_winget_exit_code(None, false), "failed");
+        assert_eq!(classify_docker_winget_exit_code(Some(0), true), "failed");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_docker_install_outcome_message_undetected() {
+        let msg = docker_install_outcome_message("installed", false);
+        assert!(msg.contains("検出できません"));
     }
 
     // ---- DockerStartResult serialization ----
@@ -11129,6 +11878,175 @@ mod tests {
         assert_eq!(resolve_asr_image_name("kotoba-whisper").unwrap(), "asr-composer-kotoba-whisper:cu126");
         assert_eq!(resolve_asr_image_name("qwen3-asr").unwrap(), "asr-composer-qwen3-asr:cu126");
         assert!(resolve_asr_image_name("unknown").is_err());
+    }
+
+    #[test]
+    fn test_resolve_asr_image_name_for_variant() {
+        assert_eq!(
+            resolve_asr_image_name_for_variant("reazonspeech", LocalAsrComputeVariant::Cuda126).unwrap(),
+            "asr-composer-reazonspeech:cu126"
+        );
+        assert_eq!(
+            resolve_asr_image_name_for_variant("kotoba-whisper", LocalAsrComputeVariant::Cuda126).unwrap(),
+            "asr-composer-kotoba-whisper:cu126"
+        );
+        assert_eq!(
+            resolve_asr_image_name_for_variant("qwen3-asr", LocalAsrComputeVariant::Cuda126).unwrap(),
+            "asr-composer-qwen3-asr:cu126"
+        );
+        assert_eq!(
+            resolve_asr_image_name_for_variant("reazonspeech", LocalAsrComputeVariant::Cpu).unwrap(),
+            "asr-composer-reazonspeech:cpu"
+        );
+        assert_eq!(
+            resolve_asr_image_name_for_variant("kotoba-whisper", LocalAsrComputeVariant::Cpu).unwrap(),
+            "asr-composer-kotoba-whisper:cpu"
+        );
+        assert_eq!(
+            resolve_asr_image_name_for_variant("qwen3-asr", LocalAsrComputeVariant::Cpu).unwrap(),
+            "asr-composer-qwen3-asr:cpu"
+        );
+        assert!(resolve_asr_image_name_for_variant("unknown", LocalAsrComputeVariant::Cpu).is_err());
+    }
+
+    #[test]
+    fn test_is_force_cpu_enabled() {
+        assert!(is_force_cpu_enabled(Some("1")));
+        assert!(is_force_cpu_enabled(Some("true")));
+        assert!(is_force_cpu_enabled(Some("TRUE")));
+        assert!(is_force_cpu_enabled(Some(" Yes ")));
+        assert!(!is_force_cpu_enabled(Some("0")));
+        assert!(!is_force_cpu_enabled(Some("false")));
+        assert!(!is_force_cpu_enabled(Some("")));
+        assert!(!is_force_cpu_enabled(None));
+    }
+
+    #[test]
+    fn test_parse_nvidia_smi_gpu_available() {
+        assert!(parse_nvidia_smi_gpu_available(true, "NVIDIA GeForce RTX 4090\n"));
+        assert!(!parse_nvidia_smi_gpu_available(true, "   \n\n"));
+        assert!(!parse_nvidia_smi_gpu_available(false, "NVIDIA GeForce RTX 4090\n"));
+    }
+
+    #[test]
+    fn test_resolve_local_asr_compute_variant_for_mode_matrix() {
+        // 1. env override beats everything
+        assert_eq!(
+            resolve_local_asr_compute_variant_for_mode(Some("1"), "auto", true),
+            (LocalAsrComputeVariant::Cpu, true)
+        );
+        // 2. manual "cpu" beats detected GPU
+        assert_eq!(
+            resolve_local_asr_compute_variant_for_mode(None, "cpu", true),
+            (LocalAsrComputeVariant::Cpu, false)
+        );
+        // 3. auto + GPU -> Cuda126
+        assert_eq!(
+            resolve_local_asr_compute_variant_for_mode(None, "auto", true),
+            (LocalAsrComputeVariant::Cuda126, false)
+        );
+        // 4. auto + no GPU -> Cpu
+        assert_eq!(
+            resolve_local_asr_compute_variant_for_mode(None, "auto", false),
+            (LocalAsrComputeVariant::Cpu, false)
+        );
+        // invalid mode rejected
+        assert_eq!(normalize_local_asr_compute_mode("auto").unwrap(), "auto");
+        assert_eq!(normalize_local_asr_compute_mode("CPU").unwrap(), "cpu");
+        assert!(normalize_local_asr_compute_mode("metal").is_err());
+    }
+
+    #[test]
+    fn test_app_settings_local_asr_compute_mode_default_compat() {
+        let legacy_json = r#"{"providers":{}}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.local_asr_compute_mode, "auto");
+    }
+
+    #[test]
+    fn test_local_asr_engine_defs_for_variant() {
+        let cuda_defs = local_asr_engine_defs_for_variant(LocalAsrComputeVariant::Cuda126);
+        assert_eq!(cuda_defs.len(), 3);
+        assert!(cuda_defs.iter().all(|d| d.image_name.ends_with(":cu126")));
+        assert_eq!(LocalAsrComputeVariant::Cuda126.base_image_name(), "asr-composer-base:cu126");
+        assert_eq!(LocalAsrComputeVariant::Cuda126.base_dockerfile(), "base/Dockerfile");
+        assert_eq!(LocalAsrComputeVariant::Cuda126.engine_dockerfile("qwen3-asr"), "qwen3-asr/Dockerfile");
+        assert!(LocalAsrComputeVariant::Cuda126.use_gpu());
+
+        let cpu_defs = local_asr_engine_defs_for_variant(LocalAsrComputeVariant::Cpu);
+        assert_eq!(cpu_defs.len(), 3);
+        assert!(cpu_defs.iter().all(|d| d.image_name.ends_with(":cpu")));
+        assert_eq!(LocalAsrComputeVariant::Cpu.base_image_name(), "asr-composer-base:cpu");
+        assert_eq!(LocalAsrComputeVariant::Cpu.base_dockerfile(), "base/Dockerfile.cpu");
+        assert_eq!(LocalAsrComputeVariant::Cpu.engine_dockerfile("qwen3-asr"), "qwen3-asr/Dockerfile.cpu");
+        assert!(!LocalAsrComputeVariant::Cpu.use_gpu());
+    }
+
+    #[test]
+    fn test_build_docker_create_args_gpu_vs_cpu() {
+        let mounts = vec!["/a:/b:ro".to_string()];
+        let env_vars = vec![("K".to_string(), "V".to_string())];
+        let labels = vec![("L".to_string(), "1".to_string())];
+
+        let gpu_args = build_docker_create_args(
+            "desktop-linux",
+            "asr-job-1",
+            "asr-composer-reazonspeech:cu126",
+            &mounts,
+            &env_vars,
+            &labels,
+            true,
+        );
+        assert!(gpu_args.windows(2).any(|w| w == ["--gpus", "all"]));
+        assert_eq!(gpu_args.last().map(String::as_str), Some("asr-composer-reazonspeech:cu126"));
+
+        let cpu_args = build_docker_create_args(
+            "desktop-linux",
+            "asr-job-1",
+            "asr-composer-reazonspeech:cpu",
+            &mounts,
+            &env_vars,
+            &labels,
+            false,
+        );
+        assert!(!cpu_args.iter().any(|a| a == "--gpus"));
+        assert_eq!(cpu_args.last().map(String::as_str), Some("asr-composer-reazonspeech:cpu"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_local_asr_statuses_cli_missing_respects_variant() {
+        let cpu_statuses = resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+            None,
+            None,
+            LocalAsrComputeVariant::Cpu,
+        )
+        .await;
+        assert_eq!(cpu_statuses.len(), 3);
+        assert!(cpu_statuses.iter().all(|s| s.image_name.ends_with(":cpu")));
+        assert!(cpu_statuses.iter().all(|s| s.state == "cli_missing"));
+
+        let cuda_statuses = resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+            None,
+            None,
+            LocalAsrComputeVariant::Cuda126,
+        )
+        .await;
+        assert_eq!(cuda_statuses.len(), 3);
+        assert!(cuda_statuses.iter().all(|s| s.image_name.ends_with(":cu126")));
+        assert!(cuda_statuses.iter().all(|s| s.state == "cli_missing"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_local_asr_statuses_invalid_empty_context_respects_variant() {
+        let cpu_statuses = resolve_local_asr_statuses_unified_with_cli_context_and_variant(
+            Some(PathBuf::from("docker")),
+            Some("   ".to_string()),
+            LocalAsrComputeVariant::Cpu,
+        )
+        .await;
+        assert_eq!(cpu_statuses.len(), 3);
+        assert!(cpu_statuses.iter().all(|s| s.image_name.ends_with(":cpu")));
+        assert!(cpu_statuses.iter().all(|s| s.state == "context_error"));
     }
 
     #[test]

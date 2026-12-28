@@ -9,10 +9,12 @@ import {
   resolveLocalAsrState,
   getLocalAsrOptionPresentation,
   renderLocalAsrSection,
+  renderLocalAsrComputeModeBanner,
+  getLocalAsrEngineVariant,
   getLocalAsrProgressDisplay,
   getLocalAsrDisplayName,
 } from "./docker";
-import type { DockerStatus, LocalAsrEngineStatus, LocalAsrInstallState } from "./docker";
+import type { DockerStatus, LocalAsrEngineStatus, LocalAsrInstallState, LocalAsrComputeModeInfo } from "./docker";
 
 // ---- getDockerUiState ----
 
@@ -844,6 +846,134 @@ describe("resolveLocalAsrState & getLocalAsrOptionPresentation", () => {
     });
     expect(html).toContain("docker image ls failed");
     expect(html).toContain("desktop-linux");
+  });
+});
+
+describe("Local ASR compute mode UI", () => {
+  const baseEngine: LocalAsrEngineStatus = {
+    engine: "reazonspeech",
+    displayName: "ReazonSpeech",
+    installed: false,
+    needsUpdate: false,
+    imageName: "asr-composer-reazonspeech:cpu",
+    imageId: null,
+    environmentVersion: null,
+    modelName: null,
+    dockerAvailable: true,
+    dockerRunning: true,
+    errorKind: null,
+    errorMessage: null,
+  };
+
+  it("detects cpu / cu126 / macos-native variants from imageName and dockerContext", () => {
+    expect(getLocalAsrEngineVariant(baseEngine)).toBe("cpu");
+    expect(getLocalAsrEngineVariant({ ...baseEngine, imageName: "asr-composer-reazonspeech:cu126" })).toBe("cu126");
+    expect(getLocalAsrEngineVariant({ ...baseEngine, dockerContext: "macos-native", imageName: "macos-native:reazonspeech" })).toBeNull();
+  });
+
+  it("renders CPU and GPU labels/badges on engine cards while keeping macOS unchanged", () => {
+    const cpuHtml = renderLocalAsrSection({ kind: "engines", statuses: [baseEngine] });
+    expect(cpuHtml).toContain("CPU版をインストール");
+    expect(cpuHtml).toContain("local-asr-variant-badge-cpu");
+    expect(cpuHtml).toContain("CPU 版で動作します");
+
+    const gpuHtml = renderLocalAsrSection({
+      kind: "engines",
+      statuses: [{ ...baseEngine, imageName: "asr-composer-reazonspeech:cu126" }],
+    });
+    expect(gpuHtml).toContain("GPU版をインストール");
+    expect(gpuHtml).toContain("local-asr-variant-badge-gpu");
+
+    const macHtml = renderLocalAsrSection({
+      kind: "engines",
+      statuses: [{ ...baseEngine, dockerContext: "macos-native", imageName: "macos-native:reazonspeech" }],
+    });
+    expect(macHtml).not.toContain("CPU版をインストール");
+    expect(macHtml).not.toContain("GPU版をインストール");
+    expect(macHtml).toContain("インストール");
+  });
+
+  it("renders compute mode banner and hides it for macos-native", () => {
+    const cpuManual: LocalAsrComputeModeInfo = {
+      mode: "cpu",
+      effectiveVariant: "cpu",
+      gpuDetected: true,
+      forcedByEnv: false,
+    };
+    const bannerHtml = renderLocalAsrComputeModeBanner(cpuManual);
+    expect(bannerHtml).toContain("実行モード: CPU");
+    expect(bannerHtml).toContain("手動設定により CPU 版イメージを使用します");
+    expect(bannerHtml).toContain('value="cpu" selected');
+
+    const envForced: LocalAsrComputeModeInfo = {
+      mode: "auto",
+      effectiveVariant: "cpu",
+      gpuDetected: true,
+      forcedByEnv: true,
+    };
+    const forcedHtml = renderLocalAsrComputeModeBanner(envForced);
+    expect(forcedHtml).toContain("ASR_COMPOSER_FORCE_CPU");
+    expect(forcedHtml).toContain("disabled");
+
+    const macSection = renderLocalAsrSection({
+      kind: "engines",
+      statuses: [{ ...baseEngine, dockerContext: "macos-native", imageName: "macos-native:reazonspeech" }],
+      computeModeInfo: cpuManual,
+    });
+    expect(macSection).not.toContain("data-local-asr-compute-banner");
+  });
+});
+
+describe("Docker Desktop WinGet install & Homebrew guide UI", () => {
+  const notInstalledBase: DockerStatus = {
+    cliFound: false,
+    cliVersion: null,
+    daemonRunning: false,
+    serverVersion: null,
+    desktopFound: false,
+    cliPath: null,
+    desktopPath: null,
+    errorKind: "cli_not_found",
+    errorMessage: null,
+    wingetAvailable: true,
+  };
+
+  it("shows enabled install button when winget is available and disabled + guide when unavailable", () => {
+    const withWinget = renderDockerStatusContent(notInstalledBase);
+    expect(withWinget).toContain("data-docker-install-desktop");
+    expect(withWinget).toContain("Docker Desktopをインストール");
+    expect(withWinget).not.toContain("data-winget-missing-guide");
+    expect(withWinget).not.toMatch(/data-docker-install-desktop\s+disabled/);
+
+    const withoutWinget = renderDockerStatusContent({ ...notInstalledBase, wingetAvailable: false });
+    expect(withoutWinget).toMatch(/data-docker-install-desktop\s+disabled/);
+    expect(withoutWinget).toContain("data-winget-missing-guide");
+    expect(withoutWinget).toContain("Docker Desktop公式ページを開く");
+  });
+
+  it("shows installing state and outcome banners, and hides install button when stopped", () => {
+    const installingHtml = renderDockerStatusContent(notInstalledBase, { installing: true });
+    expect(installingHtml).toContain("インストール中");
+    expect(installingHtml).toMatch(/data-docker-install-desktop\s+disabled/);
+
+    const rebootHtml = renderDockerStatusContent(notInstalledBase, {
+      lastInstallResult: {
+        outcome: "reboot_required",
+        message: "PC の再起動が必要です",
+        detectedAfterInstall: true,
+        status: notInstalledBase,
+      },
+    });
+    expect(rebootHtml).toContain('data-docker-install-result="reboot_required"');
+    expect(rebootHtml).toContain("PC の再起動が必要です");
+
+    const stoppedHtml = renderDockerStatusContent({
+      ...notInstalledBase,
+      cliFound: true,
+      desktopFound: true,
+      daemonRunning: false,
+    });
+    expect(stoppedHtml).not.toContain("data-docker-install-desktop");
   });
 });
 

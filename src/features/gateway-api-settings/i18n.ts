@@ -8,7 +8,6 @@ export const REQUIRED_GATEWAY_API_KEYS_I18N = [
   "apiKeyPanel.glmKeyPlaceholder",
   "apiKeyPanel.glmModelUnavailableOnContract",
   "apiKeyPanel.header",
-  "apiKeyPanel.kimiCodeNote",
   "apiKeyPanel.normalMode",
   "apiKeyPanel.notSet",
   "apiKeyPanel.reasoningEffort",
@@ -24,7 +23,6 @@ export const REQUIRED_GATEWAY_API_KEYS_I18N = [
   "apiKeyPanel.thinkingMode",
   "apiKeyPanel.thinkingModeOn",
   "apiKeyPanel.thinkingOnly",
-  "modelPricing.notes.kimiCodeSubscription",
   "openRouterModels.reasoningExtraHigh",
 ] as const;
 
@@ -40,7 +38,6 @@ const JA_DICT: Record<GatewayApiKeysI18nKey, string> = {
   "apiKeyPanel.glmKeyPlaceholder": "Z.ai APIキーを入力",
   "apiKeyPanel.glmModelUnavailableOnContract": "現在の契約では利用不可のモデル",
   "apiKeyPanel.header": "APIキー",
-  "apiKeyPanel.kimiCodeNote": "Kimi Code subscription用。通常のKimi APIとは別のAPIキーが必要です。",
   "apiKeyPanel.normalMode": "通常",
   "apiKeyPanel.notSet": "未設定",
   "apiKeyPanel.reasoningEffort": "推論強度",
@@ -56,7 +53,6 @@ const JA_DICT: Record<GatewayApiKeysI18nKey, string> = {
   "apiKeyPanel.thinkingMode": "思考モード",
   "apiKeyPanel.thinkingModeOn": "思考 (Thinking)",
   "apiKeyPanel.thinkingOnly": "思考専用モデル",
-  "modelPricing.notes.kimiCodeSubscription": "Kimi Code サブスクリプション用の専用キーです。",
   "openRouterModels.reasoningExtraHigh": "Extra High",
 };
 

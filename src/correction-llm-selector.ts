@@ -562,7 +562,7 @@ export function mountCorrectionLlmSelector(
       const fetchedByProvider = new Map<string, string[]>();
       if (forceRefresh) {
         await Promise.allSettled(
-          LLM_API_KEY_PROVIDERS.filter((p) => p.asrProviderId !== "kimi_code").map(async (p) => {
+          LLM_API_KEY_PROVIDERS.map(async (p) => {
             try {
               const fetched = await invokeFn<string[]>("fetch_models", { providerId: p.asrProviderId });
               if (Array.isArray(fetched)) {

@@ -18,8 +18,14 @@ export interface NodePrerequisitesCardProps {
   client?: CliToolsClient;
 }
 
+function isMacOS(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /mac/i.test(navigator.platform || "") || /macintosh|mac os x/i.test(navigator.userAgent || "");
+}
+
 export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrerequisitesCardProps = {}) {
   const { t } = useCliToolsTranslation();
+  const macOS = isMacOS();
   const [status, setStatus] = useState<NodePrerequisiteStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,11 +75,13 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
     setNpmSkippedUntilRestart(false);
     try {
       const [nodeSettled, npmSettled] = await Promise.allSettled([
-        client.checkNodeWingetStatus(),
+        macOS ? Promise.resolve(null) : client.checkNodeWingetStatus(),
         client.checkNpmLatestStatus(),
       ]);
 
-      if (nodeSettled.status === "fulfilled") {
+      if (macOS) {
+        setWingetInfo(null);
+      } else if (nodeSettled.status === "fulfilled") {
         setWingetInfo(nodeSettled.value);
       } else {
         setWingetInfo({
@@ -592,7 +600,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
               {t("cliTools.nodeWingetOpenOfficialSite")} ↗
             </button>
           )}
-          {(status?.node_installed || status?.npm_installed) && (
+          {!macOS && (status?.node_installed || status?.npm_installed) && (
             <button
               type="button"
               className="btn btn-danger-outline"
@@ -643,7 +651,8 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
         </div>
       )}
 
-      {wingetInfo &&
+      {!macOS &&
+        wingetInfo &&
         (wingetInfo.status === "winget_unavailable" ||
           wingetInfo.status === "unmanaged_install" ||
           wingetInfo.status === "check_failed") && (

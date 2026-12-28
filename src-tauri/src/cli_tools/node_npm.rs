@@ -8,9 +8,131 @@ use super::host::ProcessRunner;
 use super::codex_dsh::*;
 use super::types::*;
 
+fn parse_version_components(label: &str) -> Vec<u32> {
+    let trimmed = label.trim_start_matches('v');
+    let mut parts = Vec::new();
+    for segment in trimmed.split(|c: char| !c.is_ascii_digit()) {
+        if let Ok(n) = segment.parse::<u32>() {
+            parts.push(n);
+        }
+    }
+    parts
+}
+
+fn collect_versioned_bin_dirs(parent_dir: &Path, name_prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent_dir) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<(Vec<u32>, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if !file_name.starts_with(name_prefix) {
+            continue;
+        }
+        let bin_dir = entry.path().join("bin");
+        if bin_dir.is_dir() {
+            let ver = parse_version_components(&file_name);
+            matched.push((ver, file_name, bin_dir));
+        }
+    }
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    matched.into_iter().map(|(_, _, p)| p).collect()
+}
+
+pub(crate) fn collect_unix_search_path_dirs(
+    existing_path: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+    homebrew_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(path_var) = existing_path {
+        for dir in std::env::split_paths(path_var) {
+            push_unique(dir);
+        }
+    }
+
+    for root in homebrew_roots {
+        for dir in collect_versioned_bin_dirs(&root.join("opt"), "node@") {
+            push_unique(dir);
+        }
+        for sub in ["bin", "sbin"] {
+            let candidate = root.join(sub);
+            if candidate.is_dir() {
+                push_unique(candidate);
+            }
+        }
+    }
+
+    if let Some(home) = home_dir {
+        for rel in [
+            ".local/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+        ] {
+            let candidate = home.join(rel);
+            if candidate.is_dir() {
+                push_unique(candidate);
+            }
+        }
+        for dir in collect_versioned_bin_dirs(&home.join(".nvm").join("versions").join("node"), "v") {
+            push_unique(dir);
+        }
+    }
+
+    dirs
+}
+
+#[cfg(not(windows))]
+fn effective_unix_path_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let homebrew_roots = [PathBuf::from("/opt/homebrew"), PathBuf::from("/usr/local")];
+    #[cfg(not(target_os = "macos"))]
+    let homebrew_roots: [PathBuf; 0] = [];
+    collect_unix_search_path_dirs(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        &homebrew_roots,
+    )
+}
+
+#[cfg(not(windows))]
+fn effective_unix_path_env() -> Option<std::ffi::OsString> {
+    let dirs = effective_unix_path_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Augment the current process PATH on Unix/macOS at startup so GUI launches
+/// from Finder/Dock (which start with minimal `/usr/bin:/bin:/usr/sbin:/sbin`)
+/// can resolve Homebrew, nvm, Volta, mise, asdf, and `.local/bin` tools in
+/// both direct child spawns and `#!/usr/bin/env node` shims.
+#[cfg(not(windows))]
+pub fn ensure_unix_process_path() {
+    let current = std::env::var_os("PATH");
+    if let Some(augmented) = effective_unix_path_env() {
+        if current.as_deref() != Some(augmented.as_os_str()) {
+            std::env::set_var("PATH", augmented);
+        }
+    }
+}
+
 pub fn get_cli_tools_env_allowlist() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut vars = Vec::new();
-    let keys = [
+    #[cfg(windows)]
+    let keys: &[&str] = &[
         "PATH",
         "SYSTEMROOT",
         "COMSPEC",
@@ -20,9 +142,25 @@ pub fn get_cli_tools_env_allowlist() -> Vec<(std::ffi::OsString, std::ffi::OsStr
         "USERPROFILE",
         "HOME",
     ];
+    #[cfg(not(windows))]
+    let keys: &[&str] = &[
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "TMP",
+        "TEMP",
+        "USERPROFILE",
+        "HOME",
+    ];
+    #[cfg(not(windows))]
+    {
+        if let Some(path_val) = effective_unix_path_env().or_else(|| std::env::var_os("PATH")) {
+            vars.push(("PATH".into(), path_val));
+        }
+    }
     for k in keys {
         if let Ok(v) = std::env::var(k) {
-            vars.push((k.into(), v.into()));
+            vars.push(((*k).into(), v.into()));
         }
     }
     vars
@@ -165,11 +303,11 @@ pub fn resolve_cli_path_with_prefix(name: &str, npm_prefix: Option<&Path>) -> Op
         }
     }
 
-    // 3. Scan PATH
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            #[cfg(windows)]
-            {
+    // 3. Scan PATH (augmented with standard macOS Homebrew / version-manager dirs on non-Windows)
+    #[cfg(windows)]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
                 let cmd = dir.join(format!("{name}.cmd"));
                 if cmd.is_file() {
                     return Some(cmd);
@@ -183,12 +321,14 @@ pub fn resolve_cli_path_with_prefix(name: &str, npm_prefix: Option<&Path>) -> Op
                     return Some(bat);
                 }
             }
-            #[cfg(not(windows))]
-            {
-                let bin = dir.join(name);
-                if bin.is_file() {
-                    return Some(bin);
-                }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in effective_unix_path_dirs() {
+            let bin = dir.join(name);
+            if bin.is_file() {
+                return Some(bin);
             }
         }
     }
@@ -207,10 +347,10 @@ pub fn resolve_cli_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve_node_path() -> Result<PathBuf, String> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            #[cfg(windows)]
-            {
+    #[cfg(windows)]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
                 let exe = dir.join("node.exe");
                 if exe.is_file() {
                     return Ok(exe);
@@ -220,12 +360,14 @@ pub fn resolve_node_path() -> Result<PathBuf, String> {
                     return Ok(cmd);
                 }
             }
-            #[cfg(not(windows))]
-            {
-                let bin = dir.join("node");
-                if bin.is_file() {
-                    return Ok(bin);
-                }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in effective_unix_path_dirs() {
+            let bin = dir.join("node");
+            if bin.is_file() {
+                return Ok(bin);
             }
         }
     }
@@ -241,12 +383,8 @@ pub fn resolve_npm_path() -> Result<PathBuf, String> {
                 return Ok(npm_cmd);
             }
         }
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            #[cfg(windows)]
-            {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
                 let cmd = dir.join("npm.cmd");
                 if cmd.is_file() {
                     return Ok(cmd);
@@ -256,12 +394,14 @@ pub fn resolve_npm_path() -> Result<PathBuf, String> {
                     return Ok(exe);
                 }
             }
-            #[cfg(not(windows))]
-            {
-                let bin = dir.join("npm");
-                if bin.is_file() {
-                    return Ok(bin);
-                }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in effective_unix_path_dirs() {
+            let bin = dir.join("npm");
+            if bin.is_file() {
+                return Ok(bin);
             }
         }
     }
@@ -274,13 +414,16 @@ pub fn resolve_npm_path() -> Result<PathBuf, String> {
 
 pub async fn query_node_version(path: &Path) -> Result<(String, u32), String> {
     let runner = ProcessRunner::new();
+    let env_allowlist = get_cli_tools_env_allowlist();
     let res = runner
-        .run(
+        .run_with_stdin_in_environment(
             &path.to_string_lossy(),
             &["-v".to_string()],
             None,
+            None,
             Duration::from_secs(5),
             None,
+            &env_allowlist,
         )
         .await?;
 
@@ -301,13 +444,16 @@ pub async fn query_node_version(path: &Path) -> Result<(String, u32), String> {
 
 pub async fn query_npm_version(path: &Path) -> Result<String, String> {
     let runner = ProcessRunner::new();
+    let env_allowlist = get_npm_env_allowlist();
     let res = runner
-        .run(
+        .run_with_stdin_in_environment(
             &path.to_string_lossy(),
             &["-v".to_string()],
             None,
+            None,
             Duration::from_secs(5),
             None,
+            &env_allowlist,
         )
         .await?;
 
@@ -557,24 +703,24 @@ pub(super) const NODE_WINGET_ACTION_TIMEOUT: Duration = Duration::from_secs(600)
 pub(super) const NODE_WINGET_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 // Documented WinGet CLI HRESULT exit codes (kept distinct from MSI / Win32 codes)
-pub(super) const WINGET_EXIT_UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002Bu32 as i32; // -1978335189
-pub(super) const WINGET_EXIT_INSTALL_ALREADY_INSTALLED: i32 = 0x8A15_000Eu32 as i32; // -1978335218
-pub(super) const WINGET_EXIT_NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014u32 as i32; // -1978335212
-pub(super) const WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL: i32 = 0x8A15_0011u32 as i32;
-pub(super) const WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH: i32 = 0x8A15_0012u32 as i32;
-pub(super) const WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH: i32 = 0x8A15_0013u32 as i32;
-pub(super) const WINGET_EXIT_INSTALL_ELEVATION_REQUIRED: i32 = 0x8A15_0056u32 as i32;
-pub(super) const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
-pub(super) const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+pub(crate) const WINGET_EXIT_UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002Bu32 as i32; // -1978335189
+pub(crate) const WINGET_EXIT_INSTALL_ALREADY_INSTALLED: i32 = 0x8A15_000Eu32 as i32; // -1978335218
+pub(crate) const WINGET_EXIT_NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014u32 as i32; // -1978335212
+pub(crate) const WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL: i32 = 0x8A15_0011u32 as i32;
+pub(crate) const WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH: i32 = 0x8A15_0012u32 as i32;
+pub(crate) const WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH: i32 = 0x8A15_0013u32 as i32;
+pub(crate) const WINGET_EXIT_INSTALL_ELEVATION_REQUIRED: i32 = 0x8A15_0056u32 as i32;
+pub(crate) const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+pub(crate) const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 
 // Documented Windows Installer (MSI) & Win32 exit codes
-pub(super) const MSI_EXIT_SUCCESS: i32 = 0;
-pub(super) const MSI_EXIT_USER_CANCELLED: i32 = 1602;
-pub(super) const MSI_EXIT_ANOTHER_INSTALL_IN_PROGRESS: i32 = 1618;
-pub(super) const MSI_EXIT_USER_ELEVATION_REQUIRED: i32 = 1925;
-pub(super) const MSI_EXIT_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
-pub(super) const WIN32_EXIT_ELEVATION_REQUIRED: i32 = 740;
-pub(super) const WIN32_EXIT_CANCELLED: i32 = 1223;
+pub(crate) const MSI_EXIT_SUCCESS: i32 = 0;
+pub(crate) const MSI_EXIT_USER_CANCELLED: i32 = 1602;
+pub(crate) const MSI_EXIT_ANOTHER_INSTALL_IN_PROGRESS: i32 = 1618;
+pub(crate) const MSI_EXIT_USER_ELEVATION_REQUIRED: i32 = 1925;
+pub(crate) const MSI_EXIT_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
+pub(crate) const WIN32_EXIT_ELEVATION_REQUIRED: i32 = 740;
+pub(crate) const WIN32_EXIT_CANCELLED: i32 = 1223;
 
 pub(super) static NODE_NPM_MUTATION_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

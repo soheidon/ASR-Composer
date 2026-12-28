@@ -33,9 +33,10 @@ def main():
         "-ar", "16000", "-ac", "1", wav_path
     ], check=True, capture_output=True)
 
-    # CUDA必須
-    if not torch.cuda.is_available():
-        raise RuntimeError("話者分離に必要なCUDA GPUを利用できません")
+    # デバイス選択（GPUがあればCUDA、なければCPU）
+    use_cuda = torch.cuda.is_available()
+    device = torch.device("cuda" if use_cuda else "cpu")
+    print(f"[INFO] 話者分離デバイス: {device}", flush=True)
 
     # pyannoteパイプライン
     hf_token = os.environ["HF_TOKEN"]
@@ -44,7 +45,7 @@ def main():
         "pyannote/speaker-diarization-3.1",
         use_auth_token=hf_token,
     )
-    pipeline.to(torch.device("cuda"))
+    pipeline.to(device)
 
     ns = int(num_speakers) if num_speakers and num_speakers not in ("auto", "", "none") else None
     diarization = pipeline(wav_path, num_speakers=ns)
@@ -65,10 +66,11 @@ def main():
 
     print(f"[OK] 話者分離完了: {len(segments)}セグメント", flush=True)
 
-    # VRAM解放
+    # メモリ解放
     del pipeline
     gc.collect()
-    torch.cuda.empty_cache()
+    if use_cuda:
+        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

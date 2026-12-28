@@ -1049,6 +1049,10 @@ body.is-macos .header-right {
   transition: background 0.15s, color 0.15s;
 }
 
+.settings-nav-item[hidden] {
+  display: none;
+}
+
 .settings-nav-item .material-symbols-outlined {
   font-size: 18px;
 }
@@ -1104,7 +1108,7 @@ body.is-macos .header-right {
 }
 
 .settings-content-header {
-  display: flex;
+  display: none;
   justify-content: space-between;
   align-items: center;
   padding: 12px 16px;
@@ -1333,6 +1337,36 @@ body.is-macos .header-right {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+/* Ollama Local LLM Settings Card (aligned with .docker-status-card) */
+.accordion-item.ollama-config-card,
+.accordion-item.ollama-config-card:last-child {
+  border: 1px solid var(--outline-variant);
+  border-radius: 12px;
+  background: var(--surface-container-lowest);
+  overflow: hidden;
+}
+
+.ollama-config-card .accordion-header,
+.ollama-config-card .accordion-header-expanded {
+  background: var(--surface-container-lowest);
+  border-bottom: 1px solid var(--outline-variant);
+  padding: 16px 24px;
+  cursor: default;
+}
+
+.ollama-config-card .accordion-detail {
+  border: none;
+  border-left: none;
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ollama-config-card .accordion-detail-inner {
+  padding: 20px 24px;
 }
 
 /* API Fields */
@@ -2075,6 +2109,166 @@ body.is-macos .header-right {
   border-radius: 12px;
   background: var(--surface-container-lowest);
   border: 1px solid var(--outline-variant);
+}
+
+/* Runtime prerequisite inline guides (Homebrew / WinGet) */
+.runtime-prereq-guide {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+}
+
+.runtime-prereq-desc {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--on-surface);
+  line-height: 1.5;
+}
+
+.runtime-prereq-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.runtime-prereq-command {
+  flex: 1;
+  min-width: 240px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--surface-container-lowest);
+  border: 1px solid var(--outline-variant);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.runtime-prereq-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--on-surface-variant);
+}
+
+.docker-install-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.docker-install-banner-success {
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  color: #15803d;
+}
+
+.docker-install-banner-warning {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #b45309;
+}
+
+.docker-install-banner-error {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  color: #b91c1c;
+}
+
+.docker-install-banner-neutral {
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+  color: var(--on-surface-variant);
+}
+
+/* Local ASR Compute Mode Banner & Variant Badges */
+.local-asr-compute-banner {
+  padding: 14px 18px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--surface-container-lowest);
+  border: 1px solid var(--outline-variant);
+}
+
+.local-asr-compute-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.local-asr-compute-banner-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.local-asr-compute-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.local-asr-compute-banner-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.local-asr-compute-select-label {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.local-asr-compute-select {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-container-lowest);
+  color: var(--on-surface);
+  font-size: 12px;
+}
+
+.local-asr-compute-banner-desc {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+
+.local-asr-compute-error {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--color-error, #ef4444);
+}
+
+.local-asr-variant-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.local-asr-variant-badge-cpu {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.local-asr-variant-badge-gpu {
+  background: rgba(34, 197, 94, 0.12);
+  color: #15803d;
+  border: 1px solid rgba(34, 197, 94, 0.3);
 }
 
 .docker-status-row {

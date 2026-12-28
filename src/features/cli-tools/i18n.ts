@@ -1,4 +1,6 @@
 
+import { WINGET_MISSING_MESSAGE } from "../../runtime-prereq-ui";
+
 /**
  * Complete list of i18n keys referenced by `NodePrerequisitesCard` and `CliToolsCard`.
  * When porting to another app, ensure these keys are provided by your translation hook or dictionary.
@@ -259,7 +261,7 @@ const JA_DICT: Record<CliToolsI18nKey, string> = {
   "cliTools.nodeWingetOutcomeUnmanaged": "既存のインストール方式を特定できないため更新できませんでした。",
   "cliTools.nodeWingetOutcomeUpgraded": "Node.jsを更新しました。",
   "cliTools.nodeWingetRestartRecommendedBanner": "新しいPATHを反映するため、Poverelloの再起動をおすすめします。",
-  "cliTools.nodeWingetUnavailable": "WinGetが利用できないため、公式サイトからインストール・更新してください。",
+  "cliTools.nodeWingetUnavailable": WINGET_MISSING_MESSAGE,
   "cliTools.nodeWingetUnmanaged": "既存のNode.jsインストール方式を特定できないため、自動更新は行いません。公式サイトから更新してください。",
   "cliTools.nodeWingetUpToDate": "最新版です",
   "cliTools.nodeWingetUpdateAvailable": "更新あり",
