@@ -749,4 +749,23 @@ describe("OllamaCorrectionProvider", () => {
     expect(logText).toContain("NUMERIC_CHANGE");
     expect(logText).toContain("TARGET_SEGMENT_MISMATCH");
   });
+
+  it("llm-jp-4.2-8b-thinking では think を未送信にし、chunkSize=5・numPredict=4096・timeoutSecs=1800 を既定適用する", async () => {
+    const segs = Array.from({ length: 6 }, (_, i) => createDummySegment(`s${i + 1}`, `発話${i + 1}`));
+    const mockInvoke = vi.fn().mockResolvedValue({
+      message: { content: JSON.stringify({ proposals: [] }) },
+    });
+    const provider = new OllamaCorrectionProvider({
+      providerId: "ollama",
+      baseUrl: "http://localhost:11434",
+      model: "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+      invokeTauri: mockInvoke as any,
+    });
+    await provider.correct(createCorrectionRequest(createDummyDoc(segs)));
+    expect(mockInvoke).toHaveBeenCalledTimes(2);
+    const firstInput = mockInvoke.mock.calls[0][1].input;
+    expect("think" in firstInput).toBe(false);
+    expect(firstInput.options.num_predict).toBe(4096);
+    expect(firstInput.timeoutSecs).toBe(1800);
+  });
 });

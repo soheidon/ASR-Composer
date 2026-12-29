@@ -1,4 +1,8 @@
 import { escapeHtml } from "./docker";
+import {
+  renderOllamaBenchmarkResultHtml,
+  type OllamaModelBenchmarkResult,
+} from "./ollama-benchmark";
 
 export interface OllamaCuratedModelStatus {
   id: string;
@@ -85,6 +89,8 @@ export function renderOllamaModelCard(
     isRemoteEndpoint: boolean;
     activePullModel: string | null;
     progress: OllamaModelPullProgress | null;
+    benchmarkingModel?: string | null;
+    benchmarkResult?: OllamaModelBenchmarkResult | null;
   },
 ): string {
   const isPullingThis =
@@ -95,6 +101,8 @@ export function renderOllamaModelCard(
         options.progress.phase === "verifying"));
   const isPullingOther =
     options.activePullModel != null && options.activePullModel !== model.modelTag;
+  const isBenchmarkingThis = options.benchmarkingModel === model.modelTag;
+  const isBenchmarkingAny = options.benchmarkingModel != null;
   const canMutate = options.serviceRunning && !options.isRemoteEndpoint;
 
   let badgeHtml: string;
@@ -143,17 +151,25 @@ export function renderOllamaModelCard(
       </button>`;
   } else if (model.installed) {
     actionsHtml = `
-      <button class="btn-docker-refresh" type="button" data-ollama-model-delete="${escapeHtml(model.modelTag)}" ${!canMutate || isPullingOther ? "disabled" : ""}>
+      <button class="btn-docker-refresh" type="button" data-ollama-model-benchmark="${escapeHtml(model.modelTag)}" ${!canMutate || isPullingOther || isBenchmarkingAny ? "disabled" : ""}>
+        <span class="material-symbols-outlined${isBenchmarkingThis ? " spin" : ""}">${isBenchmarkingThis ? "progress_activity" : "speed"}</span>
+        ${isBenchmarkingThis ? "計測中…" : "速度を計測"}
+      </button>
+      <button class="btn-docker-refresh" type="button" data-ollama-model-delete="${escapeHtml(model.modelTag)}" ${!canMutate || isPullingOther || isBenchmarkingAny ? "disabled" : ""}>
         <span class="material-symbols-outlined">delete</span>
         削除
       </button>`;
   } else {
     actionsHtml = `
-      <button class="btn-docker-start btn-ollama-model-action" type="button" data-ollama-model-pull="${escapeHtml(model.modelTag)}" ${!canMutate || isPullingOther ? "disabled" : ""}>
+      <button class="btn-docker-start btn-ollama-model-action" type="button" data-ollama-model-pull="${escapeHtml(model.modelTag)}" ${!canMutate || isPullingOther || isBenchmarkingAny ? "disabled" : ""}>
         <span class="material-symbols-outlined">download</span>
         ダウンロード
       </button>`;
   }
+
+  const benchmarkHtml = options.benchmarkResult
+    ? renderOllamaBenchmarkResultHtml(options.benchmarkResult)
+    : "";
 
   return `
     <div class="docker-status-card ${model.installed ? "docker-status-ready" : ""}" data-ollama-model-card="${escapeHtml(model.modelTag)}" style="margin-bottom: 10px;">
@@ -169,6 +185,7 @@ export function renderOllamaModelCard(
         <p class="docker-detail-item">${escapeHtml(metaParts.join(" / "))}</p>
       </div>
       ${progressHtml}
+      ${benchmarkHtml}
       <div class="docker-status-actions">
         ${actionsHtml}
       </div>
@@ -178,6 +195,10 @@ export function renderOllamaModelCard(
 export function renderOllamaModelsSection(
   catalog: OllamaModelCatalogResponse | null,
   progressMap: Map<string, OllamaModelPullProgress>,
+  options?: {
+    benchmarkingModel?: string | null;
+    benchmarkResults?: Map<string, OllamaModelBenchmarkResult>;
+  },
 ): string {
   if (!catalog) {
     return `
@@ -216,6 +237,8 @@ export function renderOllamaModelsSection(
         isRemoteEndpoint: catalog.isRemoteEndpoint,
         activePullModel: catalog.activePullModel,
         progress,
+        benchmarkingModel: options?.benchmarkingModel ?? null,
+        benchmarkResult: options?.benchmarkResults?.get(model.modelTag) ?? null,
       });
     })
     .join("");

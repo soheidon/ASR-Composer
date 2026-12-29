@@ -830,6 +830,7 @@ export async function runLlmCorrection(): Promise<void> {
         model: resolved.model,
         reasoningEffort: resolved.reasoningEffort,
         thinkingMode: resolved.thinkingMode,
+        timeoutSecs: resolved.timeoutSecs,
         invokeTauri: invokeFn || undefined,
         isCancelled,
       });
@@ -996,6 +997,7 @@ export async function runSegmentLlmCorrection(
         model: resolved.model,
         reasoningEffort: resolved.reasoningEffort,
         thinkingMode: resolved.thinkingMode,
+        timeoutSecs: resolved.timeoutSecs,
         invokeTauri: invokeFn || undefined,
         isCancelled,
       });

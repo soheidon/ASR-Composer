@@ -563,6 +563,7 @@ export interface LocalAsrInstallState {
   status: "installing" | "succeeded" | "failed";
   progress: number;
   message: string;
+  errorDetail?: string;
 }
 
 export interface LocalAsrProgress {
@@ -943,18 +944,35 @@ export function renderLocalAsrEngineCard(e: LocalAsrEngineStatus, installState?:
           </button>
         </div>`;
       break;
-    case "install-failed":
+    case "install-failed": {
+      const errorDetail = installState?.errorDetail?.trim() ?? "";
+      const errorLogHtml = errorDetail
+        ? `
+        <details class="local-asr-error-details" open>
+          <summary>エラーログ</summary>
+          <pre class="local-asr-error-log">${escapeHtml(errorDetail)}</pre>
+        </details>`
+        : "";
+      const copyErrorBtnHtml = errorDetail
+        ? `
+          <button class="btn-docker-refresh" type="button" data-copy-install-error="${escapeHtml(e.engine)}">
+            <span class="material-symbols-outlined">content_copy</span>
+            ログをコピー
+          </button>`
+        : "";
       statusHtml = `
         <div class="docker-status-row">
           <span class="material-symbols-outlined" style="font-size: 18px; color: var(--color-error, #ef4444);">error</span>
           <span>${escapeHtml(installState?.message ?? "インストールに失敗しました")}</span>
         </div>
+        ${errorLogHtml}
         <div class="docker-status-actions">
           <button class="btn-docker-start btn-local-asr-install" type="button" data-install-engine="${escapeHtml(e.engine)}">
             再試行
-          </button>
+          </button>${copyErrorBtnHtml}
         </div>`;
       break;
+    }
     case "not-installed":
       statusHtml = `
         <div class="docker-status-row">

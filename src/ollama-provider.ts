@@ -25,6 +25,35 @@ export const CONTEXT_AFTER = 2;
 export const CONTEXT_BEFORE_SEGMENT = 5;
 export const CONTEXT_AFTER_SEGMENT = 5;
 
+export interface OllamaModelExecutionProfile {
+  /** Ollama が think: false を無視して思考出力し、think: "low" 等も拒否するモデルでは未送信にする */
+  omitThink: boolean;
+  /** 既定のタイムアウト秒数 */
+  timeoutSecs: number;
+  /** 既定の num_predict（思考トークン＋JSON本文の合算枠） */
+  numPredict: number;
+  /** 既定の 1 バッチあたりセグメント数 */
+  chunkSize: number;
+}
+
+export function isLlmJp42ThinkingModel(model: string): boolean {
+  return model.trim().toLowerCase().includes("llm-jp-4.2-8b-thinking");
+}
+
+export function resolveOllamaModelExecutionProfile(
+  model: string,
+): OllamaModelExecutionProfile | null {
+  if (isLlmJp42ThinkingModel(model)) {
+    return {
+      omitThink: true,
+      timeoutSecs: 1800,
+      numPredict: 4096,
+      chunkSize: 5,
+    };
+  }
+  return null;
+}
+
 /**
  * Ollama Structured Outputs (JSON Schema)
  */
@@ -290,6 +319,8 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
   private numCtx: number;
   private numPredict: number;
   private think: boolean;
+  private omitThink: boolean;
+  private chunkSize: number;
   private invokeTauriFn?: InvokeFn;
   private idGenerator: () => string;
   private isCancelledFn?: () => boolean;
@@ -300,10 +331,14 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
     this.model = config.model || "qwen2.5:7b";
     this.reasoningEffort = config.reasoningEffort;
     this.thinkingMode = config.thinkingMode;
-    this.timeoutSecs = config.timeoutSecs || 120;
+    const profile =
+      this.providerId === "ollama" ? resolveOllamaModelExecutionProfile(this.model) : null;
+    this.timeoutSecs = config.timeoutSecs ?? profile?.timeoutSecs ?? 120;
     this.numCtx = config.numCtx ?? DEFAULT_NUM_CTX;
-    this.numPredict = config.numPredict ?? DEFAULT_NUM_PREDICT;
+    this.numPredict = config.numPredict ?? profile?.numPredict ?? DEFAULT_NUM_PREDICT;
     this.think = config.think ?? false;
+    this.omitThink = profile?.omitThink ?? false;
+    this.chunkSize = profile?.chunkSize ?? CHUNK_SIZE;
     this.invokeTauriFn = config.invokeTauri;
     this.isCancelledFn = config.isCancelled;
     this.idGenerator =
@@ -382,10 +417,10 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
         segmentEnd: lastIdx + 1,
       });
     } else {
-      const totalChunks = Math.ceil(segments.length / CHUNK_SIZE);
+      const totalChunks = Math.ceil(segments.length / this.chunkSize);
       for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
-        const targetStart = chunkIdx * CHUNK_SIZE;
-        const targetEnd = Math.min((chunkIdx + 1) * CHUNK_SIZE, segments.length);
+        const targetStart = chunkIdx * this.chunkSize;
+        const targetEnd = Math.min((chunkIdx + 1) * this.chunkSize, segments.length);
         chunks.push({
           targetSegments: segments.slice(targetStart, targetEnd),
           contextBefore: segments.slice(Math.max(0, targetStart - CONTEXT_BEFORE), targetStart),
@@ -454,7 +489,7 @@ export class OllamaCorrectionProvider implements CorrectionProvider {
                   num_ctx: this.numCtx,
                   num_predict: this.numPredict,
                 },
-                think: this.think,
+                ...(this.omitThink ? {} : { think: this.think }),
                 timeoutSecs: this.timeoutSecs,
               },
             })

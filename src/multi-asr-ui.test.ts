@@ -654,7 +654,7 @@ describe("multi-asr-ui", () => {
       cancelBtn.innerHTML = `<span>icon</span><span>中止中...</span>`;
       
       acquireExecutionLock("multi", "run-1");
-      expect(cancelBtn.querySelector("span:last-child")?.textContent).toBe("Multi-ASR中止");
+      expect(cancelBtn.querySelector("span:last-child")?.textContent).toBe("中止");
 
       releaseExecutionLock("run-1");
       expect(cancelBtn.style.display).toBe("none");
@@ -2193,7 +2193,7 @@ describe("multi-asr-ui", () => {
         </button>
         <button class="btn-danger" id="cancelMultiAsrBtn" style="display:none">
           <span class="material-symbols-outlined">cancel</span>
-          <span>Multi-ASR中止</span>
+          <span>中止</span>
         </button>
       `;
       const startBtn = document.getElementById("startBtn") as HTMLButtonElement;
@@ -2462,6 +2462,155 @@ describe("multi-asr-ui", () => {
         finalDocument: doc1,
       } as any);
       expect(ctx?.outputEngineToken).toBe("kotoba-whisper+reazonspeech");
+    });
+  });
+
+  describe("Section 25 (案C Part A): referenceSegments sharing to reazonspeech", () => {
+    it("passes anchor segments from kotoba-whisper to reazonspeech when kotoba runs first", async () => {
+      const { createMultiAsrEnginesByOrder } = await import("./multi-asr-ui");
+      const { runMultiAsrOrchestration } = await import("./multi-asr-orchestrator");
+      const calls: Array<{ engine: string; referenceSegments?: unknown }> = [];
+      const mockInvoke = vi.fn(async (cmd: string, args: any) => {
+        if (cmd === "local_asr_transcribe") {
+          calls.push({ engine: args.engine, referenceSegments: args.referenceSegments });
+          const segs =
+            args.engine === "kotoba-whisper"
+              ? [
+                  {
+                    id: "seg-1",
+                    start: 0,
+                    end: 4,
+                    text: "前半",
+                    originalText: "前半",
+                    status: "raw",
+                    speaker: null,
+                    originalSpeaker: null,
+                    sourceEngine: "kotoba-whisper",
+                    sourceSegmentId: "seg-1",
+                    sourceRunId: "r1",
+                  },
+                  {
+                    id: "seg-2",
+                    start: 4,
+                    end: 9,
+                    text: "後半",
+                    originalText: "後半",
+                    status: "raw",
+                    speaker: null,
+                    originalSpeaker: null,
+                    sourceEngine: "kotoba-whisper",
+                    sourceSegmentId: "seg-2",
+                    sourceRunId: "r1",
+                  },
+                ]
+              : [
+                  {
+                    id: "seg-r1",
+                    start: 0,
+                    end: 4,
+                    text: "前半",
+                    originalText: "前半",
+                    status: "raw",
+                    speaker: null,
+                    originalSpeaker: null,
+                    sourceEngine: "reazonspeech",
+                    sourceSegmentId: "seg-r1",
+                    sourceRunId: "r2",
+                  },
+                ];
+          return {
+            document: {
+              schemaVersion: 1,
+              mediaPath: "test.wav",
+              mediaFileName: "test.wav",
+              createdAt: "2026-12-29T00:00:00Z",
+              updatedAt: "2026-12-29T00:00:00Z",
+              language: "ja",
+              sourceEngine: args.engine,
+              sourceRunId: "r1",
+              segments: segs,
+            },
+          };
+        }
+        return undefined;
+      });
+
+      const engines = createMultiAsrEnginesByOrder(
+        ["local:kotoba-whisper", "local:reazonspeech"],
+        mockInvoke as any,
+      );
+      await runMultiAsrOrchestration({
+        mediaPath: "test.wav",
+        mediaFileName: "test.wav",
+        expectedDurationSec: 9,
+        engines,
+        anchorEngineId: "local:kotoba-whisper",
+        executionMode: "compare",
+      });
+
+      expect(calls).toHaveLength(2);
+      expect(calls[0].engine).toBe("kotoba-whisper");
+      expect(calls[0].referenceSegments).toBeUndefined();
+      expect(calls[1].engine).toBe("reazonspeech");
+      expect(calls[1].referenceSegments).toEqual([
+        { speaker: null, start: 0, end: 4 },
+        { speaker: null, start: 4, end: 9 },
+      ]);
+    });
+
+    it("omits referenceSegments when reazonspeech runs before anchor", async () => {
+      const { createMultiAsrEnginesByOrder } = await import("./multi-asr-ui");
+      const { runMultiAsrOrchestration } = await import("./multi-asr-orchestrator");
+      const calls: Array<{ engine: string; referenceSegments?: unknown }> = [];
+      const mockInvoke = vi.fn(async (cmd: string, args: any) => {
+        if (cmd === "local_asr_transcribe") {
+          calls.push({ engine: args.engine, referenceSegments: args.referenceSegments });
+          return {
+            document: {
+              schemaVersion: 1,
+              mediaPath: "test.wav",
+              mediaFileName: "test.wav",
+              createdAt: "2026-12-29T00:00:00Z",
+              updatedAt: "2026-12-29T00:00:00Z",
+              language: "ja",
+              sourceEngine: args.engine,
+              sourceRunId: "r1",
+              segments: [
+                {
+                  id: "seg-1",
+                  start: 0,
+                  end: 9,
+                  text: "全体",
+                  originalText: "全体",
+                  status: "raw",
+                  speaker: null,
+                  originalSpeaker: null,
+                  sourceEngine: args.engine,
+                  sourceSegmentId: "seg-1",
+                  sourceRunId: "r1",
+                },
+              ],
+            },
+          };
+        }
+        return undefined;
+      });
+
+      const engines = createMultiAsrEnginesByOrder(
+        ["local:reazonspeech", "local:kotoba-whisper"],
+        mockInvoke as any,
+      );
+      await runMultiAsrOrchestration({
+        mediaPath: "test.wav",
+        mediaFileName: "test.wav",
+        expectedDurationSec: 9,
+        engines,
+        anchorEngineId: "local:kotoba-whisper",
+        executionMode: "compare",
+      });
+
+      expect(calls[0].engine).toBe("reazonspeech");
+      expect(calls[0].referenceSegments).toBeUndefined();
     });
   });
 });

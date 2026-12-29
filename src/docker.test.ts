@@ -670,6 +670,30 @@ describe("renderLocalAsrSection", () => {
     document.body.innerHTML = html;
     expect(document.body.textContent).toContain("失敗");
     expect(document.querySelector(".btn-local-asr-install")).toBeTruthy();
+    expect(document.querySelector(".local-asr-error-details")).toBeNull();
+    expect(document.querySelector("[data-copy-install-error]")).toBeNull();
+  });
+
+  it("install-failed with errorDetail renders escaped log and copy button", () => {
+    const installStates = new Map<string, LocalAsrInstallState>();
+    installStates.set("reazonspeech", {
+      engine: "reazonspeech",
+      status: "failed",
+      progress: 40,
+      message: "インストールに失敗しました",
+      errorDetail: "ReazonSpeech環境の構築に失敗しました\n<script>alert(1)</script> ERROR: pip failed",
+    });
+    const html = renderLocalAsrSection({
+      kind: "engines",
+      statuses: [{ ...baseEngine, dockerAvailable: true, dockerRunning: true, installed: false }],
+      installStates,
+    });
+    document.body.innerHTML = html;
+    const pre = document.querySelector(".local-asr-error-log");
+    expect(pre).toBeTruthy();
+    expect(pre!.textContent).toContain("<script>alert(1)</script> ERROR: pip failed");
+    expect(pre!.querySelector("script")).toBeNull();
+    expect(document.querySelector('[data-copy-install-error="reazonspeech"]')).toBeTruthy();
   });
 
   it("empty statuses with active installStates renders progress card", () => {

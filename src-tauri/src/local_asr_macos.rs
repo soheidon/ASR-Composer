@@ -1234,7 +1234,19 @@ impl DockerRuntime for MacNativeLocalAsrRuntime {
         let mut full_env: Vec<(String, String)> = env_vars
             .iter()
             .filter(|(k, _)| k != "WORK_SOURCE" && k != "WORK_OUTPUT" && k != "WORK_TMP")
-            .cloned()
+            .map(|(k, v)| {
+                if k == "REFERENCE_SEGMENTS_JSON" {
+                    if let Some(rel) = v.strip_prefix("/work/tmp/") {
+                        if !rel.is_empty() && !rel.contains("..") {
+                            return (
+                                k.clone(),
+                                tmp_dir.join(rel).to_string_lossy().to_string(),
+                            );
+                        }
+                    }
+                }
+                (k.clone(), v.clone())
+            })
             .collect();
         full_env.push(("VENV".to_string(), venv_dir.to_string_lossy().to_string()));
         full_env.push(("WORK_SOURCE".to_string(), source_dir.to_string_lossy().to_string()));
@@ -1708,5 +1720,71 @@ mod tests {
         let code2 = runtime.wait_container(&cname2).await.unwrap();
         assert_ne!(code2, 0);
         runtime.remove_container(&cname2).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_container_rewrites_reference_segments_json_to_host_tmp_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let resources_root = tmp.path().join("resources");
+        let job_dir = tmp.path().join("job");
+        let source_dir = job_dir.join("source");
+        let output_dir = job_dir.join("output");
+        let tmp_dir = job_dir.join("tmp");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let venv_dir = engine_venv_dir(&data_root, "reazonspeech");
+        let py_bin = venv_python_path(&venv_dir);
+        std::fs::create_dir_all(py_bin.parent().unwrap()).unwrap();
+        std::fs::write(&py_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let script = resources_root.join("common").join("orchestrator.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+
+        let runtime = MacNativeLocalAsrRuntime {
+            data_root,
+            resources_root,
+        };
+        let mounts = vec![
+            format!("{}:/work/source:ro", source_dir.display()),
+            format!("{}:/work/output", output_dir.display()),
+            format!("{}:/work/tmp", tmp_dir.display()),
+        ];
+        let env_vars = vec![
+            ("ASR_ENGINE".to_string(), "reazonspeech".to_string()),
+            (
+                "REFERENCE_SEGMENTS_JSON".to_string(),
+                "/work/tmp/reference_segments.json".to_string(),
+            ),
+        ];
+
+        let cname = format!("test-ref-seg-{}", uuid::Uuid::new_v4());
+        runtime
+            .create_container(&cname, "reazonspeech", &mounts, &env_vars, &[])
+            .await
+            .unwrap();
+
+        let expected = tmp_dir
+            .join("reference_segments.json")
+            .to_string_lossy()
+            .to_string();
+        {
+            let reg = job_registry().lock().await;
+            let spec = match reg.get(&cname) {
+                Some(MacContainerState::Created(s)) => s,
+                _ => panic!("expected Created container state"),
+            };
+            let ref_env = spec
+                .env_vars
+                .iter()
+                .find(|(k, _)| k == "REFERENCE_SEGMENTS_JSON")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(ref_env, Some(expected.as_str()));
+        }
+
+        runtime.remove_container(&cname).await.unwrap();
     }
 }

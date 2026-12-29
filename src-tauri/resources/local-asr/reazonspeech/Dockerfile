@@ -61,11 +61,20 @@ RUN echo "ASR_PROGRESS:installing-reazonspeech" \
         print(f'torch={torch.__version__} numpy={numpy.__version__}')"
 
 # ReazonSpeech ESPnet（v3.0.0タグ固定）
+# Note: v3.0.0 の pyproject.toml は espnet_model_zoo を git HEAD 未固定で参照しており、
+# 最新版（2026-09以降）が Python >= 3.12 を要求して Python 3.11 ビルドが失敗する。
+# また PyPI の 0.1.7 は Hugging Face Hub 形式のモデル取得に非対応のため、
+# Hugging Face Hub 対応済みかつ Python 3.11 互換の最終コミットに固定する。
 ARG REAZONSPEECH_REF=v3.0.0
+ARG ESPNET_MODEL_ZOO_REF=8b7301923c1c529a126c86c16fc73ce356b94d62
 RUN echo "ASR_PROGRESS:installing-espnet" \
     && git clone https://github.com/reazon-research/ReazonSpeech /tmp/ReazonSpeech \
     && cd /tmp/ReazonSpeech \
     && git checkout ${REAZONSPEECH_REF} \
+    && test "$(grep -cF '"espnet_model_zoo @ git+https://github.com/espnet/espnet_model_zoo"' /tmp/ReazonSpeech/pkg/espnet-asr/pyproject.toml)" -eq 1 \
+    && sed -i "s|\"espnet_model_zoo @ git+https://github.com/espnet/espnet_model_zoo\"|\"espnet_model_zoo @ git+https://github.com/espnet/espnet_model_zoo@${ESPNET_MODEL_ZOO_REF}\"|g" /tmp/ReazonSpeech/pkg/espnet-asr/pyproject.toml \
+    && ! grep -qF '"espnet_model_zoo @ git+https://github.com/espnet/espnet_model_zoo"' /tmp/ReazonSpeech/pkg/espnet-asr/pyproject.toml \
+    && test "$(grep -cF "\"espnet_model_zoo @ git+https://github.com/espnet/espnet_model_zoo@${ESPNET_MODEL_ZOO_REF}\"" /tmp/ReazonSpeech/pkg/espnet-asr/pyproject.toml)" -eq 1 \
     && /opt/venv/bin/pip install \
        --no-cache-dir \
        -c /tmp/constraints.txt \

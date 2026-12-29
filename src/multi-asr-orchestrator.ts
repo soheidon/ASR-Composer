@@ -118,12 +118,21 @@ export type MultiAsrOrchestrationResult =
 /**
  * ASRエンジン実行スペック
  */
+export interface ReferenceSegmentBoundary {
+  speaker: string | null;
+  start: number;
+  end: number;
+}
+
 export interface MultiAsrEngineSpec {
   engineId: string;
   displayName: string;
   runTranscription: (
     mediaPath: string,
-    options?: { isCancelled?: () => boolean }
+    options?: {
+      isCancelled?: () => boolean;
+      referenceSegments?: ReferenceSegmentBoundary[];
+    }
   ) => Promise<TranscriptDocument>;
   preferredAnchorPriority?: number;
   timingGranularity?: TimingGranularity;
@@ -307,7 +316,29 @@ export async function runMultiAsrOrchestration(
     });
 
     try {
-      const doc = await engine.runTranscription(mediaPath, { isCancelled });
+      const anchorKey = options.anchorEngineId;
+      const completedAnchor = anchorKey ? successfulResults[anchorKey] : undefined;
+      const referenceSegments =
+        completedAnchor && completedAnchor.timingGranularity === "segment"
+          ? completedAnchor.document.segments
+              .filter(
+                (seg) =>
+                  Number.isFinite(seg.start) &&
+                  Number.isFinite(seg.end) &&
+                  seg.start >= 0 &&
+                  seg.end > seg.start,
+              )
+              .map((seg) => ({
+                speaker: seg.speaker ?? null,
+                start: seg.start,
+                end: seg.end,
+              }))
+          : undefined;
+      const doc = await engine.runTranscription(mediaPath, {
+        isCancelled,
+        referenceSegments:
+          referenceSegments && referenceSegments.length > 0 ? referenceSegments : undefined,
+      });
 
       // catch後のcancel / stale確認
       if (isCurrentRun && !isCurrentRun()) {

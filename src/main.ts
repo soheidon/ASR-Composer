@@ -108,6 +108,10 @@ import {
   type OllamaModelPullResult,
 } from "./ollama-models";
 import {
+  runOllamaModelBenchmark,
+  type OllamaModelBenchmarkResult,
+} from "./ollama-benchmark";
+import {
   renderEditorPage,
   renderEditor,
   bindEditorEvents,
@@ -131,6 +135,9 @@ import {
   type SavedProviderSettings,
   resolveCorrectionProviderDetailed,
   saveCorrectionSettings,
+  parseOllamaTimeoutSecs,
+  MIN_OLLAMA_TIMEOUT_SECS,
+  MAX_OLLAMA_TIMEOUT_SECS,
 } from "./correction-settings";
 import {
   applyProposal,
@@ -784,6 +791,15 @@ const settingsOllamaPage = `
                         モデル一覧を取得
                       </button>
                     </div>
+                  </div>
+                  <div class="api-field-group">
+                    <label class="api-field-label" for="ollamaTimeoutSecs">リクエストタイムアウト（秒）</label>
+                    <div class="api-baseurl-row">
+                      <input type="number" class="api-baseurl-input" id="ollamaTimeoutSecs" min="10" max="7200" step="10" placeholder="自動（通常 120 / LLM-jp-4.2 は 1800）" data-field="timeout-secs" />
+                    </div>
+                    <p class="docker-status-desc" style="margin: 6px 0 0;">
+                      下の「推奨ローカルLLMモデル」で「速度を計測」を実行すると、ばらつきや本番バッチ分の余裕を含めた値を自動計算して反映します（手動での変更や、空欄での既定値利用も可能です）。
+                    </p>
                   </div>
                   <div class="api-actions">
                     <button class="btn-test-send" type="button">
@@ -5207,6 +5223,7 @@ export async function runAsrAutoCorrection(
       model: resolved.model,
       reasoningEffort: resolved.reasoningEffort,
       thinkingMode: resolved.thinkingMode,
+      timeoutSecs: resolved.timeoutSecs,
       invokeTauri,
       isCancelled: () => !isCurrentAutoCorrectionRun(correctionRunId, generation, doc),
     });
@@ -7353,11 +7370,18 @@ async function loadOllamaSettings(navGeneration?: number, container: ParentNode 
     if (!item) return true;
 
     const saved = settings.providers["ollama"];
+    ollamaSavedOptionsCache = { ...(saved?.options ?? {}) };
 
     const baseUrlInput = item.querySelector<HTMLInputElement>('[data-field="base-url"]');
     if (baseUrlInput) {
       const baseUrl = saved?.base_url?.trim() || "http://localhost:11434";
       baseUrlInput.value = baseUrl;
+    }
+
+    const timeoutInput = item.querySelector<HTMLInputElement>('[data-field="timeout-secs"]');
+    if (timeoutInput) {
+      const parsedTimeout = parseOllamaTimeoutSecs(saved?.options?.timeout_secs);
+      timeoutInput.value = parsedTimeout !== undefined ? String(parsedTimeout) : "";
     }
 
     const modelSelect = item.querySelector<HTMLSelectElement>('[data-field="model"]');
@@ -7395,6 +7419,7 @@ async function loadOllamaSettings(navGeneration?: number, container: ParentNode 
 let ollamaSaveTimer: number | null = null;
 let ollamaSaveQueue: Promise<void> = Promise.resolve();
 let ollamaMessageTimer: number | null = null;
+let ollamaSavedOptionsCache: Record<string, string> = {};
 
 function showOllamaSaveMessage(message: string) {
   const el = document.getElementById("ollamaSaveStatus");
@@ -7415,6 +7440,7 @@ async function saveOllamaSettings() {
   const baseUrl = document.getElementById("ollamaBaseUrl") as HTMLInputElement | null;
   const modelSelect = document.getElementById("ollamaModelSelect") as HTMLSelectElement | null;
   const modelManual = document.getElementById("ollamaModelManual") as HTMLInputElement | null;
+  const timeoutInput = document.getElementById("ollamaTimeoutSecs") as HTMLInputElement | null;
 
   const baseUrlValue = baseUrl?.value.trim() ?? "";
   let modelValue = "";
@@ -7426,6 +7452,23 @@ async function saveOllamaSettings() {
     }
   }
 
+  const nextOptions: Record<string, string> = { ...ollamaSavedOptionsCache };
+  if (timeoutInput) {
+    const rawTimeout = timeoutInput.value.trim();
+    if (rawTimeout === "") {
+      delete nextOptions.timeout_secs;
+    } else {
+      const parsedTimeout = parseOllamaTimeoutSecs(rawTimeout);
+      if (parsedTimeout === undefined) {
+        showOllamaSaveMessage(
+          `${MIN_OLLAMA_TIMEOUT_SECS}〜${MAX_OLLAMA_TIMEOUT_SECS}秒の整数で入力してください`,
+        );
+        return;
+      }
+      nextOptions.timeout_secs = String(parsedTimeout);
+    }
+  }
+
   try {
     await invokeTauri("save_provider_config", {
       input: {
@@ -7433,8 +7476,10 @@ async function saveOllamaSettings() {
         envName: null,
         baseUrl: baseUrlValue,
         defaultModel: modelValue || null,
+        options: nextOptions,
       }
     });
+    ollamaSavedOptionsCache = nextOptions;
 
     showOllamaSaveMessage("自動保存済み");
     const statusBadgeEl = document.querySelector<HTMLElement>("[data-provider-id='ollama'] [data-status-badge]");
@@ -7459,6 +7504,7 @@ function bindOllamaAutoSave(container: ParentNode = document) {
   c.querySelector("#ollamaBaseUrl")?.addEventListener("change", () => { scheduleOllamaSave(); });
   c.querySelector("#ollamaModelSelect")?.addEventListener("change", () => { scheduleOllamaSave(); });
   c.querySelector("#ollamaModelManual")?.addEventListener("change", () => { scheduleOllamaSave(); });
+  c.querySelector("#ollamaTimeoutSecs")?.addEventListener("change", () => { scheduleOllamaSave(); });
 }
 
 function bindOllamaFetchButton(container: ParentNode = document) {
@@ -7747,13 +7793,19 @@ async function ensureOllamaModelPullListener(): Promise<void> {
   await ollamaModelPullListenerPromise;
 }
 
+let ollamaBenchmarkingModel: string | null = null;
+const ollamaBenchmarkResultsCache = new Map<string, OllamaModelBenchmarkResult>();
+
 function renderAndBindOllamaModels(
   modelsContainer: HTMLElement,
   rootContainer: ParentNode,
   catalog: OllamaModelCatalogResponse,
 ): void {
   ollamaModelsCatalogCache = catalog;
-  modelsContainer.innerHTML = renderOllamaModelsSection(catalog, ollamaModelPullProgressCache);
+  modelsContainer.innerHTML = renderOllamaModelsSection(catalog, ollamaModelPullProgressCache, {
+    benchmarkingModel: ollamaBenchmarkingModel,
+    benchmarkResults: ollamaBenchmarkResultsCache,
+  });
   bindOllamaModelButtons(modelsContainer, rootContainer);
 }
 
@@ -7941,6 +7993,58 @@ function bindOllamaModelButtons(modelsContainer: HTMLElement, rootContainer: Par
       },
       { once: true },
     );
+  });
+
+  modelsContainer.querySelectorAll<HTMLButtonElement>("[data-ollama-model-benchmark]").forEach((btn) => {
+    btn.addEventListener(
+      "click",
+      async () => {
+        const model = btn.dataset.ollamaModelBenchmark;
+        if (!model || ollamaBenchmarkingModel != null) return;
+        const catalog = ollamaModelsCatalogCache;
+        if (!catalog || !catalog.serviceRunning || catalog.isRemoteEndpoint) return;
+        const baseUrl = getOllamaBaseUrlValue(rootContainer);
+        const timeoutInput = document.getElementById("ollamaTimeoutSecs") as HTMLInputElement | null;
+        const configuredTimeout = parseOllamaTimeoutSecs(timeoutInput?.value);
+        ollamaBenchmarkingModel = model;
+        renderAndBindOllamaModels(modelsContainer, rootContainer, catalog);
+        try {
+          const result = await runOllamaModelBenchmark({
+            baseUrl,
+            modelTag: model,
+            timeoutSecs: configuredTimeout,
+            invokeTauri,
+          });
+          ollamaBenchmarkResultsCache.set(model, result);
+          if (result.status === "ok" && result.recommendedTimeoutSecs != null) {
+            const targetInput = document.getElementById("ollamaTimeoutSecs") as HTMLInputElement | null;
+            if (targetInput) {
+              targetInput.value = String(result.recommendedTimeoutSecs);
+              scheduleOllamaSave();
+              showOllamaSaveMessage(`計測結果から ${result.recommendedTimeoutSecs}秒 を自動反映しました`);
+            }
+          }
+        } finally {
+          ollamaBenchmarkingModel = null;
+          if (modelsContainer.isConnected && ollamaModelsCatalogCache) {
+            renderAndBindOllamaModels(modelsContainer, rootContainer, ollamaModelsCatalogCache);
+          }
+        }
+      },
+      { once: true },
+    );
+  });
+
+  modelsContainer.querySelectorAll<HTMLButtonElement>("[data-ollama-apply-timeout]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const secs = parseOllamaTimeoutSecs(btn.dataset.ollamaApplyTimeout);
+      if (secs === undefined) return;
+      const timeoutInput = document.getElementById("ollamaTimeoutSecs") as HTMLInputElement | null;
+      if (!timeoutInput) return;
+      timeoutInput.value = String(secs);
+      scheduleOllamaSave();
+      showOllamaSaveMessage(`タイムアウトを ${secs} 秒に反映中…`);
+    });
   });
 }
 
@@ -8417,6 +8521,30 @@ function bindLocalAsrDelegation(container: ParentNode = document): void {
       return;
     }
 
+    if (target.hasAttribute("data-copy-install-error")) {
+      const engine = target.dataset.copyInstallError;
+      const errorDetail = engine ? localAsrInstallStates.get(engine)?.errorDetail : undefined;
+      if (errorDetail) {
+        const originalHtml = target.innerHTML;
+        void (async () => {
+          try {
+            await navigator.clipboard.writeText(errorDetail);
+            if (target.isConnected) {
+              target.textContent = "コピーしました";
+              setTimeout(() => {
+                if (target.isConnected) {
+                  target.innerHTML = originalHtml;
+                }
+              }, 1500);
+            }
+          } catch (copyErr) {
+            console.error("Failed to copy local ASR install error log:", copyErr);
+          }
+        })();
+      }
+      return;
+    }
+
     if (target.hasAttribute("data-uninstall-engine")) {
       const engine = target.dataset.uninstallEngine;
       if (engine) {
@@ -8438,6 +8566,17 @@ async function handleLocalAsrInstall(engine: string, _btn: HTMLButtonElement): P
   } finally {
     localAsrInstallPromises.delete(engine);
   }
+}
+
+const MAX_LOCAL_ASR_ERROR_DETAIL_CHARS = 16_000;
+const LOCAL_ASR_ERROR_TRUNCATION_PREFIX = "...(先頭を省略しました)\n";
+
+function formatLocalAsrInstallErrorDetail(error: unknown): string | undefined {
+  const raw = (error instanceof Error ? error.message : String(error)).trim();
+  if (!raw) return undefined;
+  if (raw.length <= MAX_LOCAL_ASR_ERROR_DETAIL_CHARS) return raw;
+  const tailLen = MAX_LOCAL_ASR_ERROR_DETAIL_CHARS - LOCAL_ASR_ERROR_TRUNCATION_PREFIX.length;
+  return `${LOCAL_ASR_ERROR_TRUNCATION_PREFIX}${raw.slice(-tailLen)}`;
 }
 
 async function doLocalAsrInstall(engine: string): Promise<void> {
@@ -8487,6 +8626,7 @@ async function doLocalAsrInstall(engine: string): Promise<void> {
       status: "failed",
       progress: localAsrInstallStates.get(engine)?.progress ?? 0,
       message: "インストールに失敗しました",
+      errorDetail: formatLocalAsrInstallErrorDetail(e),
     });
 
     if (currentPage === "settings-docker") {

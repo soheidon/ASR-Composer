@@ -2835,6 +2835,40 @@ async fn prepare_job(
     ).await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceSegmentInput {
+    #[serde(default)]
+    pub speaker: Option<String>,
+    pub start: f64,
+    pub end: f64,
+}
+
+fn validate_reference_segments(segments: &[ReferenceSegmentInput]) -> Vec<ReferenceSegmentInput> {
+    let mut cleaned: Vec<ReferenceSegmentInput> = segments
+        .iter()
+        .filter(|s| s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end > s.start)
+        .cloned()
+        .collect();
+    cleaned.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.end.partial_cmp(&b.end).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut deduped: Vec<ReferenceSegmentInput> = Vec::with_capacity(cleaned.len());
+    for seg in cleaned {
+        let is_dup = deduped
+            .last()
+            .map(|prev| prev.start == seg.start && prev.end == seg.end)
+            .unwrap_or(false);
+        if !is_dup {
+            deduped.push(seg);
+        }
+    }
+    deduped
+}
+
 #[tauri::command]
 async fn local_asr_transcribe(
     app: tauri::AppHandle,
@@ -2846,6 +2880,7 @@ async fn local_asr_transcribe(
     save_to_disk: Option<bool>,
     output_file_name: Option<String>,
     allow_overwrite: Option<bool>,
+    reference_segments: Option<Vec<ReferenceSegmentInput>>,
 ) -> Result<TranscriptionResult, String> {
     // 1. Job ID validation
     validate_job_id(&job_id)?;
@@ -2856,7 +2891,7 @@ async fn local_asr_transcribe(
         Err(e) => return Err(format!("ジョブ登録エラー: {e}")),
     };
 
-    let prepared = match prepare_job(
+    let mut prepared = match prepare_job(
         &app,
         &ctrl,
         &job_id,
@@ -2878,6 +2913,24 @@ async fn local_asr_transcribe(
             return Err(e);
         }
     };
+
+    // 話者分離オフの ReazonSpeech では、Multi-ASR 基準エンジンのセグメント境界を共有する（案C: Part A）
+    if prepared.target_engine == "reazonspeech" && !prepared.settings.speaker_diarization {
+        if let Some(raw_refs) = reference_segments.as_deref() {
+            let valid_refs = validate_reference_segments(raw_refs);
+            if !valid_refs.is_empty() {
+                let ref_path = prepared.work_dir.join("tmp").join("reference_segments.json");
+                if let Ok(json) = serde_json::to_string_pretty(&valid_refs) {
+                    if fs::write(&ref_path, json).is_ok() {
+                        prepared.full_env_vars.push((
+                            "REFERENCE_SEGMENTS_JSON".to_string(),
+                            "/work/tmp/reference_segments.json".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     // 保存先コンテキスト情報をJobControlInnerに記録（再試行ドライバが同宛先を使用するため）
     {
@@ -12247,6 +12300,24 @@ mod tests {
         let map: std::collections::HashMap<String, String> = vars.into_iter().collect();
         assert_eq!(map.get("ENABLE_DIARIZATION").map(|s| s.as_str()), Some("1"));
         assert_eq!(map.get("NUM_SPEAKERS").map(|s| s.as_str()), Some("2"));
+    }
+
+    #[test]
+    fn validate_reference_segments_filters_sorts_and_dedups() {
+        let input = vec![
+            ReferenceSegmentInput { speaker: None, start: 5.0, end: 8.0 },
+            ReferenceSegmentInput { speaker: Some("S1".into()), start: -1.0, end: 2.0 },
+            ReferenceSegmentInput { speaker: None, start: f64::NAN, end: 3.0 },
+            ReferenceSegmentInput { speaker: None, start: 4.0, end: 4.0 },
+            ReferenceSegmentInput { speaker: None, start: 1.0, end: 3.0 },
+            ReferenceSegmentInput { speaker: Some("S2".into()), start: 1.0, end: 3.0 },
+        ];
+        let out = validate_reference_segments(&input);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].start, 1.0);
+        assert_eq!(out[0].end, 3.0);
+        assert_eq!(out[1].start, 5.0);
+        assert_eq!(out[1].end, 8.0);
     }
 
     #[test]

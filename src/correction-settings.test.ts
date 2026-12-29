@@ -3,6 +3,7 @@ import {
   resolveCorrectionProvider,
   resolveCorrectionProviderDetailed,
   saveCorrectionSettings,
+  parseOllamaTimeoutSecs,
   type SavedAppSettings,
 } from "./correction-settings";
 
@@ -249,6 +250,56 @@ describe("correction-settings.ts", () => {
             useBackground: true,
           },
         });
+      }
+    });
+
+    it("parseOllamaTimeoutSecs は 10〜7200 の整数のみ受け入れる", () => {
+      expect(parseOllamaTimeoutSecs(undefined)).toBeUndefined();
+      expect(parseOllamaTimeoutSecs(null)).toBeUndefined();
+      expect(parseOllamaTimeoutSecs("")).toBeUndefined();
+      expect(parseOllamaTimeoutSecs("0")).toBeUndefined();
+      expect(parseOllamaTimeoutSecs("9")).toBeUndefined();
+      expect(parseOllamaTimeoutSecs("10")).toBe(10);
+      expect(parseOllamaTimeoutSecs("1800")).toBe(1800);
+      expect(parseOllamaTimeoutSecs("7200")).toBe(7200);
+      expect(parseOllamaTimeoutSecs("7201")).toBeUndefined();
+      expect(parseOllamaTimeoutSecs("abc")).toBeUndefined();
+      expect(parseOllamaTimeoutSecs("12.5")).toBeUndefined();
+    });
+
+    it("resolveCorrectionProviderDetailed は ollama の有効な timeout_secs のみ timeoutSecs として返す", async () => {
+      const validInvoke = vi.fn().mockResolvedValue({
+        providers: {
+          ollama: {
+            base_url: "http://localhost:11434",
+            default_model: "gemma4:26b",
+            options: { timeout_secs: "900" },
+          },
+        },
+        correction_provider: "ollama",
+        correction_model: "gemma4:26b",
+      });
+      const validRes = await resolveCorrectionProviderDetailed(validInvoke as any);
+      expect(validRes.status).toBe("ready");
+      if (validRes.status === "ready") {
+        expect(validRes.provider.timeoutSecs).toBe(900);
+      }
+
+      const invalidInvoke = vi.fn().mockResolvedValue({
+        providers: {
+          ollama: {
+            base_url: "http://localhost:11434",
+            default_model: "gemma4:26b",
+            options: { timeout_secs: "5" },
+          },
+        },
+        correction_provider: "ollama",
+        correction_model: "gemma4:26b",
+      });
+      const invalidRes = await resolveCorrectionProviderDetailed(invalidInvoke as any);
+      expect(invalidRes.status).toBe("ready");
+      if (invalidRes.status === "ready") {
+        expect(invalidRes.provider.timeoutSecs).toBeUndefined();
       }
     });
   });

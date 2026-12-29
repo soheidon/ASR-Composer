@@ -485,6 +485,8 @@ try:
         trust_remote_code=True,
         return_timestamps=True,
         torch_dtype=torch_dtype,
+        chunk_length_s=20,
+        stride_length_s=(3, 3),
     )
 except Exception as e:
     log(f"[FATAL ERROR] Whisperモデルロード中に例外発生:\n{traceback.format_exc()}")

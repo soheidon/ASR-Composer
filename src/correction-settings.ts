@@ -61,8 +61,27 @@ export interface ResolvedCorrectionProvider {
   mode: CorrectionMode;
   reasoningEffort?: string;
   thinkingMode?: string;
+  timeoutSecs?: number;
   useDictionary: boolean;
   useBackground: boolean;
+}
+
+export const MIN_OLLAMA_TIMEOUT_SECS = 10;
+export const MAX_OLLAMA_TIMEOUT_SECS = 7200;
+
+export function parseOllamaTimeoutSecs(raw: string | undefined | null): number | undefined {
+  if (raw == null) return undefined;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_OLLAMA_TIMEOUT_SECS ||
+    parsed > MAX_OLLAMA_TIMEOUT_SECS
+  ) {
+    return undefined;
+  }
+  return parsed;
 }
 
 async function defaultInvokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -136,6 +155,10 @@ export async function resolveCorrectionProviderDetailed(
 
   const reasoningEffort = providerSettings?.options?.reasoning_effort?.trim() || undefined;
   const thinkingMode = providerSettings?.options?.thinking_mode?.trim() || undefined;
+  const timeoutSecs =
+    providerId === "ollama"
+      ? parseOllamaTimeoutSecs(providerSettings?.options?.timeout_secs)
+      : undefined;
 
   // 3. correction_mode の解決（無効値・旧設定は "standard" にフォールバック）
   let mode: CorrectionMode = DEFAULT_CORRECTION_MODE;
@@ -158,6 +181,7 @@ export async function resolveCorrectionProviderDetailed(
       mode,
       reasoningEffort,
       thinkingMode,
+      timeoutSecs,
       useDictionary: settings?.correction_use_dictionary !== false,
       useBackground: settings?.correction_use_background !== false,
     },

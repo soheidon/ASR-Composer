@@ -161,7 +161,7 @@ export function updateStartButtonsDomState(): void {
     cancelMultiBtn.disabled = !isMultiRunning;
     const cancelLabel = cancelMultiBtn.querySelector("span:last-child");
     if (cancelLabel) {
-      cancelLabel.textContent = "Multi-ASR中止";
+      cancelLabel.textContent = "中止";
     }
   }
   const retryCompareBtn = document.getElementById("btnRetryMultiAsrCompareCorrection") as HTMLButtonElement | null;
@@ -1429,7 +1429,13 @@ export function createMultiAsrEnginesByOrder(
     engineId: choiceId,
     displayName,
     timingGranularity,
-    runTranscription: async (mediaPath: string) => {
+    runTranscription: async (
+      mediaPath: string,
+      runOptions?: {
+        isCancelled?: () => boolean;
+        referenceSegments?: Array<{ speaker: string | null; start: number; end: number }>;
+      },
+    ) => {
       const currentEngineJobId = crypto.randomUUID();
       onJobIdChange?.(currentEngineJobId, choiceId);
       try {
@@ -1520,6 +1526,12 @@ export function createMultiAsrEnginesByOrder(
             transcriptTextWithoutTiming: transcript,
           };
         }
+        const refSegments =
+          engineId === "reazonspeech" &&
+          Array.isArray(runOptions?.referenceSegments) &&
+          runOptions.referenceSegments.length > 0
+            ? runOptions.referenceSegments
+            : undefined;
         const res = await invokeFn<{ document?: TranscriptDocument }>("local_asr_transcribe", {
           jobId: currentEngineJobId,
           audioPath: mediaPath,
@@ -1527,6 +1539,7 @@ export function createMultiAsrEnginesByOrder(
           outputFormats: ["txt", "vtt"],
           engine: engineId,
           saveToDisk: false,
+          ...(refSegments ? { referenceSegments: refSegments } : {}),
         });
         if (!res || !res.document) {
           throw new Error(`${displayName} の Document が生成されませんでした`);
@@ -1751,6 +1764,7 @@ export async function startMultiAsrFromUi(options: StartMultiAsrUiOptions = {}):
             model: resolved.model,
             reasoningEffort: resolved.reasoningEffort,
             thinkingMode: resolved.thinkingMode,
+            timeoutSecs: resolved.timeoutSecs,
             invokeTauri: invokeFn,
           });
         } catch (e) {
@@ -1969,6 +1983,7 @@ export async function retryMultiAsrCompareCorrectionFromUi(
         model: resolved.model,
         reasoningEffort: resolved.reasoningEffort,
         thinkingMode: resolved.thinkingMode,
+        timeoutSecs: resolved.timeoutSecs,
         invokeTauri: invokeFn,
       });
     } else {

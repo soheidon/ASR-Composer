@@ -8129,6 +8129,253 @@ describe("Persistent Workspace DOM Retention", () => {
     expect(Array.from(modelSelect.options).map((o) => o.value)).toEqual(cliOptionsSnapshot);
     expect(Array.from(modelSelect.options).map((o) => o.value)).not.toContain("stale-ollama-model");
   });
+
+  it("Section 20: restores, saves (preserving other options), rejects invalid, and clears #ollamaTimeoutSecs", async () => {
+    resetMountedPagesForTest();
+    const savedCalls: Array<Record<string, unknown>> = [];
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          providers: {
+            ollama: {
+              base_url: "http://localhost:11434",
+              default_model: "gemma4:26b",
+              options: {
+                reasoning_effort: "medium",
+                timeout_secs: "900",
+              },
+            },
+          },
+        };
+      }
+      if (cmd === "save_provider_config") {
+        savedCalls.push(args.input);
+        return undefined;
+      }
+      if (cmd === "ollama_runtime_get_status") {
+        return { installed: true, serviceRunning: false, updateChecked: false, updateAvailable: false };
+      }
+      if (cmd === "ollama_models_get_catalog") {
+        return { serviceRunning: false, isRemoteEndpoint: false, activePullId: null, activePullModel: null, models: [], error: null };
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-ollama");
+    const timeoutInput = document.getElementById("ollamaTimeoutSecs") as HTMLInputElement;
+    const statusEl = document.getElementById("ollamaSaveStatus") as HTMLElement;
+    expect(timeoutInput).not.toBeNull();
+    expect(timeoutInput.value).toBe("900");
+
+    // Valid update preserves other options
+    timeoutInput.value = "1200";
+    timeoutInput.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(savedCalls.length).toBe(1), { timeout: 1500 });
+    expect(savedCalls[0].options).toEqual({
+      reasoning_effort: "medium",
+      timeout_secs: "1200",
+    });
+
+    // Invalid value is rejected without calling save_provider_config
+    timeoutInput.value = "5";
+    timeoutInput.dispatchEvent(new Event("change"));
+    await vi.waitFor(
+      () => expect(statusEl.textContent).toContain("10〜7200秒の整数で入力してください"),
+      { timeout: 1500 },
+    );
+    expect(savedCalls.length).toBe(1);
+
+    // Empty string clears timeout_secs while preserving other options
+    timeoutInput.value = "";
+    timeoutInput.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(savedCalls.length).toBe(2), { timeout: 1500 });
+    expect(savedCalls[1].options).toEqual({
+      reasoning_effort: "medium",
+    });
+  });
+
+  it("Section 23: auto-applies recommended timeout on benchmark success and preserves value on failure", async () => {
+    resetMountedPagesForTest();
+    const savedCalls: Array<Record<string, unknown>> = [];
+    let shouldFail = false;
+    setTauriInvokeForTest((async (cmd: string, args?: any) => {
+      if (cmd === "load_api_settings") {
+        return {
+          providers: {
+            ollama: {
+              base_url: "http://localhost:11434",
+              default_model: "qwen3.5:9b",
+              options: {
+                reasoning_effort: "medium",
+                timeout_secs: "300",
+              },
+            },
+          },
+        };
+      }
+      if (cmd === "save_provider_config") {
+        savedCalls.push(args.input);
+        return undefined;
+      }
+      if (cmd === "ollama_runtime_get_status") {
+        return { installed: true, serviceRunning: true, updateChecked: false, updateAvailable: false };
+      }
+      if (cmd === "ollama_models_get_catalog") {
+        return {
+          serviceRunning: true,
+          isRemoteEndpoint: false,
+          activePullId: null,
+          activePullModel: null,
+          models: [
+            {
+              id: "qwen3.5-9b",
+              modelTag: "qwen3.5:9b",
+              displayName: "Qwen 3.5 9B",
+              quantization: "標準量子化",
+              description: "テストモデル",
+              approxSizeLabel: "約 6.6 GB",
+              recommendedRamLabel: "16 GB 以上",
+              installed: true,
+              installedSizeBytes: 6600000000,
+              parameterSize: "9B",
+              quantizationLevel: "Q4_K_M",
+            },
+          ],
+          error: null,
+        };
+      }
+      if (cmd === "call_ollama_chat") {
+        if (shouldFail) {
+          throw new Error("benchmark failed");
+        }
+        return {
+          message: { content: JSON.stringify({ proposals: [] }) },
+          done_reason: "stop",
+          eval_count: 100,
+          eval_duration: 4_000_000_000,
+          load_duration: 2_000_000_000,
+        };
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-ollama");
+    const timeoutInput = document.getElementById("ollamaTimeoutSecs") as HTMLInputElement;
+    expect(timeoutInput.value).toBe("300");
+
+    // 1. Success -> auto-applies recommendedTimeoutSecs (eval=4s * 5 * 3 + 2 + 60 = 122 -> 180s) & schedules save
+    const benchBtnOk = document.querySelector<HTMLButtonElement>('[data-ollama-model-benchmark="qwen3.5:9b"]');
+    expect(benchBtnOk).not.toBeNull();
+    benchBtnOk!.click();
+    await vi.waitFor(() => expect(timeoutInput.value).toBe("180"), { timeout: 1500 });
+    await vi.waitFor(() => expect(savedCalls.length).toBe(1), { timeout: 1500 });
+    expect(savedCalls[0].options).toEqual({
+      reasoning_effort: "medium",
+      timeout_secs: "180",
+    });
+
+    // 2. Failure -> does NOT overwrite timeoutInput or call save_provider_config
+    shouldFail = true;
+    const benchBtnErr = document.querySelector<HTMLButtonElement>('[data-ollama-model-benchmark="qwen3.5:9b"]');
+    expect(benchBtnErr).not.toBeNull();
+    benchBtnErr!.click();
+    await vi.waitFor(
+      () => expect(document.body.textContent).toContain("benchmark failed"),
+      { timeout: 1500 },
+    );
+    expect(timeoutInput.value).toBe("180");
+    expect(savedCalls.length).toBe(1);
+  });
+
+  it("Section 24: scopes scroll fix to #page-transcribe .main-content and bounds .app-log-textarea height", async () => {
+    const builtinFs = await ((globalThis as any).process as { getBuiltinModule: (name: string) => unknown }).getBuiltinModule("node:fs") as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const cssText = builtinFs.readFileSync("src/styles.css", "utf8");
+    expect(cssText).toMatch(/#page-transcribe\s+\.main-content\s*\{[^}]*min-height:\s*0;[^}]*align-items:\s*flex-start;/s);
+    expect(cssText).toMatch(/\.content-wrapper\.transcribe-layout\s*\{[^}]*padding-bottom:\s*48px;/s);
+    expect(cssText).toMatch(/\.app-log-textarea\s*\{[^}]*max-height:\s*50vh;[^}]*overflow-y:\s*auto;[^}]*box-sizing:\s*border-box;/s);
+  });
+
+  it("Section 26: shows tail-truncated error log and copies it when local_asr_install fails", async () => {
+    const tailMarker = "TAIL_BUILD_ERROR_12345";
+    const hugeError = `START\n${"x".repeat(17_000)}\n${tailMarker}`;
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    setTauriInvokeForTest((async (command: string) => {
+      if (command === "docker_check_status") {
+        return {
+          cliFound: true,
+          cliVersion: "27.0.0",
+          daemonRunning: true,
+          serverVersion: "27.0.0",
+          desktopFound: true,
+          cliPath: "docker",
+          desktopPath: null,
+          errorKind: null,
+          errorMessage: null,
+          dockerContext: "desktop-linux",
+          wingetAvailable: true,
+        };
+      }
+      if (command === "local_asr_get_compute_mode") {
+        return { mode: "auto", resolvedVariant: "gpu", gpuAvailable: true, gpuName: "RTX", reason: "ok" };
+      }
+      if (command === "local_asr_get_status" || command === "local_asr_get_status_fast") {
+        return [
+          {
+            engine: "reazonspeech",
+            displayName: "ReazonSpeech",
+            description: "日本語音声認識",
+            dockerAvailable: true,
+            dockerRunning: true,
+            installed: false,
+            needsUpdate: false,
+            environmentVersion: null,
+            expectedEnvironmentVersion: "2",
+            imageName: "asr-reazonspeech:gpu",
+            modelName: "reazonspeech",
+            computeVariant: "gpu",
+          },
+        ];
+      }
+      if (command === "local_asr_install") {
+        throw new Error(hugeError);
+      }
+      return undefined;
+    }) as any);
+
+    await navigateTo("settings-docker");
+    const installBtn = await vi.waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-install-engine="reazonspeech"]');
+      expect(btn).not.toBeNull();
+      return btn!;
+    }, { timeout: 1500 });
+
+    installBtn.click();
+
+    const pre = await vi.waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".local-asr-error-log");
+      expect(el).not.toBeNull();
+      return el!;
+    }, { timeout: 1500 });
+
+    const renderedText = pre.textContent ?? "";
+    expect(renderedText.startsWith("...(先頭を省略しました)\n")).toBe(true);
+    expect(renderedText.length).toBeLessThanOrEqual(16_000);
+    expect(renderedText).toContain(tailMarker);
+    expect(renderedText).not.toContain("START\n");
+
+    const copyBtn = document.querySelector<HTMLButtonElement>('[data-copy-install-error="reazonspeech"]');
+    expect(copyBtn).not.toBeNull();
+    copyBtn!.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1), { timeout: 1500 });
+    expect(writeText.mock.calls[0][0]).toBe(renderedText);
+  });
 });
 
 

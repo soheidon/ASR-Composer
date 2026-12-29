@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """全体制御 (macOS ネイティブ実行): diarize -> transcribe -> 出力"""
 import json
+import math
 import os
 import subprocess
 import sys
@@ -14,6 +15,59 @@ WORK_OUTPUT = os.environ.get("WORK_OUTPUT") or os.environ["ASR_OUTPUT_DIR"]
 WORK_TMP = os.environ.get("WORK_TMP") or os.environ["ASR_TMP_DIR"]
 INPUT_FILENAME = os.environ["INPUT_FILENAME"]
 ASR_ENGINE = os.environ.get("ASR_ENGINE", "reazonspeech")
+
+
+def load_valid_reference_segments(ref_path, work_tmp, duration_sec):
+    """WORK_TMP 配下の参照セグメントJSONを検証・クランプ・重複除外して返す。"""
+    if not ref_path or not isinstance(duration_sec, (int, float)) or not math.isfinite(duration_sec) or duration_sec <= 0:
+        return None
+    try:
+        real_tmp = os.path.realpath(work_tmp)
+        real_ref = os.path.realpath(ref_path)
+        if os.path.commonpath([real_tmp, real_ref]) != real_tmp:
+            return None
+        if not os.path.isfile(real_ref):
+            return None
+        with open(real_ref, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(raw, list) or not raw:
+        return None
+
+    cleaned = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        start = item.get("start")
+        end = item.get("end")
+        if isinstance(start, bool) or isinstance(end, bool):
+            continue
+        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        c_start = max(0.0, min(float(duration_sec), float(start)))
+        c_end = max(0.0, min(float(duration_sec), float(end)))
+        if c_end <= c_start:
+            continue
+        speaker = item.get("speaker")
+        if speaker is not None and not isinstance(speaker, str):
+            speaker = None
+        cleaned.append({"speaker": speaker, "start": c_start, "end": c_end})
+
+    if not cleaned:
+        return None
+    cleaned.sort(key=lambda s: (s["start"], s["end"]))
+    deduped = []
+    seen = set()
+    for seg in cleaned:
+        key = (seg["start"], seg["end"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(seg)
+    return deduped or None
 
 
 def main():
@@ -51,13 +105,22 @@ def main():
         audio = AudioSegment.from_wav(wav_path)
         duration_sec = len(audio) / 1000.0
 
-        single_segment = [{
-            "speaker": None,
-            "start": 0.0,
-            "end": duration_sec,
-        }]
+        ref_segments = load_valid_reference_segments(
+            os.environ.get("REFERENCE_SEGMENTS_JSON"),
+            WORK_TMP,
+            duration_sec,
+        )
+        if ref_segments:
+            print(f"[INFO] 参照セグメント境界を使用します（{len(ref_segments)}区間）", flush=True)
+            segments_payload = ref_segments
+        else:
+            segments_payload = [{
+                "speaker": None,
+                "start": 0.0,
+                "end": duration_sec,
+            }]
         with open(segments_json, "w", encoding="utf-8") as f:
-            json.dump(single_segment, f, ensure_ascii=False, indent=2)
+            json.dump(segments_payload, f, ensure_ascii=False, indent=2)
 
     print("[2/4] 音声認識中...", flush=True)
     transcribe_script = ROOT_DIR / ASR_ENGINE / "transcribe.py"

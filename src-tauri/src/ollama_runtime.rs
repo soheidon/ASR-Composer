@@ -867,7 +867,7 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         model_tag: "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
         display_name: "LLM-jp-4.2 8B",
         quantization: "4bit (Q4_K_M)",
-        description: "国立情報学研究所が開発した日本語重視のローカルモデル。GPUを搭載していないPCでの利用候補です。CPU実行時は処理に時間がかかる場合があります（推奨システムメモリはアプリ側の目安で、文脈長などに応じて追加メモリを使用します）。",
+        description: "国立情報学研究所が開発した日本語重視のローカルモデル。Thinking モデルのため Ollama では思考出力を無効化できず、GPU環境でも処理に時間がかかります（CPU実行時はさらに長時間になる場合があります）。安定動作のため自動で小バッチ（5件）＋長めの上限時間（1800秒）で実行します（推奨システムメモリはアプリ側の目安で、文脈長などに応じて追加メモリを使用します）。",
         approx_size_label: "約 5.5 GB",
         recommended_ram_label: "16 GB 以上",
         gpu_note: Some("必須ではありません"),

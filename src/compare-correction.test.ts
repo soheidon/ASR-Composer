@@ -4,6 +4,8 @@ import {
   validateCompareCorrectionBatchOutput,
   runCompareCorrection,
   OllamaCompareCorrectionProvider,
+  extractDictionaryMatchHints,
+  stripTrailingPeriodForContinuation,
   type CompareCorrectionItem,
   type CompareCorrectionProvider,
 } from "./compare-correction";
@@ -432,6 +434,40 @@ describe("compare-correction.ts", () => {
     await expect(p2.correctBatch(baseReq)).rejects.toThrow("done_reason: length, eval_count: 579");
   });
 
+  it("llm-jp-4.2-8b-thinking では think を未送信にし、recommendedChunkSize=5・numPredict=4096・timeoutSecs=1800 を既定適用する", async () => {
+    const { OllamaCompareCorrectionProvider } = await import("./compare-correction");
+    const mockInvoke = vi.fn().mockResolvedValue({
+      message: { content: JSON.stringify({ corrections: [{ segmentId: "gword-1", correctedText: "今日" }] }) },
+    });
+    const provider = new OllamaCompareCorrectionProvider({
+      providerId: "ollama",
+      baseUrl: "http://localhost:11434",
+      model: "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
+      invokeTauri: mockInvoke as any,
+    });
+    expect(provider.recommendedChunkSize).toBe(5);
+    await provider.correctBatch({
+      anchorEngineId: "e1",
+      partnerEngineId: "e2",
+      targets: [
+        {
+          segmentId: "gword-1",
+          start: 0,
+          end: 1,
+          speaker: "S1",
+          anchorEngineId: "e1",
+          anchorText: "きょう",
+          partnerCandidates: [],
+        },
+      ],
+      unalignedPartnerSegments: [],
+    });
+    const sentInput = mockInvoke.mock.calls[0][1].input;
+    expect("think" in sentInput).toBe(false);
+    expect(sentInput.options.num_predict).toBe(4096);
+    expect(sentInput.timeoutSecs).toBe(1800);
+  });
+
   describe("Feature 20: mode directive, homophone context guidance, and batch contextBefore/contextAfter", () => {
     it("includes buildCorrectionModeDirective and homophone context correction instruction in system prompt", async () => {
       let capturedMessages: Array<{ role: string; content: string }> = [];
@@ -777,6 +813,252 @@ describe("compare-correction.ts", () => {
       expect(ids).toContain("target-compound");
       expect(ids).toContain("target-context");
       expect(ids).not.toContain("noise-119");
+    });
+  });
+
+  describe("Section 25 (案C Part B): alignContinuousTextToAnchors", () => {
+    it("aligns skewed continuous partner text monotonically without dropping or duplicating chars", async () => {
+      const { alignContinuousTextToAnchors } = await import("./compare-correction");
+      const anchors = [
+        { start: 0, end: 10, text: "今日は精神科の臨床でよく使われる基本的な用語について整理します" },
+        { start: 10, end: 12, text: "見当識が保てなくなるせん妄が挙げられます" },
+        { start: 12, end: 15, text: "さらに外部からの刺激にほとんど反応せず動かなくなる" },
+      ];
+      // Intentionally skewed speaking rate & ASR typos (検討式 / 専門)
+      const partnerText =
+        "今日は精神科の臨床でよく使われる基本的な用語について整理します。見当識が保てなくなるせん妄が挙げられます。さらに外部からの刺激にほとんど反応せず動かなくなる。";
+
+      const slices = alignContinuousTextToAnchors(anchors, partnerText);
+      expect(slices).toHaveLength(3);
+      // Partition invariant: exact concatenation == original partnerText (no drop, no dup)
+      expect(slices.join("")).toBe(partnerText);
+      expect(slices[0]).toContain("基本的な用語");
+      expect(slices[1]).toContain("見当識");
+      expect(slices[2]).toContain("外部からの刺激");
+    });
+
+    it("handles empty text and single anchor cleanly", async () => {
+      const { alignContinuousTextToAnchors } = await import("./compare-correction");
+      expect(alignContinuousTextToAnchors([{ start: 0, end: 2, text: "a" }], "hello")).toEqual(["hello"]);
+      expect(
+        alignContinuousTextToAnchors(
+          [
+            { start: 0, end: 1, text: "a" },
+            { start: 1, end: 2, text: "b" },
+          ],
+          "",
+        ),
+      ).toEqual(["", ""]);
+    });
+
+    it("realigns single coarse partner segment inside buildCompareCorrectionInput", async () => {
+      const { buildCompareCorrectionInput } = await import("./compare-correction");
+      const anchorDoc = {
+        schemaVersion: 1,
+        mediaPath: "a.wav",
+        mediaFileName: "a.wav",
+        createdAt: "2026-12-29T00:00:00Z",
+        updatedAt: "2026-12-29T00:00:00Z",
+        language: "ja",
+        sourceEngine: "local:kotoba-whisper",
+        sourceRunId: "r1",
+        segments: [
+          {
+            id: "seg-1",
+            start: 0,
+            end: 5,
+            text: "検討式が保てなくなる専門が挙げられます",
+            originalText: "検討式が保てなくなる専門が挙げられます",
+            status: "raw",
+            speaker: null,
+            originalSpeaker: null,
+            sourceEngine: "local:kotoba-whisper",
+            sourceSegmentId: "seg-1",
+            sourceRunId: "r1",
+          },
+          {
+            id: "seg-2",
+            start: 5,
+            end: 10,
+            text: "さらに外部からの刺激にほとんど反応せず動かなくなる",
+            originalText: "さらに外部からの刺激にほとんど反応せず動かなくなる",
+            status: "raw",
+            speaker: null,
+            originalSpeaker: null,
+            sourceEngine: "local:kotoba-whisper",
+            sourceSegmentId: "seg-2",
+            sourceRunId: "r1",
+          },
+        ],
+      };
+      const partnerSeg = {
+        id: "p-1",
+        start: 0,
+        end: 10,
+        text: "見当識が保てなくなるせん妄が挙げられます。さらに外部からの刺激にほとんど反応せず動かなくなる。",
+        originalText: "見当識が保てなくなるせん妄が挙げられます。さらに外部からの刺激にほとんど反応せず動かなくなる。",
+        status: "raw",
+        speaker: null,
+        originalSpeaker: null,
+        sourceEngine: "local:reazonspeech",
+        sourceSegmentId: "p-1",
+        sourceRunId: "r2",
+      };
+      const session = {
+        sessionId: "s1",
+        mediaPath: "a.wav",
+        expectedDurationSec: 10,
+        anchorEngineId: "local:kotoba-whisper",
+        results: {
+          "local:kotoba-whisper": {
+            engineId: "local:kotoba-whisper",
+            displayName: "Kotoba",
+            completedAt: "2026-12-29T00:00:00Z",
+            durationSec: 10,
+            timingGranularity: "segment",
+            document: anchorDoc,
+          },
+          "local:reazonspeech": {
+            engineId: "local:reazonspeech",
+            displayName: "Reazon",
+            completedAt: "2026-12-29T00:00:00Z",
+            durationSec: 10,
+            timingGranularity: "segment",
+            document: { ...anchorDoc, sourceEngine: "local:reazonspeech", segments: [partnerSeg] },
+          },
+        },
+      } as any;
+      const alignment = {
+        sessionId: "s1",
+        anchorEngineId: "local:kotoba-whisper",
+        groups: anchorDoc.segments.map((seg) => ({
+          groupId: seg.id,
+          anchorSegment: seg,
+          candidates: [
+            {
+              engineId: "local:reazonspeech",
+              sourceSegmentId: "p-1",
+              timeRange: { start: 0, end: 10 },
+              text: partnerSeg.text,
+            },
+          ],
+        })),
+        unalignedSources: [],
+        warnings: [],
+      } as any;
+
+      const input = buildCompareCorrectionInput({
+        session,
+        alignment,
+        anchorEngineId: "local:kotoba-whisper",
+        partnerEngineId: "local:reazonspeech",
+      });
+      expect(input.items[0].partnerCandidates[0].text).toContain("見当識");
+      expect(input.items[0].partnerCandidates[0].text).not.toContain("外部からの刺激");
+      expect(input.items[1].partnerCandidates[0].text).toContain("外部からの刺激");
+      expect(input.unalignedPartnerSegments).toEqual([]);
+    });
+  });
+
+  describe("Section 28: dictionary hints & continuation period suppression", () => {
+    it("extracts matched dictionary variants case-insensitively, dedups, ignores <2 chars, and sorts by length desc", () => {
+      const dictionary = [
+        { id: "d1", canonical: "希死念慮", variants: ["きしねんりょ", "起死念慮", "起死念慮", "起死燃料"], note: "死を望む考え" },
+        { id: "d2", canonical: "昏迷", variants: ["こんめい", "混迷"] },
+        { id: "d3", canonical: "せん妄", variants: ["専門", "せ"] },
+        { id: "d4", canonical: "ADHD", variants: ["adhd", "エーディーエイチディー"] },
+        { id: "d5", canonical: "寛解", variants: ["かんかい"] },
+      ];
+      const hints = extractDictionaryMatchHints(dictionary, [
+        "起死念慮と混迷が見られます。エーディーエイチディーと専門の話。",
+        "adhd は canonical と同一なので除外されるべき。",
+      ]);
+      expect(hints.map((h) => `${h.matchedVariant}->${h.canonical}`)).toEqual([
+        "エーディーエイチディー->ADHD",
+        "起死念慮->希死念慮",
+        "混迷->昏迷",
+        "専門->せん妄",
+      ]);
+      expect(hints.find((h) => h.matchedVariant === "起死念慮")?.note).toBe("死を望む考え");
+    });
+
+    it("strips trailing period on clear continuation endings while preserving complete sentence endings", () => {
+      expect(stripTrailingPeriodForContinuation("まず気分の落ち込みが長く続く状態では。")).toBe(
+        "まず気分の落ち込みが長く続く状態では",
+      );
+      expect(stripTrailingPeriodForContinuation("症状が長引いて遷延化すると。")).toBe(
+        "症状が長引いて遷延化すると",
+      );
+      expect(stripTrailingPeriodForContinuation("易怒性が目立ったり。")).toBe("易怒性が目立ったり");
+      expect(stripTrailingPeriodForContinuation("急に意識が混乱して。")).toBe("急に意識が混乱して");
+      expect(stripTrailingPeriodForContinuation("回復まで時間がかかることもありますが。")).toBe(
+        "回復まで時間がかかることもありますが",
+      );
+
+      expect(stripTrailingPeriodForContinuation("お話しします。")).toBe("お話しします。");
+      expect(stripTrailingPeriodForContinuation("大切です。")).toBe("大切です。");
+      expect(stripTrailingPeriodForContinuation("これで終わり。")).toBe("これで終わり。");
+      expect(stripTrailingPeriodForContinuation("駅まで歩き。")).toBe("駅まで歩き。");
+    });
+
+    it("sends strengthened prompt, dictionaryHints, and stripped partner copy without mutating request", async () => {
+      const mockInvoke = vi.fn().mockResolvedValue({
+        message: {
+          content: JSON.stringify({
+            corrections: [{ segmentId: "seg-1", correctedText: "状態では" }],
+          }),
+        },
+        done_reason: "stop",
+      });
+      const provider = new OllamaCompareCorrectionProvider({
+        baseUrl: "http://localhost:11434",
+        model: "qwen3.5:9b",
+        invokeTauri: mockInvoke,
+      });
+      const request = {
+        anchorEngineId: "local:kotoba-whisper",
+        partnerEngineId: "local:reazonspeech",
+        dictionary: [{ id: "d1", canonical: "希死念慮", variants: ["起死念慮"] }],
+        targets: [
+          {
+            segmentId: "seg-1",
+            start: 0,
+            end: 5,
+            speaker: null,
+            anchorEngineId: "local:kotoba-whisper",
+            anchorText: "起死念慮が出る状態では",
+            partnerCandidates: [
+              {
+                engineId: "local:reazonspeech",
+                segmentId: "p-1",
+                start: 0,
+                end: 5,
+                text: "起死念慮が出る状態では。",
+              },
+            ],
+          },
+        ],
+        unalignedPartnerSegments: [
+          { engineId: "local:reazonspeech", segmentId: "u-1", start: 5, end: 7, text: "遷移すると。" },
+        ],
+      };
+
+      await provider.correctBatch(request);
+
+      // Original request is untouched
+      expect(request.targets[0].partnerCandidates[0].text).toBe("起死念慮が出る状態では。");
+      expect(request.unalignedPartnerSegments[0].text).toBe("遷移すると。");
+
+      const messages = mockInvoke.mock.calls[0][1].input.messages as Array<{ role: string; content: string }>;
+      expect(messages[0].content).toContain("セグメント間の接続優先・過剰な句点の抑止");
+      expect(messages[0].content).toContain("dictionaryHints の優先確認");
+
+      const payload = JSON.parse(messages[1].content);
+      expect(payload.dictionaryHints).toEqual([
+        { matchedVariant: "起死念慮", canonical: "希死念慮" },
+      ]);
+      expect(payload.targets[0].partnerCandidates[0].text).toBe("起死念慮が出る状態では");
+      expect(payload.unalignedPartnerSegments[0].text).toBe("遷移すると");
     });
   });
 });

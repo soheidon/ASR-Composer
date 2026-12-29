@@ -196,7 +196,25 @@ describe("renderOllamaModelsSection", () => {
     );
     expect(installedHtml).toContain("インストール済み");
     expect(installedHtml).toContain(
+      'data-ollama-model-benchmark="hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M"',
+    );
+    expect(installedHtml).toContain("速度を計測");
+    expect(installedHtml).toContain(
       'data-ollama-model-delete="hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M"',
+    );
+    expect(uninstalledHtml).not.toContain("data-ollama-model-benchmark");
+
+    const remoteInstalledHtml = renderOllamaModelCard(
+      { ...llmJp, installed: true },
+      {
+        serviceRunning: true,
+        isRemoteEndpoint: true,
+        activePullModel: null,
+        progress: null,
+      },
+    );
+    expect(remoteInstalledHtml).toMatch(
+      /data-ollama-model-benchmark="hf\.co\/llm-jp\/llm-jp-4\.2-8b-thinking-GGUF:Q4_K_M"\s+disabled/,
     );
   });
 });
